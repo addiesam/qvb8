@@ -66,9 +66,9 @@ You pick τ. A small τ keeps the model almost the same as the original. A bigge
 
   | Target | Plain | n-gram | DeepONet | n-gram + DeepONet |
   |---|---|---|---|---|
-  | Qwen3.5-0.8B | 50.8 tok/s | 57.0 (1.12x) | 58.3 (1.15x) | **68.2 (1.34x)** |
-  | Qwen3.5-9B | 13.1 | 17.4 (1.33x) | 21.2 (1.62x) | **22.9 (1.75x)** |
-  | Qwen3.8-27B | 5.2 | 6.0 (1.15x) | 6.9 (1.33x) | **7.2 (1.38x)** |
+  | Qwen3.5-0.8B | 50.8 tok/s | 57.0 tok/s (1.12x) | 58.3 tok/s (1.15x) | **68.2 tok/s (1.34x)** |
+  | Qwen3.5-9B | 13.1 tok/s | 17.4 tok/s (1.33x) | 21.2 tok/s (1.62x) | **22.9 tok/s (1.75x)** |
+  | Qwen3.8-27B | 5.2 tok/s | 6.0 tok/s (1.15x) | 6.9 tok/s (1.33x) | **7.2 tok/s (1.38x)** |
 
   One machine, one run each. On the 27B a dedicated DFlash2 drafter is still faster; on the 9B the DeepONet drafter was ahead. It is a preview: training is not finished.
 
