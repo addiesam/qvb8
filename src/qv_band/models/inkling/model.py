@@ -20,8 +20,8 @@ CARDS.
   dtype        bf16 (sm >= 80) or fp16 (V100, sm_70: no bf16 tensor cores). Matmul inputs are normed / clipped /
                softcapped values; with fp16 the residual stream and block states are kept fp32, so nothing that can
                grow is ever held in fp16.
-  tp           one card of a Tensor Parallel group (run/tp_dit.ThreadTP over a Hub: one thread per card): attention
-               split by heads (q|gate|rel|sink rows and K/V rows by whole KV-head groups, formats/qvb8/tp.slice_rows;
+  tp           one card of a Tensor Parallel group (parallel/threads.ThreadTP over a Hub: one thread per card): attention
+               split by heads (q|gate|rel|sink rows and K/V rows by whole KV-head groups, formats/qvb8/cut.slice_rows;
                wo by its input columns, slice_cols), routed experts split by ranges (expert parallel); one all-reduce
                after wo and one after the experts. Everything else (embedding, norms, block / message residuals,
                router, short convs over the hidden size, lm_head) is replicated, so every card holds the same hidden
@@ -30,24 +30,43 @@ CARDS.
                host RAM, the experts in use cached on the card; one 16 GB V100).
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
+from qv_band.backends import caps_for
 
 import json
 import math
 import os
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from qv_band.layers.fused_rownorm import block_residual, gate_in, gate_norm, l2clip, rms
-from qv_band.layers.fused_short_conv import short_conv1, short_conv_r
+from qv_band.layers.bind import kernels
 
-from .attention import inkling_attention
+# The hardware's kernels (Backend.named_kernels), set by use_kernels() when the first model is built; the code below
+# calls them by these module names.
+block_residual = gate_in = gate_norm = l2clip = rms = short_conv1 = short_conv_r = inkling_attention = conv_commit = None
+KERNELS = ("inkling.rms", "inkling.l2clip", "inkling.block_residual", "inkling.gate_in", "inkling.gate_norm",
+           "inkling.short_conv1", "inkling.short_conv_r", "inkling.attention", "kv.conv_commit")
+
+
+def use_kernels(dtype) -> None:
+    """Choose Inkling's kernels once (a missing one stops the start) and put them under the module names."""
+    global block_residual, gate_in, gate_norm, l2clip, rms, short_conv1, short_conv_r, inkling_attention, conv_commit
+    if rms is not None:
+        return
+    k = kernels("Inkling", KERNELS, dtype)
+    block_residual, gate_in, gate_norm, l2clip = k.block_residual, k.gate_in, k.gate_norm, k.l2clip
+    short_conv1, short_conv_r, inkling_attention, rms = k.short_conv1, k.short_conv_r, k.attention, k.rms
+    conv_commit = k.conv_commit
+
+_DEBUG_VISION = os.environ.get("QV_DEBUG_VISION")          # read once; used by forward
 
 
 def default_dtype(device) -> torch.dtype:
-    """bf16 where the card has bf16 tensor cores (sm >= 80), else fp16 (V100)."""
-    return torch.bfloat16 if torch.cuda.get_device_capability(torch.device(device))[0] >= 8 else torch.float16
+    """bf16 where the device runs it at full speed, else fp16 (V100)."""
+    return torch.bfloat16 if caps_for(torch.device(device)).bf16 else torch.float16
 
 
 # ----------------------------------------------------------------------------------------- qvb8 KV
@@ -176,11 +195,20 @@ class StaticCtx:
 
 
 # ----------------------------------------------------------------------------------------- weights
-class Weights:
-    """Pack reader by checkpoint name: dense bundle first, else the certified qvb8 restore."""
+class Later(NamedTuple):
+    """A packed linear (or its TP share) that Weights.load_linears() will load."""
+    key: str
+    path: str
+    rows: tuple | None
+    cols: tuple | None
 
-    def __init__(self, pack, device, dtype=torch.bfloat16):
-        self.pack, self.device, self.dt = pack, device, dtype
+
+class Weights:
+    """Pack reader by checkpoint name: dense bundle first, else the certified qvb8 restore. later: linear() only notes a
+    packed linear, so that load_linears() can check all of them before it loads the first one."""
+
+    def __init__(self, pack, device, dtype=torch.bfloat16, later=False):
+        self.pack, self.device, self.dt, self.later = pack, device, dtype, later
         self.mani = json.load(open(os.path.join(pack, "manifest.json")))["tensors"]
         self.bundle = safe_open(os.path.join(pack, "model.safetensors"), "pt", device=str(device))
         self.bkeys = set(self.bundle.keys())
@@ -191,7 +219,8 @@ class Weights:
         if k in self.bkeys:
             w = self.bundle.get_tensor(k)
         else:
-            from qv_band.formats.qvb8.module import QVBandLinearV8, _load_ext
+            _load_ext = qdev.HW.qvb8_kernels
+            from qv_band.formats.qvb8.module import QVBandLinearV8
             lin = QVBandLinearV8.from_packfile(os.path.join(self.pack, self.mani[k]["pack"]), device=self.device)
             if dtype == torch.bfloat16:      # certified bf16 restore: the fp32 band value rounded once
                 w = _load_ext().decode_bf16(lin.ids, lin.min_s, lin.nbits, lin.bit_off, lin.in_features,
@@ -207,19 +236,37 @@ class Weights:
 
     def linear(self, k, rows=None, cols=None):
         """Matmul module: the qvb8 linear itself (never densified); rows / cols = (a, b): a TP share of it
-        (formats/qvb8/tp.slice_rows / slice_cols: the bits of those rows / columns only)."""
-        from qv_band.formats.qvb8.module import QVBandLinearV8
+        (only the bits of those rows / columns)."""
         if k in self.mani and self.mani[k].get("format") != "qvbq":
-            lin = QVBandLinearV8.from_packfile(os.path.join(self.pack, self.mani[k]["pack"]), device=self.device)
-            if rows is not None or cols is not None:
-                from qv_band.formats.qvb8.tp import slice_cols, slice_rows
-                full = lin
-                lin = slice_rows(full, rows, device=self.device) if rows is not None else \
-                    slice_cols(full, cols[0], cols[1], device=self.device)
-                del full
-            return lin
+            x = Later(k, os.path.join(self.pack, self.mani[k]["pack"]), rows, cols)
+            return x if self.later else self._load(x)
         w = self.dense(k, rows=rows, cols=cols)
         return lambda x: F.linear(x.to(w.dtype), w)
+
+    def _load(self, x: Later):
+        from qv_band.run.weight_load import load_weight           # the loader of every model: whole or a share
+        return load_weight(x.path, rows=x.rows, cols=x.cols, device=self.device)
+
+    def load_linears(self, holders, tp, others: dict) -> None:
+        """The start check of every linear that is an attribute of `holders`, then load them, several at once. others:
+        {what: bytes} that this card will hold too."""
+        from types import SimpleNamespace
+
+        from qv_band.parallel.check import check_ranks, share_of
+        from qv_band.parallel.weights import _in_features, _out_features
+        from qv_band.run.start_plan import check_shares
+        from qv_band.run.weight_load import load_parallel
+        todo = [(h, n, x) for h in holders for n, x in vars(h).items() if isinstance(x, Later)]
+        tp = tp or SimpleNamespace(rank=0, world=1)
+        cut = {x.key: x for _, _, x in todo if x.rows or x.cols}
+        kind = lambda x: "row" if x.cols else "col"
+        check_ranks(tp, {k: share_of(os.path.basename(x.path), _out_features(x.path), _in_features(x.path), kind(x),
+                                     x.cols or x.rows) for k, x in cut.items()})
+        check_shares(os.path.basename(os.path.normpath(self.pack)),
+                     {x.key: (x.path, kind(x), [x.cols or x.rows] if x.key in cut else None) for _, _, x in todo},
+                     self.dt, self.device, tp, others=others)
+        for (h, n, _), lin in zip(todo, load_parallel(lambda t: self._load(t[2]), todo)):
+            setattr(h, n, lin)
 
 
 def _lin(mod, x):
@@ -228,7 +275,9 @@ def _lin(mod, x):
 
 # ----------------------------------------------------------------------------------------- layer
 class Layer:
-    def __init__(self, W: Weights, c, i, experts, tp=None):
+    experts = None                                         # set when its linears are loaded
+
+    def __init__(self, W: Weights, c, i, tp=None):
         p, a = f"model.llm.layers.{i}.", f"model.llm.layers.{i}.attn."
         self.i, self.c = i, c
         self.dt, self.rd = c["dtype"], c["res_dtype"]
@@ -272,7 +321,6 @@ class Layer:
         self.mlp_norm = W.dense(p + "mlp_norm.weight")
         self.router = W.dense(p + "mlp.gate.weight", torch.float32)
         self.router_bias = W.dense(p + "mlp.gate.bias", torch.float32)
-        self.experts = experts
         self.attn_q = (W.dense(f"model.llm.attn_res.attn_queries.{i - 1}", torch.float32).reshape(-1, c["hidden"])
                        if i > 0 else None)
         self.mlp_q = W.dense(f"model.llm.attn_res.mlp_queries.{i}", torch.float32).reshape(-1, c["hidden"])
@@ -481,9 +529,10 @@ class Layer:
 class InklingModel:
     def __init__(self, pack, device="cuda", kv_cache="bf16", kv_tau=0.1, dtype=None, tp=None,
                  experts="resident", expert_cache_gb=8.0):
-        """dtype None: default_dtype(device). tp: run/tp_dit.ThreadTP (this card's rank of a group) or None.
+        """dtype None: default_dtype(device). tp: parallel/threads.ThreadTP (this card's rank of a group) or None.
         experts "resident" | "host" (stack in host RAM, `expert_cache_gb` of it cached on the card)."""
         dtype = dtype or default_dtype(device)
+        use_kernels(dtype)
         self.dspark = None                                 # enable_dspark(): the checkpoint's own drafter
         self.spec_width = 0                                # enable_spec(): speculative verify
         rank, world = (tp.rank, tp.world) if tp is not None else (0, 1)
@@ -506,7 +555,7 @@ class InklingModel:
             # fp16: the residual stream / block states in fp32 (they grow); bf16 has the range to hold them
             "res_dtype": torch.float32 if dtype == torch.float16 else dtype,
         }
-        from qv_band.formats.qvb8.tp import split_even
+        from qv_band.parallel.group import split_even
         c["head_range"] = split_even(c["heads"], world, rank)
         c["kv_range"] = split_even(c["kv_heads"], world, rank)
         if (c["head_range"][1] - c["head_range"][0]) * c["kv_heads"] != \
@@ -517,8 +566,9 @@ class InklingModel:
         ep_w = [float(x) for x in os.environ["QV_EP_WEIGHTS"].split(",")] if os.environ.get("QV_EP_WEIGHTS") else None
         e0, e1 = expert_range(c["n_experts"], rank, world, ep_w)        # uneven cards: QV_EP_WEIGHTS=3,1
         self.device, self.dt, self.rd, self.tp = device, dtype, c["res_dtype"], tp
-        W = Weights(pack, device, dtype)
+        W = Weights(pack, device, dtype, later=True)
         from qv_band.formats.qvbq import QVBQExperts, QVBQHostExperts
+        from qv_band.run.start_plan import plain_bytes
         act = SoftcappedSwiGLU(c["gate_cap"], c["up_cap"])
         stacks = []
         for i in range(c["layers"]):
@@ -528,17 +578,26 @@ class InklingModel:
                 files[proj] = {int(k.rsplit("#expert", 1)[1]): os.path.join(pack, v["pack"])
                                for k, v in W.mani.items() if k.startswith(blk)}
             stacks.append(files)
+        paths = {p for f in stacks for d in f.values() for p in d.values()}
+        total = on_card = sum(os.path.getsize(p) for p in paths) * (e1 - e0) / c["n_experts"]      # this card's range
         if experts == "host":
             # the same share of every layer's experts cached on the card (this card's range: [e0, e1))
-            paths = {p for f in stacks for d in f.values() for p in d.values()}
-            total = sum(os.path.getsize(p) for p in paths) * (e1 - e0) / c["n_experts"]
             frac = min(1.0, float(expert_cache_gb) * 2**30 / max(total, 1))
             slots = max(2 * c["topk"], int(frac * (e1 - e0)))
+            on_card = total * slots / (e1 - e0)
         elif experts != "resident":
             raise ValueError(f"experts must be resident or host (got {experts!r})")
-        self.layers = []
-        for i in range(c["layers"]):
-            f = stacks[i]
+        self.layers = [Layer(W, c, i, tp) for i in range(c["layers"])]
+        self.lm_head = W.linear("model.llm.unembed.weight")
+        plain = plain_bytes(os.path.join(pack, "model.safetensors"),
+                            lambda key: device if key.startswith("model.llm.") else None, dtype)
+        W.load_linears([*self.layers, self], tp, {"experts": int(on_card), "plain weights, whole": plain.get(device, 0)})
+        from qv_band.run.start_plan import check_experts           # the qvbq experts' kernels, before they are loaded
+        check_experts(os.path.basename(os.path.normpath(pack)),
+                      {f"layer {i}": (str(device), {p: [(path, {}) for path in list(f[p].values())[:1]]
+                                                     for p in ("gate_up_proj", "down_proj")})
+                       for i, f in enumerate(stacks)}, dtype)
+        for layer, f in zip(self.layers, stacks):
             if experts == "host":
                 ex = QVBQHostExperts.from_packfiles(f["gate_up_proj"], f["down_proj"], num_experts=c["n_experts"],
                                                     slots=slots, act_fn=act, device=device, experts=(e0, e1),
@@ -547,7 +606,7 @@ class InklingModel:
                 ex = QVBQExperts.from_packfiles(f["gate_up_proj"], f["down_proj"], num_experts=c["n_experts"],
                                                 act_fn=act, device=device,
                                                 experts=None if world == 1 else (e0, e1), dtype=dtype)
-            self.layers.append(Layer(W, c, i, ex, tp))
+            layer.experts = ex
         self.expert_mode = experts if experts != "host" else f"host ({slots} of {e1 - e0} experts per layer cached)"
         self.embed = W.dense("model.llm.embed.weight")
         self.embed_norm = W.dense("model.llm.embed_norm.weight")
@@ -557,8 +616,7 @@ class InklingModel:
         kvs = W.dense("model.llm.middle_cycle_cross_pass_kv_queries", torch.float32)  # k, v per loop layer
         n = c["loop_end"] - c["loop_start"]
         self.msg_q = torch.stack([qs[0::2], kvs[0::2], kvs[1::2], qs[1::2]], 1).reshape(n, 4, -1)   # q, k, v, mlp
-        self.lm_head = W.linear("model.llm.unembed.weight")
-        torch.cuda.empty_cache()
+        qdev.empty_cache()
 
     # --- slot state
     def new_state(self):
@@ -709,7 +767,7 @@ class InklingModel:
         h = rms(F.embedding(ids, self.embed).to(self.rd), self.embed_norm, c["eps"])
         for p_, e_ in swaps:
             h[p_.to(dev)] = e_.to(dev, h.dtype)
-        if swaps and os.environ.get("QV_DEBUG_VISION"):
+        if swaps and _DEBUG_VISION:
             print(f"[dbg-vision] dev={dev} rows={len(rows)} n={h.shape[0]} swaps={[(len(p_), tuple(e_.shape), str(e_.device), str(e_.dtype), float(e_.float().abs().max()), bool(torch.isnan(e_.float()).any())) for p_, e_ in swaps]} h.absmax={float(h.abs().max()):.2f} h.nan={bool(torch.isnan(h).any())}", flush=True)
         dsp = self.dspark
         spec = any("spec" in st for _, _, st in segs)
@@ -884,7 +942,6 @@ class InklingModel:
     def static_commit(self):
         """Keep the first st_acc[s] verified tokens of every slot (0: unchanged): K / V counts, conv histories, the
         drafter's context (their taps), position."""
-        from qv_band.engine.static_decode import conv_commit
         keep = self.st_acc
         sl, j = self.st_vslot, self.st_vj
         if self.dspark is not None:

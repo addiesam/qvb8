@@ -27,34 +27,12 @@ from __future__ import annotations
 import os
 
 import torch
-import triton
-import triton.language as tl
-from triton.language.extra import libdevice
+
+from qv_band.backends import device as qdev
+from qv_band.layers.bind import kernels
+from qv_band.parallel import guard
 
 WINDOW_SPARE = 128              # spare rows of a window buffer: one move of cap - 1 rows per ~WINDOW_SPARE tokens
-
-
-@triton.jit
-def _window_move(k_ptr, v_ptr, n_ptr, act_ptr, H, BUF, KEEP, T, D: tl.constexpr, BR: tl.constexpr):
-    """Slot s active with no room for T more keys (n + T > BUF): rows [n - KEEP, n) -> [0, KEEP), of every head.
-    Ascending chunks, the source n - KEEP > BR rows ahead of the destination (WINDOW_SPARE >= BR + T) and a barrier per
-    chunk (the warps of a program are not in step), so the in-place move never reads a row already written."""
-    pid = tl.program_id(0)
-    s = pid // H
-    n = tl.load(n_ptr + s)
-    if (tl.load(act_ptr + s) != 0) & (n + T > BUF):
-        base = pid.to(tl.int64) * BUF * D
-        rd = tl.arange(0, D)
-        for r0 in range(0, KEEP, BR):
-            r = r0 + tl.arange(0, BR)
-            m = (r < KEEP)[:, None]
-            src = base + (r + n - KEEP)[:, None] * D + rd[None, :]
-            dst = base + r[:, None] * D + rd[None, :]
-            kk = tl.load(k_ptr + src, mask=m)
-            vv = tl.load(v_ptr + src, mask=m)
-            tl.debug_barrier()                            # every warp has read this chunk before any writes it
-            tl.store(k_ptr + dst, kk, mask=m)
-            tl.store(v_ptr + dst, vv, mask=m)
 
 
 class StaticKV:
@@ -63,6 +41,7 @@ class StaticKV:
 
     def __init__(self, slots: int, heads: int, cap: int, dim: int, dtype, device, window: bool = False):
         buf = int(cap) + (WINDOW_SPARE if window else 0)
+        self._move = kernels("static KV window", ["kv.window_move"], dtype).window_move if window else None
         self.k = torch.zeros(slots, heads, buf, dim, dtype=dtype, device=device)
         self.v = torch.zeros_like(self.k)
         self.n = torch.zeros(slots, dtype=torch.long, device=device)
@@ -96,8 +75,8 @@ class StaticKV:
     def _make_room(self, T, active):
         """Window: where an active slot has no room for T more keys, its newest cap - 1 move to the front (n follows)."""
         S, H, buf, D = self.k.shape
-        with torch.cuda.device(self.k.device):
-            _window_move[(S * H,)](self.k, self.v, self.n, active, H, buf, self.cap - 1, T, D=D, BR=64, num_warps=4)
+        with qdev.device_ctx(self.k.device):
+            self._move[(S * H,)](self.k, self.v, self.n, active, H, buf, self.cap - 1, T, D=D, BR=64, num_warps=4)
         return torch.where(active & (self.n + T > buf), torch.full_like(self.n, self.cap - 1), self.n)
 
     def write_rows(self, k, v, slot, j, row_active, active, T) -> None:
@@ -136,35 +115,11 @@ def qvb8_encode(x):
     return ids, lo, step
 
 
-@triton.jit
-def _seal_kernel(t_ptr, ids_ptr, mn_ptr, st_ptr, seal_ptr, bi_ptr, H, BT, CAP, NB, D, B: tl.constexpr, DB: tl.constexpr):
-    """Slot s sealing: tail rows [0, B) of head h, channels [d0, d0+DB) -> 8-bit ids at block bi[s] + per-channel min /
-    step (qvb8_encode: x = min + id * step, step = (max - min) / 255); then tail rows [B, BT) move down by B."""
-    s, h = tl.program_id(0), tl.program_id(1)
-    if tl.load(seal_ptr + s) != 0:
-        d = tl.program_id(2) * DB + tl.arange(0, DB)
-        r = tl.arange(0, B)
-        tb = t_ptr + ((s * H + h) * BT).to(tl.int64) * D
-        x = tl.load(tb + r[:, None] * D + d[None, :]).to(tl.float32)
-        lo = tl.min(x, 0)
-        step = (tl.max(x, 0) - lo) / 255.0
-        q = libdevice.rint(libdevice.div_rn(x - lo[None, :], tl.maximum(step, 1e-30)[None, :]))
-        q = tl.where(step[None, :] > 0, tl.minimum(tl.maximum(q, 0.0), 255.0), 0.0)
-        bi = tl.load(bi_ptr + s)
-        ib = ids_ptr + ((s * H + h) * CAP).to(tl.int64) * D
-        tl.store(ib + (bi * B + r)[:, None] * D + d[None, :], q.to(tl.uint8))
-        pb = ((s * NB + bi) * H + h) * D + d
-        tl.store(mn_ptr + pb, lo)
-        tl.store(st_ptr + pb, step)
-        for i in range(0, BT - B):                       # the rows past the block (a speculative step's extra) move down
-            tl.store(tb + i * D + d, tl.load(tb + (B + i) * D + d))
-
-
 class StaticQKV:
     """qvb8 K / V of one GROWING cache layer for S slots, CUDA-graph safe -- THE KV store of every static decoder
     (Inkling static slots, Qwen TP single / batch / speculative decoders).
     Closed blocks of `block` tokens: 8-bit ids [S, H, cap, D] + per (block, channel) min / step [S, cap/block, H, D]
-    (the layout of kv/cuda_attn's WMMA kernel: one block's params of all heads together);
+    (the layout of backends/cuda/cuda_attn's WMMA kernel: one block's params of all heads together);
     the open block: dense tail [S, H, block + extra, D] (extra = room for a speculative step's tokens before commit).
     A tail of >= block tokens is sealed (its first block encoded) inside the same graph (fixed shapes, chosen per slot
     by torch.where): push() for one token per step, write() + set_len() for T tokens of which only some are kept.
@@ -184,6 +139,8 @@ class StaticQKV:
         self.nc = torch.zeros(slots, dtype=torch.long, device=device)      # closed blocks
         self.nt = torch.zeros(slots, dtype=torch.long, device=device)      # tokens in the tail
         self.window = False
+        self._k = kernels("qvb8 KV cache", ["kv.qvb8_kernel_for", "kv.seal", "kv.qvb8_attention"], dtype)
+        self.ext = self._k.qvb8_kernel_for(self.kt.device, dim, self.block, self.kt.dtype)
 
     @property
     def n(self):
@@ -271,9 +228,9 @@ class StaticQKV:
         B = self.block
         bi = self.nc.clamp(max=self.cap // B - 1)
         sl = seal.to(torch.int32)
-        with torch.cuda.device(self.kt.device):
+        with qdev.device_ctx(self.kt.device):
             for t, ids, mn, st in ((self.kt, self.kid, self.kmin, self.kstep), (self.vt, self.vid, self.vmin, self.vstep)):
-                _seal_kernel[(S, H, D // 32)](t, ids, mn, st, sl, bi, H, Bt, self.cap, mn.shape[1], D,
+                self._k.seal[(S, H, D // 32)](t, ids, mn, st, sl, bi, H, Bt, self.cap, mn.shape[1], D,
                                               B=B, DB=32, num_warps=4)
         self.nc.copy_(torch.where(seal, self.nc + 1, self.nc))
         self.nt.copy_(torch.where(seal, self.nt - B, self.nt))
@@ -315,8 +272,7 @@ class StaticQKV:
 
     def attn(self, q, vis, scale):
         """q [S, Hq, T, D]; vis [S, T] tail keys visible per query -> o fp32 [S, Hq, T, D], lse [S, Hq, T]."""
-        from qv_band.engine.qvb8_attn import qvb8_attention
-        return qvb8_attention(q, self, vis, scale)
+        return self._k.qvb8_attention(q, self, vis, scale)
 
     def dense(self, slot: int):
         """[H, n, D] of one slot (prompt reuse, spills, tests): the ids decoded + the tail."""
@@ -341,29 +297,6 @@ class StaticQKV:
         return slots * heads * dim * (2 * cap + 4 * 4 * (cap // block) + 2 * (block + extra) * es) + 16 * slots
 
 
-@triton.jit
-def _conv_commit_kernel(st_ptr, sc_ptr, keep_ptr, TS, C, K1: tl.constexpr, BC: tl.constexpr):
-    s = tl.program_id(0)
-    keep = tl.load(keep_ptr + s)
-    if keep > 0:
-        c = tl.program_id(1) * BC + tl.arange(0, BC)
-        m = c < C
-        for i in tl.static_range(K1):                    # row i <- row keep+i of [state (K1) | scratch]: ascending,
-            jj = keep + i                                # the source always ahead (keep >= 1), one thread per column
-            a = tl.load(st_ptr + (s * K1 + jj) * C + c, mask=m & (jj < K1), other=0.0)
-            b = tl.load(sc_ptr + (s * TS + jj - K1) * C + c, mask=m & (jj >= K1), other=0.0)
-            tl.store(st_ptr + (s * K1 + i) * C + c, tl.where(jj < K1, a, b), mask=m)
-
-
-def conv_commit(state, scratch, keep) -> None:
-    """A speculative step's conv history: state [S, K-1, C] fp32 <- the last K-1 of [state | the first keep[s] inputs
-    in scratch [S, Ts, C]] (keep 0: unchanged). One launch."""
-    S, K1, C = state.shape
-    with torch.cuda.device(state.device):
-        _conv_commit_kernel[(S, triton.cdiv(C, 512))](state, scratch, keep, scratch.shape[1], C, K1=K1, BC=512,
-                                                      num_warps=4)
-
-
 def conv_push(state, x, active) -> None:
     """state [S, K-1, C] (oldest first) <- drop the oldest row, append x [S, C], where active."""
     new = torch.cat([state[:, 1:], x.unsqueeze(1).to(state.dtype)], 1)
@@ -384,7 +317,7 @@ class StaticStepper:
         # reserve: bytes to leave free (measure_prefill_peak at engine start), at least QV_STATIC_RESERVE_GB
         reserve = max(float(os.environ.get("QV_STATIC_RESERVE_GB", "2")) * 2**30, float(reserve or 0))
         self.reserve = reserve
-        dev = torch.cuda.current_device()
+        dev = qdev.current_device()
         sizes, sl_ = [], self.slots
         while sl_ >= 1:
             ml = self.max_len
@@ -396,8 +329,8 @@ class StaticStepper:
             if not shrink:
                 break
             sl_ //= 2
-        torch.cuda.empty_cache()
-        free_now = torch.cuda.mem_get_info(dev)[0]
+        qdev.empty_cache()
+        free_now = qdev.memory(dev)[0]
         if hasattr(self.t, "static_bytes"):
             fit = [z for z in sizes if self.t.static_bytes(*z) + reserve <= free_now]
             if not fit:
@@ -411,20 +344,20 @@ class StaticStepper:
             self.slots, self.max_len = sl_, ml
             try:
                 self.t.static_init(self.slots, self.max_len)
-                torch.cuda.empty_cache()
-                if torch.cuda.mem_get_info(dev)[0] >= reserve:
+                qdev.empty_cache()
+                if qdev.memory(dev)[0] >= reserve:
                     break
                 why = "would leave less than the reserve free"
             except torch.OutOfMemoryError:
                 why = "out of memory"
             if hasattr(self.t, "static_free"):
                 self.t.static_free()
-            torch.cuda.empty_cache()
+            qdev.empty_cache()
         else:
             raise RuntimeError(f"static decode: no room for {sizes[-1][0]} slot(s) of {sizes[-1][1]} tokens ({why})")
         self.free = list(range(self.slots))
         self.graph = None
-        self.pool = torch.cuda.graph_pool_handle()        # the step / verify / commit graphs run one at a time
+        self.pool = qdev.pool_handle()        # the step / verify / commit graphs run one at a time
         from qv_band.engine.spec import SpecPlanner
         self.pgraph, self.vgraph, self.cg = {}, {}, {}      # speculative: proposal / verify / commit graphs
         self.planner = SpecPlanner()                       # their measured costs + the draft plan
@@ -443,7 +376,7 @@ class StaticStepper:
             self._spec_measure(0)
             t.st_acc.zero_()
             self._run(self.cg, 0, t.static_commit)
-        torch.cuda.synchronize(self.dev)
+        qdev.synchronize(self.dev)
 
     def close(self) -> None:
         """Give everything back (graphs, slot buffers): the engine sizes again, smaller."""
@@ -452,11 +385,14 @@ class StaticStepper:
             self.t.static_free()
         if getattr(self.t, "_qv_static_stepper", None) is self:
             self.t._qv_static_stepper = None
-        torch.cuda.synchronize(self.dev)
-        torch.cuda.empty_cache()
+        qdev.synchronize(self.dev)
+        qdev.empty_cache()
 
     def acquire(self):
         return self.free.pop(0) if self.free else None
+
+    def release_all(self) -> None:
+        self.free = list(range(self.slots))
 
     def release(self, slot: int) -> None:
         if slot is not None and slot not in self.free:
@@ -469,17 +405,8 @@ class StaticStepper:
     def _capture(self):
         t = self.t
         t.st_active.zero_()                                  # warm-up and capture change nothing
-        s = torch.cuda.Stream(self.dev)
-        s.wait_stream(torch.cuda.current_stream(self.dev))
-        with torch.cuda.stream(s):
-            for _ in range(2):
-                t.static_step()
-        s.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, stream=s, pool=self.pool):
-            t.static_step()
-        torch.cuda.synchronize(self.dev)
-        self.graph = g
+        from qv_band.run.tp_common import capture_graph
+        self.graph = capture_graph(self.dev, t.static_step, self.pool)
 
     def _graph(self, fn):
         """fn() captured (warm-up twice with no slot active: nothing changes), or None where the target is not capturable."""
@@ -489,17 +416,8 @@ class StaticStepper:
         t.st_active.zero_()
         if hasattr(t, "st_acc"):
             t.st_acc.zero_()
-        s = torch.cuda.Stream(self.dev)
-        s.wait_stream(torch.cuda.current_stream(self.dev))
-        with torch.cuda.stream(s):
-            for _ in range(2):
-                fn()
-        s.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, stream=s, pool=self.pool):
-            fn()
-        torch.cuda.synchronize(self.dev)
-        return g
+        from qv_band.run.tp_common import capture_graph
+        return capture_graph(self.dev, fn, self.pool)
 
     def _run(self, graphs, key, fn, costs=None):
         """Replay graphs[key] (captured on first use), or fn() eagerly where the target is not capturable. costs: a
@@ -514,10 +432,10 @@ class StaticStepper:
             if costs is not None:
                 run = graphs[key].replay if graphs[key] is not None else fn
                 run()
-                torch.cuda.synchronize(self.dev)
+                qdev.synchronize(self.dev)
                 t0 = time.perf_counter()
                 run()
-                torch.cuda.synchronize(self.dev)
+                qdev.synchronize(self.dev)
                 self.planner.observe(costs, key, time.perf_counter() - t0, exact=True)
         (graphs[key].replay if graphs[key] is not None else fn)()
 
@@ -650,9 +568,11 @@ class StaticStepper:
             try:
                 self._capture()
             except Exception as e:                       # noqa: BLE001 -- run the same step eagerly instead
+                if guard.in_region():                    # several ranks: one alone must not go on eagerly
+                    raise
                 print(f"[static] CUDA graph capture failed ({e!r}): eager static steps", flush=True)
                 self.use_graph, self.graph = False, None
-                torch.cuda.synchronize(self.dev)
+                qdev.synchronize(self.dev)
         t.st_tok.copy_(tok, non_blocking=True)
         t.st_active.copy_(act, non_blocking=True)
         if self.graph is not None:
@@ -667,8 +587,8 @@ def free_bytes(target) -> int:
     if hasattr(target, "free_bytes"):
         return int(target.free_bytes())
     dev = torch.device(getattr(getattr(target, "m", None), "device", "cuda"))
-    torch.cuda.empty_cache()
-    return int(torch.cuda.mem_get_info(dev)[0])
+    qdev.empty_cache()
+    return int(qdev.memory(dev)[0])
 
 
 def size_stepper(target, prefill_tokens: int):
@@ -707,16 +627,16 @@ def measure_prefill_peak(target, tokens: int) -> int:
     if hasattr(target, "prefill_peak"):
         return int(target.prefill_peak(tokens))
     dev = torch.device(getattr(getattr(target, "m", None), "device", "cuda"))
-    torch.cuda.synchronize(dev)
-    torch.cuda.empty_cache()
-    base = torch.cuda.memory_allocated(dev)
-    torch.cuda.reset_peak_memory_stats(dev)
+    qdev.synchronize(dev)
+    qdev.empty_cache()
+    base = qdev.allocated(dev)
+    qdev.reset_peak(dev)
     st = target.new_state()
     target.forward([(st, [0] * int(tokens))])
-    torch.cuda.synchronize(dev)
-    peak = torch.cuda.max_memory_allocated(dev) - base
+    qdev.synchronize(dev)
+    peak = qdev.peak(dev) - base
     del st
-    torch.cuda.empty_cache()
+    qdev.empty_cache()
     return int(peak)
 
 

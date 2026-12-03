@@ -1,28 +1,18 @@
-"""Long-lived servers: a resident model, request state, a queue.
+"""Long-lived servers. Two kinds of model, two servers, written once for every model:
 
-Everything here binds a socket, keeps a model loaded for the process
-lifetime, and arbitrates between concurrent requests. If a module does not
-have all three properties, it does not belong in this folder -- see
-workers/ (load once, run a batch, exit) and pipelines/ (one shot, no
-socket).
+    llm_server.py      the LLM kind: chat and completions, streaming, continuous batching, KV and prefixes.
+                       A model plugs in through models/<name>/adapter.py (qv_band).
+    task_server.py     the task kind: every other model (image, edit, video, speech video, lip-sync, speech,
+                       ASR, embedding, reranking). A model plugs in as a TaskModel (task.py) in
+                       pipelines/models/<name>/task.py; image and video models start from DiffusionTask
+                       (diffusion_task.py). The model never touches HTTP, the queue, /health or files.
 
-    llm_server.py           text generation, OpenAI-shaped HTTP API,
-                            continuous batching (was serve.py -- renamed
-                            because every other module in this project is
-                            `*_server.py`; the launcher scripts follow the
-                            same rule: <module>.sh, e.g. llm_server.sh,
-                            image_gen_server.sh, lipsync_server.sh)
-    embedding_server.py     embeddings from a QV-band-compressed model
-    reranker_server.py      reranking from a QV-band-compressed model
-    image_gen_server.py     image generation + the bundled web panel
-    lipsync_server.py       Sonic lip-sync video generation (still face +
-                            speech audio -> talking clip)
-    video_gen_server.py     Wan2.2 text-to-video / image-to-video, serves
-                            each rendered mp4 at /videos/<name>.mp4
-    image_ui.py             the panel's HTML (presentation only, no model)
-    video_ui.py             the video panel's HTML (presentation only)
+Shared by both:
+    jobs.py            one job at a time per card, in arrival order; job records, cancel, restore after a crash
+    fields.py          request fields (numbers, text, base64, multipart), read the same way everywhere
+    media_common.py    pictures from uploads, memory given back after every job
+    router.py          one address in front of several servers of either kind
+    *_ui.py, ui_common.py   the panels (presentation only)
 
-None of these implement inference. They own a socket, a request/response
-shape, and the decision about which backend to load; everything between
-device resolution and the forward pass lives in runtime/ and backends/.
+A new model = one TaskModel (or LLM adapter) + one line in cli/serve.py. Nothing here implements inference.
 """

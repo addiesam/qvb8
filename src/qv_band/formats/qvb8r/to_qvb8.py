@@ -5,7 +5,7 @@ class): a head's rows are spread over many tiles, so a share cannot be cut out o
 themselves are unchanged by the coding: the GPU decoder returns min_s + id * tau_s exactly (fp32), so
     id = round((value - min_s) / tau_s)
 recovers them bit for bit (checked: re-decoding gives the same values), they are bit-packed at their row
-width as a QVB8 table, and the existing byte-copy cuts (formats/qvb8/tp.py) apply. The cards then hold
+width as a QVB8 table, and the existing byte-copy cuts (formats/qvb8/cut.py) apply. The cards then hold
 their shares in QVB8 (13-22 % larger than QVB8R for those tables). A pack-time PM-aligned tiling (each head
 range / column block coded as its own tile set) would keep the QVB8R size; see the design doc.
 """
@@ -22,8 +22,8 @@ def qvb8r_to_qvb8(lin, check=True):
     pass 2 packs each chunk's rows straight into the host buffer -- peak GPU memory is one chunk, not the table
     (a 248k x 5120 output head would need 5 GB as one fp32 decode)."""
     from qv_band.formats.qvb8.module import QVBandLinearV8
-    from qv_band.formats.qvb8r.module import _load_ext
-    ext = _load_ext()
+    from qv_band.backends import device as qdev
+    ext = qdev.HW.qvb8r_kernels()
     Q, P = lin.out_features, lin.in_features
     dev = lin.min_s.device
     mn_all, ts_all = lin.min_s.float(), lin.tau_s.float()

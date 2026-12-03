@@ -26,8 +26,8 @@ SHARE_ROWS_PER_TILE = int(os.environ.get("QV_QVB8R_SHARE_T", "1"))
 @torch.no_grad()
 def _share_ids(lin, rows=None, cols=None):
     """ids (np.int32) of the share, plus the share's original row indices. rows: list of (r0, r1); cols: (c0, c1)."""
-    from qv_band.formats.qvb8r.module import _load_ext
-    ext = _load_ext()
+    from qv_band.backends import device as qdev
+    ext = qdev.HW.qvb8r_kernels()
     Q, P = lin.out_features, lin.in_features
     dev = lin.min_s.device
     if rows is not None:
@@ -69,7 +69,8 @@ def _row_bias(lin, rows, device):
     b = lin.bias.detach()
     if rows is not None:
         b = torch.cat([b[a:c] for a, c in rows])
-    return b.to("cpu" if device == "ref" else device)
+    b = b.cpu()                                # always through the host: card-to-card copies are corrupt on some boards
+    return b if device == "ref" else b.to(device)
 
 
 def slice_qvb8r(lin, rows=None, cols=None, device="cuda"):
@@ -89,6 +90,7 @@ def slice_qvb8r(lin, rows=None, cols=None, device="cuda"):
             sh = QVBandLinearV8R.from_packfile(path, device=device, rows=None if rows is None else list(rows), cols=cols,
                                                bias=_row_bias(lin, rows, device) if cols is None else None)
             sh.bf16_gemm = lin.bf16_gemm
+            sh.run_dtype = lin.run_dtype
             return sh, None
     if getattr(lin, "on_disk", False):                       # a header-only module: the fallback needs the table
         lin = QVBandLinearV8R.from_packfile(lin.path, device=device)

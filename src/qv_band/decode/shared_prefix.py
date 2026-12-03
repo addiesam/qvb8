@@ -21,8 +21,8 @@ eviction only frees blobs that no entry and no lease holds. Leases and half-writ
 dropped by the next process that takes the lock.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
-import fcntl
 import mmap
 import os
 import pickle
@@ -113,6 +113,10 @@ class SharedPrefixStore:
         """tag: the pool's file name (the launcher's choice, shared by the servers it starts on this machine). config:
         a fingerprint of everything that decides a saved slot's bytes (config_tag); the first server writes it into
         the pool and a server with a different one is refused (ValueError) instead of restoring foreign state."""
+        if sys.platform != "linux":
+            raise SystemExit(f"--prefix-store shared needs {SHM_DIR}, which only Linux has")
+        import fcntl                             # Linux only; the rest of this module is used on Windows too
+        self._flock, self._EX, self._UN = fcntl.flock, fcntl.LOCK_EX, fcntl.LOCK_UN
         self.tag, self.config = tag, config
         self._tlock, self._tdepth = threading.RLock(), 0
         self.arena_path = os.path.join(SHM_DIR, tag + ".arena")
@@ -137,13 +141,12 @@ class SharedPrefixStore:
         os.close(fd)
         self.base = torch.frombuffer(self._mm, dtype=torch.uint8)
         self.pinned = False
-        if torch.cuda.is_available():
-            # cudaHostRegisterPortable (1): every CUDA context of this process may DMA from it
-            err = torch.cuda.cudart().cudaHostRegister(self.base.data_ptr(), self.size, 1)
-            self.pinned = int(err) == 0
+        if qdev.is_available():
+            # flags 1 (CUDA: cudaHostRegisterPortable): every device context of this process may DMA from it
+            err = qdev.host_register(self.base.data_ptr(), self.size, 1)
+            self.pinned = err == 0
             if not self.pinned:
-                torch.cuda.cudart().cudaGetLastError()       # clear it: a sticky error would fail the next CUDA call
-                print(f"[prefix] shared pool: cudaHostRegister failed ({err}); restores copy through pageable memory",
+                print(f"[prefix] shared pool: page-locking failed ({err}); restores copy through pageable memory",
                       file=sys.__stdout__, flush=True)
         self._own = weakref.WeakKeyDictionary()      # live KV segment object -> (pool uuid, bid, its skeleton)
         self._leases = {}                            # bid -> count held by this process
@@ -156,7 +159,7 @@ class SharedPrefixStore:
     def close(self) -> None:
         """Unregister and unmap (the next mapping at this address must not find it still registered with CUDA)."""
         if getattr(self, "pinned", False):
-            torch.cuda.cudart().cudaHostUnregister(self.base.data_ptr())
+            qdev.host_unregister(self.base.data_ptr())
             self.pinned = False
         self.base = None
         mm, self._mm = getattr(self, "_mm", None), None
@@ -180,14 +183,14 @@ class SharedPrefixStore:
         FileNotFoundError on the rename, and a lost update would drop leases or entries)."""
         with self._tlock:
             if self._tdepth == 0:
-                fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
+                self._flock(self._lock_fd, self._EX)
             self._tdepth += 1
             try:
                 yield
             finally:
                 self._tdepth -= 1
                 if self._tdepth == 0:
-                    fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                    self._flock(self._lock_fd, self._UN)
 
     def _load(self) -> dict:
         try:
@@ -405,8 +408,8 @@ class SharedPrefixStore:
             for t, r in zip(new_small + new_big, refs_small + refs_big):
                 if t.numel():
                     self._view(off, r).copy_(t.reshape(r.shape))
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
+            if qdev.is_available():
+                qdev.synchronize()
         except BaseException:
             # the copy failed (e.g. a CUDA error): give the reserved range and the leases on the re-used blobs back --
             # this process stays alive, so nobody would ever reap them (the range was lost and the re-used blobs could

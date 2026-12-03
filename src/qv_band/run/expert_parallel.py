@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from qv_band.formats.qvb8.tp import split_weighted
+from qv_band.parallel.group import split_weighted
 
 
 def expert_range(n_experts: int, rank: int, world: int, weights=None) -> tuple[int, int]:

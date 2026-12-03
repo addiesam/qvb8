@@ -19,12 +19,16 @@ torch.cuda only, so on XPU the ceiling was registered but never enforced.
 Accepted device values, everywhere, in every modality:
 
     "auto"      CUDA if present, else XPU, else CPU
-    "cuda"      CUDA if present, else falls back to the host guard
+    "cuda"      CUDA
     "cuda:N"    pin to that exact index (single-process multi-GPU)
-    "xpu"       Intel XPU if present
+    "xpu"       Intel XPU
+    "npu"       Huawei Ascend (torch_npu)
     "cpu"       never touch an accelerator
+
+A GPU that is asked for and not there stops the start.
 """
 from __future__ import annotations
+from qv_band.api import device as qdev
 
 import os
 from dataclasses import dataclass
@@ -32,7 +36,7 @@ from typing import Any, Callable, TypeVar
 
 T = TypeVar("T")
 
-DEVICE_CHOICES = ("auto", "all", "cuda", "xpu", "cpu")
+DEVICE_CHOICES = ("auto", "all", "cuda", "xpu", "npu", "cpu")
 
 
 def valid_device(device: str) -> bool:
@@ -62,7 +66,7 @@ class DevicePlan:
     @property
     def index(self) -> int | None:
         """The ordinal for APIs that want an int (Sonic(device_id=...),
-        torch.cuda.mem_get_info(...)). None for XPU and CPU."""
+        qdev.memory(...)). None for XPU and CPU."""
         if self.use_cuda and self.gpu_dev and ":" in self.gpu_dev:
             return int(self.gpu_dev.split(":", 1)[1])
         return 0 if self.use_cuda else None
@@ -78,8 +82,8 @@ class DevicePlan:
         """
         if not self.use_gpu:
             return "cpu"
-        if self.use_xpu:
-            return "xpu"
+        if not self.use_cuda:
+            return self.gpu_dev                  # xpu / npu: one device of that kind
         if self.all_gpus and self.gpu_count > 1:
             return "auto"
         return self.gpu_dev if self.gpu_dev and self.gpu_dev.startswith("cuda:") else "cuda:0"
@@ -89,77 +93,66 @@ class DevicePlan:
         import torch
         return torch.device(self.name)
 
+    @property
+    def kind(self) -> str:
+        """'cuda' | 'xpu' | 'npu' | 'cpu'."""
+        return self.gpu_dev.split(":", 1)[0] if self.gpu_dev else "cpu"
+
     def accelerator(self):
-        """The torch module for this device (torch.cuda / torch.xpu), or None."""
-        if self.use_cuda:
-            import torch
-            return torch.cuda
-        if self.use_xpu:
-            import torch
-            return torch.xpu
-        return None
+        """torch's runtime module for this device (torch.cuda / torch.xpu / torch.npu), or None."""
+        from qv_band.api import device as qdev
+        return qdev.runtime(self.gpu_dev) if self.use_gpu else None
 
     def __str__(self) -> str:
         return self.name
 
 
-def resolve_device(device: str = "auto", *, verbose: bool = False,
-                   strict: bool = False) -> DevicePlan:
-    """Resolve a device value to a DevicePlan.
-
-    strict=False (default): an unavailable accelerator falls back to the host,
-    which is what the LLM path has always done.
-
-    strict=True: a request for a GPU that is not present RAISES, so a machine
-    that must never fall back to a slow CPU run fails immediately instead of
-    quietly taking hours. This is what the TTS/ASR/aligner settings use, and
-    what script_to_video's own resolve_device() has always done -- the two
-    policies are now one function with a flag instead of two functions.
-
-    An unrecognised *string* always raises: that is a typo, not a hardware fact.
+def resolve_device(device: str = "auto", *, verbose: bool = False) -> DevicePlan:
+    """Resolve a device value to a DevicePlan. A GPU that was asked for and is
+    not there stops the start: the CPU never replaces it silently. "auto" means
+    this machine's accelerator, or the CPU when it has none.
     """
     if not valid_device(device):
         raise ValueError(
             f"device must be one of {DEVICE_CHOICES} or 'cuda:<int>', "
             f"got {device!r}")
 
-    import torch
-    have_cuda = torch.cuda.is_available()
-    have_xpu = hasattr(torch, "xpu") and torch.xpu.is_available()
-    gpu_count = torch.cuda.device_count() if have_cuda else 0
+    from qv_band.api import detect
+    acc = detect()     # the accelerator torch found on this machine, if any
+    acc = acc.type if acc is not None else None
+    have_cuda, have_xpu, have_npu = acc == "cuda", acc == "xpu", acc == "npu"
+    gpu_count = qdev.device_count() if have_cuda else 0
 
     def _fail(msg: str):
         raise SystemExit(
-            f"device {device!r} {msg}. Use 'auto' to allow the CPU fallback, "
-            f"or 'cpu' to force it.")
+            f"device {device!r} {msg}. 'cpu' uses the processor; 'auto' uses "
+            f"this machine's GPU if it has one, or else the processor.")
 
     if device == "cpu":
         gpu_dev = None
     elif device == "auto":
-        gpu_dev = ("cuda" if have_cuda else "xpu" if have_xpu else None)
+        gpu_dev = acc
     elif device in ("cuda", "all"):
-        if strict and not have_cuda:
+        if not have_cuda:
             _fail("was requested but no CUDA device is available")
-        gpu_dev = "cuda" if have_cuda else None
+        gpu_dev = "cuda"
     elif device == "xpu":
-        if strict and not have_xpu:
+        if not have_xpu:
             _fail("was requested but no XPU device is available")
-        gpu_dev = "xpu" if have_xpu else None
+        gpu_dev = "xpu"
+    elif device == "npu":
+        if not have_npu:
+            _fail("was requested but no Ascend NPU is available")
+        gpu_dev = "npu"
     else:  # cuda:<int>
         idx = int(device[5:])
         if not have_cuda:
-            # An index into hardware that is not there is not a pin: treat it
-            # like bare "cuda" (host fallback, or a hard failure when strict)
-            # instead of reporting use_cuda=True on a CPU-only machine.
-            if strict:
-                _fail("was requested but no CUDA device is available")
-            gpu_dev = None
-        elif idx >= gpu_count:
+            _fail("was requested but no CUDA device is available")
+        if idx >= gpu_count:
             _fail(f"is out of range; only {gpu_count} CUDA device(s) are "
                   f"visible (valid: cuda:0..cuda:{gpu_count - 1}). "
                   f"Check CUDA_VISIBLE_DEVICES.")
-        else:
-            gpu_dev = device
+        gpu_dev = device
 
     use_gpu = gpu_dev is not None
     use_cuda = use_gpu and gpu_dev.startswith("cuda")
@@ -231,11 +224,18 @@ def accelerator_stats(plan: DevicePlan) -> dict:
     if acc is None:
         return {"device": "cpu", "allocated_gb": 0.0, "peak_gb": 0.0}
     try:
+        i = plan.index                     # the planned card, not the current one (card 0 read 0 for "cuda:1")
         return {"device": plan.name,
-                "allocated_gb": acc.memory_allocated() / 1e9,
-                "peak_gb": acc.max_memory_allocated() / 1e9}
+                "allocated_gb": acc.memory_allocated(i) / 1e9,
+                "peak_gb": acc.max_memory_allocated(i) / 1e9}
     except Exception:
         return {"device": plan.name, "allocated_gb": 0.0, "peak_gb": 0.0}
+
+
+def memory_by_device() -> list[dict]:
+    """For a server's /health: the memory of every device of this service, of all its TP ranks (qv_band device_memory)."""
+    from qv_band.api import device_memory
+    return device_memory()
 
 
 def vram_used_bytes(plan: DevicePlan) -> int:
@@ -252,5 +252,5 @@ def vram_used_bytes(plan: DevicePlan) -> int:
 
 
 __all__ = ["DEVICE_CHOICES", "DevicePlan", "resolve_device", "valid_device",
-           "prepare_inference", "load_timed", "accelerator_stats",
+           "prepare_inference", "load_timed", "accelerator_stats", "memory_by_device",
            "vram_used_bytes"]

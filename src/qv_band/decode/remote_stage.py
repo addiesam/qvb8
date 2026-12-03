@@ -1,4 +1,4 @@
-"""Decoder layers on another machine (design_doc/engine_architecture.md, section 6).
+"""Decoder layers on another machine (design_doc/engine_architecture.md, section 9).
 
 A remote stage runs a contiguous range of decoder layers [a, b) and keeps the cache of those layers. The main
 process (embedding, the other layers, final norm, lm_head, drafter, scheduler) is the continuous-batching engine as
@@ -16,17 +16,23 @@ Main side, `RemoteStage`:
 Stage side, `StageHost`: the same engine class, used for its model preparation and its arming; its cache holds
 placeholders for the layers it does not own.
 
-Failure rule: a lost or failing stage raises stage_link.StageLost in the engine step. Nothing is retried.
+Failure rule: a lost or failing stage raises stage_link.StageLost in the engine step, and the requests of that step
+fail. A stage that answered with an error (StageFailed, e.g. out of memory) keeps its connection. A lost one is
+connected again when the engine is rebuilt after the failed step or, if it is not back by then, at the next request.
+The rebuild clears the stage's cache; the next request clears it before its first action.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import os
 import sys
 import threading
+import weakref
 
 import torch
 
-from qv_band.run.stage_link import Link, StageLost, accept, listen
+from qv_band.common.recover import free_memory
+from qv_band.run.stage_link import Link, StageFailed, StageLost, accept, listen
 
 _SCALARS = (bool, int, float, str)
 
@@ -102,56 +108,170 @@ class RemoteStage:
         self._ops_lock = threading.RLock()
         self._lock = threading.Lock()
         self._next_id = 0
-        self.calls = self.wait_s = 0.0
+        self._clear_with = None           # (tau, residual) of a reset() that the lost stage has not got yet
+        self.calls = self.sent = self.received = 0
+        self.wait_s = 0.0
+        # The first stage can embed the tokens itself: then their ids are sent, 4 bytes for each, not a hidden state
+        # (attach; QV_STAGE_IDS=1). Only for what came out of the embedding unchanged, not for images.
+        self.send_ids = False
+        self._embedded = (None, None)     # (the embedding's last output, its token ids)
+
+    def note_embedding(self, _module, args, output) -> None:
+        self._embedded = (weakref.ref(output), args[0])
+
+    def memory(self) -> list[dict]:
+        """The devices of the stage (its memory message), for /health. While a call holds the link: the last report."""
+        last = getattr(self, "_memory", [])
+        if self.link is None:
+            return [{"stage": self.addr, "alive": False}]
+        if not self._lock.acquire(timeout=0.2):
+            return last
+        try:
+            f, _ = self.link.call("memory", {"ops": []})
+        finally:
+            self._lock.release()
+        self._memory = [{**d, "stage": self.addr} for d in f["devices"]]
+        return self._memory
 
     def connect(self, model) -> None:
         cfg = model.config.get_text_config(decoder=True)
-        self.link = Link.connect(self.addr)
-        f, _ = self.link.call("hello", {"layers": [self.a, self.b], "num_layers": len(model.model.layers),
-                                        "hidden": cfg.hidden_size, "dtype": str(model.dtype).split(".")[1],
-                                        "token": os.environ.get("QV_POOL_TOKEN", "")})
+        self.hello = {"layers": [self.a, self.b], "num_layers": len(model.model.layers),
+                      "hidden": cfg.hidden_size, "dtype": str(model.dtype).split(".")[1]}
+        self.token = os.environ.get("QV_POOL_TOKEN", "")        # read once: a reconnect uses the same one
+        f = self._open()
+        self.where = (f.get("machine"), str(f.get("card") or f.get("device")))      # (machine, card) it computes on
         _log(f"[stage] {self.addr}: layers {self.a}..{self.b - 1} of {len(model.model.layers)} "
              f"on {f.get('device')} ({f.get('pack')})")
+        if self.send_ids and not f.get("embedding"):
+            raise RuntimeError(f"--stage-ids: the stage worker at {self.addr} has no token embedding -- start it with "
+                               f"--stage-embedding")
         if os.environ.get("QV_PREFIX_STORE") == "shared" and not f.get("pool"):
             raise RuntimeError(f"--prefix-store shared: the stage worker at {self.addr} has no prefix pool -- start it "
                                f"with --prefix-store shared too (it keeps its layers of every saved prefix)")
+        from qv_band.run.start_plan import add_remote_memory
+        add_remote_memory(self.memory)                            # /health lists the stage's devices too
+
+    def _open(self) -> dict:
+        link = Link.connect(self.addr)
+        try:
+            f, _ = link.call("hello", {**self.hello, "token": self.token})
+        except StageLost:
+            link.close()
+            raise
+        self.link = link
+        return f
 
     def queue(self, name: str, *args) -> None:
         with self._ops_lock:
             self._ops.append([name, *args])
 
-    def call(self, op: str, fields: dict | None = None, tensors: dict | None = None, device=None):
-        if self.link is None:
-            raise StageLost(f"stage {self.addr} is lost: restart the stage worker, then this server")
+    def call(self, op: str, fields: dict | None = None, tensors: dict | None = None, device=None, after_send=None):
+        """Send a message and wait for its reply. Several calls can be on the link at once (slot groups): each sends
+        under the send lock and takes a number; replies come in the order of the messages, so each caller reads its
+        own when its number is next. after_send(): run once the message is sent, before the reply (the stage gate
+        lets the next group send then, so the round trips overlap)."""
+        if self.link is None and self._clear_with is None:
+            raise StageLost(f"stage {self.addr} is lost (is its worker running?): the next request connects again")
         import time
+        rcv = self.__dict__.setdefault("_rcv", threading.Condition())
         with self._lock:
+            if self.link is None:         # every action since that reset() is still queued: the stage misses nothing
+                self._reconnect()
+                self._seq = self._turn = 0
             fields = dict(fields or {})
             with self._ops_lock:
                 fields["ops"], self._ops = self._ops, []
-            t0 = time.perf_counter()
+            link, t0 = self.link, time.perf_counter()
+            sent = link.sent
+            seq = self.__dict__.get("_seq", 0)
+            self._seq = seq + 1
             try:
-                out = self.link.call(op, fields, tensors, device)
+                link.send(op, fields, tensors)
             except StageLost:
-                self.link.close()
-                self.link = None          # every later call fails at once
+                link.close()
+                self.link = None
                 raise
-            self.calls += 1
-            self.wait_s += time.perf_counter() - t0
-            return out
+            finally:
+                self.sent += link.sent - sent
+        try:
+            if after_send is not None:
+                after_send()
+        finally:
+            with rcv:
+                rcv.wait_for(lambda: self.__dict__.get("_turn", 0) == seq or self.link is not link)
+                try:
+                    if self.link is not link:
+                        raise StageLost(f"stage {self.addr}: the link was lost before this reply")
+                    received = link.received
+                    try:
+                        rop, rf, rt = link.recv(device)
+                    except StageLost:
+                        link.close()
+                        self.link = None
+                        raise
+                    finally:
+                        self.received += link.received - received
+                finally:
+                    self._turn = seq + 1
+                    rcv.notify_all()
+        self.calls += 1
+        self.wait_s += time.perf_counter() - t0
+        if rop == "error":
+            raise StageFailed(f"stage {link.peer}: {op!r} failed there: {rf.get('text')}")
+        return rf, rt
 
     # -- engine cache actions ----------------------------------------------------------------------------------------
     def reset(self, tau: float, residual: int) -> None:
         with self._ops_lock:
             self._ops = []
         if self.link is None:
-            return               # the stage was lost: the engine still builds, and every request fails with StageLost
+            self._clear_with = (tau, residual)
+            try:
+                with self._lock:
+                    self._reconnect()
+            except StageLost as e:         # the engine still builds; the next request tries again
+                _log(f"[stage] {self.addr}: not reachable ({e})")
+            return
         self.call("reset", {"tau": tau, "residual": residual})
+
+    def connected(self) -> bool:
+        """Asked when a request comes and nothing runs. False: the connection is lost, and only a new engine (reset())
+        connects again. A worker that was started again has closed it; without this check, the request would be the
+        first to notice, and fail. (After a reset() that did not reach the stage, the next call connects.)"""
+        with self._lock:
+            if self.link is not None and self.link.lost():
+                _log(f"[stage] {self.addr}: the connection was closed while nothing ran")
+                self.link.close()
+                self.link = None
+            return self.link is not None or self._clear_with is not None
+
+    def _reconnect(self) -> None:
+        self._open()
+        tau, residual = self._clear_with
+        try:
+            self.link.call("reset", {"tau": tau, "residual": residual})
+        except StageLost:
+            self.link.close()
+            self.link = None
+            raise
+        self._clear_with = None
+        _log(f"[stage] {self.addr}: connected again")
 
     def export(self, bi: int):
         """-> state id on the stage, or None when a layer there cannot be exported."""
         self._next_id += 1
         f, _ = self.call("export", {"bi": bi, "id": self._next_id})
         return self._next_id if f["ok"] else None
+
+    def export_later(self, bi: int) -> int:
+        """export, sent with the next message to this stage (it runs before that message's work): the state as it is
+        now, for a caller that may not wait for an answer (inside the stage gate). A failed export is found when the id
+        is imported or persisted."""
+        with self._ops_lock:                         # the threads of several rounds take ids
+            self._next_id += 1
+            sid = self._next_id
+            self._ops.append(["export", bi, sid])
+        return sid
 
     def import_(self, bi: int, sid: int) -> bool:
         return bool(self.call("import", {"bi": bi, "id": sid})[0]["ok"])
@@ -194,19 +314,50 @@ class RemoteStage:
         ring_rows = getattr(past, "_ring_rows", None) if getattr(past, "_ring", None) is not None else None
         fields = {"segs": c.segs, "real_lens": c.real_lens, "cold_rows": c.cold_rows, "caps": caps,
                   "ring_rows": sorted(ring_rows) if ring_rows is not None else None}
-        tensors = {"h": hidden}
+        embedded, ids = self._embedded
+        if self.send_ids and embedded is not None and embedded() is hidden:
+            tensors = {"ids": ids.to(torch.int32)}
+        else:
+            tensors = {"h": hidden}
         _pack_kwargs(kw, fields, tensors)
-        _f, t = self.call("forward", fields, tensors, device=hidden.device)
+        from qv_band.decode import stage_gate as _sg
+        _f, t = self.call("forward", fields, tensors, device=hidden.device, after_send=_sg.leave_early(self.a))
         for li in caps:
             c.capture[li] = t[f"cap{li}"].to(c.capture_dev, non_blocking=True)
         return t["h"]
 
 
+def machine_id() -> str:
+    """Names this machine (the same for every process on it): two stages on one machine and card cannot overlap."""
+    import socket
+    import uuid
+    return f"{socket.gethostname()}/{uuid.getnode():x}"
+
+
+def hardware_id(device) -> str:
+    """The physical card of `device` (its UUID where the driver gives one; CUDA_VISIBLE_DEVICES renames cards, the UUID
+    does not), else the device's name."""
+    try:
+        import torch as _t
+        d = _t.device(device)
+        if d.type == "cuda":
+            return str(_t.cuda.get_device_properties(d).uuid)
+    except Exception:                                   # noqa: BLE001 - only a name for comparing
+        pass
+    return str(device)
+
+
 def attach(model, stages: list) -> None:
     """Route the layers of every stage in `stages` through its link. One call, at load."""
-    if getattr(model, "_qv_stage_gate", None) is not None or os.environ.get("QV_PIPELINE", "").strip():
-        raise RuntimeError("remote stages together with a multi-card --pipeline on the main machine: not built yet")
+    old_gate = getattr(model, "_qv_stage_gate", None)
     layers = model.model.layers
+    if os.environ.get("QV_STAGE_IDS", "0") == "1":
+        first = [st for st in stages if st.a == 0]
+        if not first:
+            raise RuntimeError("--stage-ids: no stage has layer 0")
+        first[0].send_ids = True
+        model.get_input_embeddings().register_forward_hook(first[0].note_embedding)
+        _log(f"[stage] {first[0].addr}: gets token ids (it has the embedding), and hidden states for images")
     taken: set = set()
     for st in stages:
         if not (0 <= st.a < st.b <= len(layers)) or taken & set(st.layers):
@@ -220,6 +371,41 @@ def attach(model, stages: list) -> None:
             layers[i].forward = (lambda h, **kw: h)
     model._qv_remote_stages = tuple(stages)
     model._qv_remote_layers = frozenset(taken)
+    # One stage gate over the local cards and the remote stages (decode/stage_gate.py): slot groups of a decode step
+    # follow each other through them, so every machine computes while the others do.
+    cuts = {0, len(layers)} | {b for _, b in getattr(old_gate, "stage_layers", ())}
+    for st in stages:
+        cuts |= {st.a, st.b}
+    edges = sorted(cuts)
+    from qv_band.decode import stage_gate
+    spans = list(zip(edges, edges[1:]))
+    gate = stage_gate.install(model, spans)
+    # The hardware of each stage: a remote one says where it computes; the local cards are this machine's. Groups
+    # overlap only on different hardware, so the number of groups is the number of distinct (machine, card).
+    me, local = machine_id(), [str(d) for d in getattr(old_gate, "devices", ())]
+    units = set()
+    for k, (lo, hi) in enumerate(spans):
+        st = next((x for x in stages if x.a == lo), None)
+        if st is not None:
+            units.add(getattr(st, "where", (st.addr, "?")))
+        else:
+            span_old = [j for j, (a, b) in enumerate(getattr(old_gate, "stage_layers", ())) if a <= lo < b]
+            if span_old and span_old[0] < len(local):
+                units.add((me, hardware_id(local[span_old[0]])))
+            else:
+                p = next(layers[lo].parameters(), None)
+                units.add((me, hardware_id(p.device) if p is not None else "local"))
+    gate.parallel = len(units)
+    gate.machines = len({m for m, _ in units})
+    _log(f"[stage] {gate.n} stages in layer order {gate.stage_layers} on {gate.parallel} distinct machine/card"
+         + (": slot groups of a step overlap on them" if gate.parallel > 1 else ": one piece of hardware, no slot groups"))
+
+
+def stage_report(model) -> list[dict]:
+    """What went over the link of each remote stage so far. wait_s: waiting for its answers, with its computing."""
+    return [{"stage": st.addr, "layers": [st.a, st.b - 1], "connected": st.link is not None, "calls": st.calls,
+             "sent_mb": round(st.sent / 1e6, 2), "received_mb": round(st.received / 1e6, 2), "wait_s": round(st.wait_s, 2)}
+            for st in getattr(model, "_qv_remote_stages", ())]
 
 
 def attach_from_env(model) -> bool:
@@ -252,6 +438,10 @@ class StageHost:
         self.eng = ContinuousBatchEngine(model, tok)          # model preparation + arming, no drafter
         self.dev = next(model.model.layers[a].parameters()).device
         self.tau = self.residual = None
+        from qv_band.run.placement import holds_embedding
+        self.embed = model.get_input_embeddings() if a == 0 and holds_embedding() else None
+        if self.embed is not None and any(p.is_meta for p in self.embed.parameters()):
+            raise RuntimeError("--stage-embedding: the token embedding of this model was not loaded")
         # --prefix-store shared on the stage worker: this machine's pool for the stage's layers of saved prefixes
         from qv_band.decode.shared_prefix import store_from_env
         self.pool = store_from_env()
@@ -312,6 +502,8 @@ class StageHost:
             sd._ring_apply(self.plan, args[0], args[1])
         elif name == "free":
             self.states.pop(args[0], None)
+        elif name == "export":                       # queued: the state before the message that carries it runs
+            self.states[args[1]] = sd._export_slot_state(past, args[0])
         else:
             raise RuntimeError(f"stage: unknown cache action {name!r}")
 
@@ -330,7 +522,7 @@ class StageHost:
         if op == "reset":
             self._clear()
             self.tau, self.residual = f["tau"], f["residual"]
-            torch.cuda.empty_cache()
+            qdev.empty_cache()
             return {}, None
         if op == "export":
             st = sd._export_slot_state(self._past(), f["bi"])
@@ -338,7 +530,8 @@ class StageHost:
                 self.states[f["id"]] = st
             return {"ok": st is not None}, None
         if op == "import":
-            return {"ok": bool(sd._import_slot_state(self._past(), f["bi"], self.states[f["id"]]))}, None
+            st = self.states.get(f["id"])
+            return {"ok": st is not None and bool(sd._import_slot_state(self._past(), f["bi"], st))}, None
         if op == "persist":
             st = self.states.get(f["id"])
             if st is None or self.pool is None:
@@ -365,6 +558,9 @@ class StageHost:
             else:
                 self.pool.release(got[2])
             return {"ok": ok}, None
+        if op == "memory":
+            from qv_band.run.start_plan import local_memory
+            return {"devices": local_memory()}, None
         if op == "ring_plan":
             self.plan = sd._ring_plan(self._past(), self.ring, f["bi"]) if self.ring is not None else None
             return {"plan": "fail" if self.plan is None else "ok" if self.plan else "none"}, None
@@ -375,7 +571,9 @@ class StageHost:
             theirs = {k: f.get(k) for k in mine}             # (the token is checked above, never echoed)
             if theirs != mine:
                 raise RuntimeError(f"stage and main do not agree: stage {mine}, main {theirs}")
-            return {"device": str(self.dev), "pack": self.pack, "pool": self.pool is not None}, None
+            return {"device": str(self.dev), "pack": self.pack, "pool": self.pool is not None,
+                    "embedding": self.embed is not None, "machine": machine_id(),
+                    "card": hardware_id(self.dev)}, None
         raise RuntimeError(f"stage: unknown message {op!r}")
 
     def _forward(self, f: dict, t: dict):
@@ -385,7 +583,7 @@ class StageHost:
         if caps:
             eng._step_hooks(caps)
         kw = _unpack_kwargs(f, t)
-        h = t["h"]
+        h = t["h"] if "h" in t else self.embed(t["ids"].long())      # ids: only to a stage that said it has the embedding
         self.ring = self.plan = None
         if f["ring_rows"] is not None:
             past._ring, past._ring_rows = {}, set(f["ring_rows"])
@@ -409,7 +607,11 @@ class StageHost:
         srv = listen(port, host)
         _log(f"[stage] layers {self.a}..{self.b - 1} on {self.dev}, listening on {host}:{port}")
         while True:
-            link = accept(srv)
+            try:
+                link = accept(srv)
+            except StageLost as e:
+                _log(f"[stage] {e}")
+                continue
             _log(f"[stage] main connected from {link.peer}")
             self.authed = not self.token                 # every connection proves itself
             try:
@@ -425,6 +627,7 @@ class StageHost:
                     except Exception as e:                # the main side raises StageLost with this text
                         import traceback
                         traceback.print_exc(file=sys.__stdout__)
+                        free_memory(e)                     # before the answer: the main side may send the next one at once
                         link.send("error", {"text": f"{type(e).__name__}: {e}"})
                         continue
                     link.send("ok", rf, rt)
@@ -433,4 +636,4 @@ class StageHost:
             finally:
                 link.close()
                 self._clear()
-                torch.cuda.empty_cache()
+                qdev.empty_cache()

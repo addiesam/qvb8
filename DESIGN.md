@@ -3,7 +3,7 @@
 How the engine works and how each serving mode is built and set. The [README](README.md) says what it can do; this file says how.
 Everything here is taken from the code in `src/`. A mode that is not tested is marked **not tested**.
 
-Contents: [1. Architecture](#1-architecture) · [2. Key capabilities, in detail](#2-key-capabilities-in-detail) · [3. Serving modes](#3-serving-modes-what-each-one-does-and-how-to-set-it) · [4. Choosing a mode](#4-choosing-a-mode) · [5. Reference: requirements, install, options, speed](#5-reference)
+Contents: [1. Architecture](#1-architecture) · [2. Key capabilities, in detail](#2-key-capabilities-in-detail) · [3. Serving modes](#3-serving-modes-what-each-one-does-and-how-to-set-it) · [4. Choosing a mode](#4-choosing-a-mode) · [5. Reference: requirements, install, options, speed](#5-reference) · [6. Extending the engine (plug-ins)](#6-extending-the-engine-plug-ins)
 
 ---
 
@@ -43,11 +43,14 @@ Contents: [1. Architecture](#1-architecture) · [2. Key capabilities, in detail]
 | Layer | What it does | Code |
 |---|---|---|
 | Pack reader | reads a weight as packed ids plus per-row `(min, tau)`; the GPU restores `min + id * tau_s` in the kernel | `qv_band/formats/qvb8`, `qvb8r` |
+| Backend | one class per kind of hardware: memory, streams, graphs, the kernels of each weight format | `qv_band/backends/` |
 | Adapter / target | builds one model's forward and exposes the common `BatchTarget` surface | `qv_band/engine/adapter.py`, `models/` |
+| Chat format | a model's reasoning and tool-call text (Qwen convention by default) | `qv_band/engine/chat_format.py` |
+| Drafters | one plug-in per drafter, one table | `qv_band/decode/drafters/` |
 | Batching engine | continuous batching: prompt chunks and one-token decodes in one batch, prompt-prefix reuse | `engine/target_engine.py` |
 | Speculative layer | decides how many drafts to verify each step | `engine/spec.py` |
 | Static decode | one token of every live request as one CUDA-graph replay | `engine/static_decode.py` |
-| Server | OpenAI API, admission control (`--max-live`, `--max-queue`: full queue gives 429, long wait gives 503) | `ai_engine/servers/llm_server.py` |
+| Server | OpenAI API, admission control (`--max-live`, `--max-queue`: full queue gives 429, long wait gives 503) | `ai_engine/servers/llm_server.py` (HTTP), `llm_model.py` (load, prompts), `llm_runtime.py` (batching) |
 | Router | one endpoint over LLM servers and job servers | `ai_engine/servers/router.py` |
 
 ---
@@ -56,7 +59,7 @@ Contents: [1. Architecture](#1-architecture) · [2. Key capabilities, in detail]
 
 ### 2.1 A full serving engine, not just a format
 
-**One speculative-decoding layer for every model.** A model that drafts for itself (a DFlash / DFlash2 / DSpine drafter, or the DSpark drafter inside Inkling's checkpoint) implements three calls:
+**One speculative-decoding layer for every model.** The drafter is a plug-in (section 6.3): DFlash / DFlash2 / DSpine, the DeepONet family drafter, n-gram, or any of them after n-gram (`n-gram_with_<name>`). A model that drafts for itself (the DSpark drafter inside Inkling's checkpoint) implements three calls:
 `spec_propose` (draft k tokens), `spec_verify` (run the target over `[last] + drafts`, return the logits of every token) and `spec_keep` (keep the accepted prefix, roll the rest back).
 The same plan serves one card, several cards in one process, one process per card, tensor-parallel groups and image prompts.
 
@@ -239,7 +242,7 @@ Pre-cut shares: `QV_TP_SHARD_WRITE=DIR` saves every share a process cuts, `QV_TP
 A TP prefix restores only into the **same split** (`{"tp": [card 0, card 1, ...]}`).
 
 **What it buys:** one message gets faster. Measured on 2 x V100, no P2P, Qwen3.8-27B (~110 tokens): single 16 s, PP 13 s, **TP 7 s**. Card-to-card copies go through host memory on that board, so TP did not beat one card for a model that fits one card (Z-Image).
-**Qwen-family TP server** (`ai_engine/servers/tp_server.py`, launcher `scripts/qwen_tp_server.sh`): one process per card under `torchrun` (NCCL). Rank 0 runs HTTP and the queue and broadcasts each request to every card; decode runs as CUDA graphs with DFlash and exact verification. Two serving shapes, set at start: the default is the single-message speed path (one conversation, DFlash drafter, requests wait in arrival order); `--batch B` (launcher: `USERS=B`) decodes up to **B conversations together**, each in its own slot with its own context of `--max-len` (a drafter is ignored unless `QV_BATCH_DRAFT=1`, because 4 users with a drafter measured 16.7 tok/s in total against 34 for the plain batch). Each request's temperature, top_k and top_p apply in both (temperature 0: greedy); with a drafter, sampled requests use speculative sampling, and the sampled decision is made on card 0 and broadcast to the other cards. Measured on 2 x V100, Qwen3.8-27B: one request 11.5 tok/s, four at once 38.6 tok/s in total (3.4x); the single-user DFlash path runs 27.5 to 35 tok/s. To the router it is one replica (`GET /v1/pool/state`). A model adapter can also opt in to TP without this server (Inkling-2-Mini: `QV_TP_DEVICES=cuda:0,cuda:1 scripts/inkling_server.sh start`).
+**Qwen-family TP server** (`ai_engine.cli.serve llm --tp`, launcher `scripts/qwen_tp_server.sh`): one process per card under `torchrun` (NCCL). Rank 0 runs HTTP and the queue and broadcasts each request to every card; decode runs as CUDA graphs with DFlash and exact verification. Two serving shapes, set at start: the default is the single-message speed path (one conversation, DFlash drafter, requests wait in arrival order); `--batch B` (launcher: `USERS=B`) decodes up to **B conversations together**, each in its own slot with its own context of `--max-len` (a drafter is ignored unless `QV_BATCH_DRAFT=1`, because 4 users with a drafter measured 16.7 tok/s in total against 34 for the plain batch). Each request's temperature, top_k and top_p apply in both (temperature 0: greedy); with a drafter, sampled requests use speculative sampling, and the sampled decision is made on card 0 and broadcast to the other cards. Measured on 2 x V100, Qwen3.8-27B: one request 11.5 tok/s, four at once 38.6 tok/s in total (3.4x); the single-user DFlash path runs 27.5 to 35 tok/s. To the router it is one replica (`GET /v1/pool/state`). A model adapter can also opt in to TP without this server (Inkling-2-Mini: `QV_TP_DEVICES=cuda:0,cuda:1 scripts/inkling_server.sh start`).
 
 ```bash
 MODEL=./models/Qwen3.8-27B_qvb8_1e-3_fp16 DRAFT=./models/Qwen3.8-27B-DFlash2_qvb8_2e-3_fp16 scripts/qwen_tp_server.sh start
@@ -435,7 +438,7 @@ The server speaks the OpenAI chat API: streaming, tool calls (JSON), the reasoni
 GPU only; defaults are in the launcher.
 
 - `--kv-cache qvb8` (certified compressed KV) or `bf16`; `--prefill-linear qvb8`.
-- `--drafter dflash` (DFlash, DFlash2, DSpine, LiLiCorr: the kind is read from the drafter's config), `dspark`, `n-gram`, `n-gram_with_dflash`, or `--draft 0` for none.
+- `--drafter dflash` (DFlash, DFlash2, DSpine, LiLiCorr: the kind is read from the drafter's config), `deeponet` (a DeepONet drafter folder; a family folder serves several targets), `dspark`, `n-gram`, `n-gram_with_dflash`, `n-gram_with_deeponet`, or `--draft 0` for none. Without `--draft`, a block drafter drafts its whole block (DFlash: block size − 1, DeepONet: K); other drafters 8.
 - `--pipeline`, `--pipeline-split`, `--pipeline-reserve-mb` (default 2048 kept free per card).
 - `--kv-window N|auto`, `--kv-host`, `--kv-cold-block T`, `--kv-gpu-reserve-mb M`: older KV in system RAM.
 - `--prefill-chunk N`: a smaller chunk makes a repeated prompt or the next chat turn cheaper; a larger one prefills a new long document faster.
@@ -493,6 +496,70 @@ Qwen3.8-27B qvb8r 2e-3 + DFlash2 qvb8r 5e-3 (K=7), `ATTN=sdpa`, one live request
 | Two cards, `--pipeline auto --prefill-chunk 2048` | 7.9 tok/s | 5.8 tok/s | about 310 tok/s (49 s) | split over both cards |
 
 One card needs the DRAM offload and completed the 15k-token prompt in this test. The V100 has no `causal_conv1d` kernel and no flash-attn, so it uses plain PyTorch paths: the slow, small-memory case, not the speed case.
+
+---
+
+## 6. Extending the engine (plug-ins)
+
+The framework is written once: the server, admission, continuous batching, the speculative layer, the KV cache, prefix pools, the router and every parallel mode (single, PP, DP, TP, over machines). A model, a drafter or a kind of hardware plugs in through one small interface each. The framework never tests for a model name; what differs is data or an override.
+
+```
+                 ai_engine/servers  (llm_server  ->  llm_model  ->  llm_runtime)      one for every model
+                                     |                 |
+              chat format  <---------+                 +-------->  speculative layer (engine/spec.py)
+     qv_band/engine/chat_format.py                                         |
+                                                                           v
+   model adapter  ------------------->  loader / target  <-------  drafter plug-in
+   qv_band/models/<name>/adapter.py      (weights, KV, TP)          qv_band/decode/drafters/<name>
+                                               |
+                                               v
+                                    backend  (qv_band/backends/<hardware>)
+```
+
+### 6.1 Add a model family
+
+Write `src/qv_band/models/<name>/adapter.py` with a subclass of `ModelAdapter` (`qv_band/engine/adapter.py`) and `register()` an instance. Every `models/<name>/adapter.py` present is found at start; a package outside the tree can declare an entry point in the group `qv_band.models` instead. Set only what differs from the defaults:
+
+| Member | What it says |
+|---|---|
+| `matches(config)` | this adapter serves this `config.json` (required) |
+| `serve_defaults()` | its launch defaults (KV cache, prefill chunk, drafter, draft length, attention); a flag always wins |
+| `build_skeleton(...)` / `install(...)` | how to build the model and which layer / cache kinds it uses (a Hugging Face module stack) |
+| `build_target(...)` | a model with its own forward returns a `BatchTarget`; the server batches it with `engine/target_engine.py` |
+| `tp_plan()` | how its tensors are cut for tensor parallel (`parallel/plan.TPPlan`) |
+| `layer_ops(model)` | ops a kernel computes that read no packed weight (norms, short convolutions) |
+| `model._qv_chat_format` | a `ChatFormat` subclass when its reasoning or tool-call text differs from Qwen's |
+
+Everything else (server, batching, KV cache, pools, router, PP / DP / TP, machine stages) then works for it. A launcher is one more `scripts/<model>_server.sh` that names the pack.
+
+### 6.2 Add a chat convention
+
+Subclass `ChatFormat` (`qv_band/engine/chat_format.py`) and override what differs: `prepare_messages`, `split` (reasoning / answer), `parse_tool_calls`, `new_stream_gate` (a reply that opens its own `<think>`). The adapter sets it on the model. The server's stream, tool-call and reasoning code call only these methods.
+
+### 6.3 Add a drafter
+
+One module in `src/qv_band/decode/drafters/` and one line in its `TABLE`:
+
+```python
+NEEDS_CUDA = True             # no CPU path
+NEEDS_DRAFT_MODEL = True      # --draft-model must name its folder
+
+def default_k(draft_model):   # optional: drafts per step when --draft is not given
+    return 7
+
+def build(target, opts):      # target: model, pack, tok, use_cuda, device;  opts: draft_model, draft_pack, max_ctx
+    return MyDrafter(...)     # reset / append / propose / fork (+ observe_features for hidden-state drafters)
+
+# optional: TP = True and split_tp(drafter, tp, weights) to run in the tensor-parallel decoders
+```
+
+`--drafter <name>` and `--drafter n-gram_with_<name>` then work in every server mode; no decode loop or server code changes. The drafter is untrusted: a wrong draft costs speed, never output (the target verifies every token).
+
+**The DeepONet drafter** (`drafters/deeponet/`) is an example. A family folder (`config.json` with `"format": "deeponet-drafter/family-1"`) holds a shared core and one adapter per target. At start the loader reads the target's `(hidden_size, num_hidden_layers, vocab_size)`, picks the entry with all three equal, maps its adapter and draft vocabulary in, and logs `DeepONet drafter: family <name> -> adapter <target>, layers [...]`. No match stops the start with the list of served targets. A single-target folder loads as before.
+
+### 6.4 Add a kind of hardware
+
+One `Backend` subclass in `src/qv_band/backends/<kind>/` (`backends/base.py` lists every method with the generic default): memory and streams, CUDA-graph-like capture, the plan and kernels of each weight format (`bind_linear`, `linear_plan`, `qvb8r_codec`, `restore_qvb8`, `warm_kernels`), and the fused small ops (norms, SwiGLU, RoPE). `backends.open(device)` picks the class from the device type once at start; the rest of the engine calls the backend and never tests for the hardware. A backend that lacks a fused op inherits the generic PyTorch one, so a new card runs first and gets faster as its kernels are added. Tested backends: CUDA (V100, GB10).
 
 ---
 

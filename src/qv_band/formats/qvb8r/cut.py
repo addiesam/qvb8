@@ -12,7 +12,7 @@ the touched part of the stream (no symbol written) and 32 start states per new t
 
 Limits: c0 a multiple of 64 (a symbol pair: lane j holds columns 32 s + j, renormalised once per pair) and the share
 width a multiple of 128 (every kernel's P). Anything else returns (None, reason) and the caller falls back.
-Used by every Tensor Parallel loader (LLM run/tp_qwen35.py, DiT run/tp_dit.py, ...) through
+Used by every Tensor Parallel loader (LLM parallel/build.py, DiT run/tp_dit.py, ...) through
 QVBandLinearV8R.from_packfile(path, rows=..., cols=...)."""
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ def can_cut(P: int, cols) -> str | None:
 def cut_dict(d: dict, rows=None, cols=None):
     """d: a .qvb8r file dict (container.read). rows: list of (r0, r1) output-row ranges (share row order = this order)
     or None; cols: (c0, c1) or None. -> (share dict, keep mask over d['esc_idx']) or (None, reason)."""
-    from .module import _load_ext
+    from qv_band.backends import device as qdev
     Q, P, T = int(d["Q"]), int(d["P"]), int(d["T"])
     why = can_cut(P, cols)
     if why:
@@ -94,7 +94,7 @@ def cut_dict(d: dict, rows=None, cols=None):
     if len(stop_t):
         o = np.lexsort((stop_p, stop_t))
         tab = _tab(d)
-        cs, cp = _load_ext().cut_points(torch.from_numpy(words.view(np.int32)), torch.from_numpy(off),
+        cs, cp = qdev.HW.qvb8r_codec().cut_points(torch.from_numpy(words.view(np.int32)), torch.from_numpy(off),
                                         torch.from_numpy(states.view(np.int64).reshape(-1)), torch.from_numpy(tiles),
                                         torch.from_numpy(tab.view(np.int32)), torch.from_numpy(stop_t[o]),
                                         torch.from_numpy(stop_p[o]))

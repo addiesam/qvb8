@@ -31,7 +31,7 @@ def tensor_key_to_module(key: str) -> str:
     return key
 
 
-def _resolve(model: nn.Module, dotted: str):
+def resolve_module(model: nn.Module, dotted: str):
     obj = model
     for p in dotted.split("."):
         obj = getattr(obj, p)

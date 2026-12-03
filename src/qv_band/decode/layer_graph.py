@@ -20,6 +20,7 @@ but measured no gain on the dual V100 (0.227 vs 0.208 s per verify step) -- the 
 rest of the step is Python work elsewhere.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import os
 
@@ -34,6 +35,9 @@ def _side_attrs(obj) -> dict:
     return {k: v for k, v in vars(obj).items() if k.startswith(_SIDE_PREFIX)}
 
 
+_DEBUG = bool(os.environ.get("QV_LAYER_GRAPH_DEBUG"))
+
+
 class _LayerGraph:
     def __init__(self, layer, prev_forward):
         self.layer = layer
@@ -43,14 +47,13 @@ class _LayerGraph:
         self.graphs: dict = {}
         self.seen: set = set()
         self.state_ptrs = None
-        self.disabled = False
 
     def _eligible(self, x, past):
-        if self.disabled or not torch.is_tensor(x) or not x.is_cuda or x.dim() != 3 or x.shape[0] != 1:
+        if not torch.is_tensor(x) or x.dim() != 3 or x.shape[0] != 1:
             return None
-        if not (2 <= x.shape[1] <= MAX_ROWS) or torch.cuda.is_current_stream_capturing():
+        if not (2 <= x.shape[1] <= MAX_ROWS) or qdev.capturing_stream():
             return None
-        if not getattr(self, "_told", False) and os.environ.get("QV_LAYER_GRAPH_DEBUG"):
+        if not getattr(self, "_told", False) and _DEBUG:
             self._told = True
             print(f"[layer-graph debug] layer {self.idx}: x on {x.device}, layer param on {self.dev}", flush=True)
         if x.device != self.dev:
@@ -89,8 +92,6 @@ class _LayerGraph:
                 self.seen.add(key)
                 return self.prev(hidden_states, *args, **kwargs)
             ent = self._capture(hidden_states, args, kwargs, cl, key)
-            if ent is None:
-                return self.prev(hidden_states, *args, **kwargs)
         g, sin, sout, side = ent
         if _CHECK:
             return self._check(g, sin, sout, side, cl, hidden_states, args, kwargs, key)
@@ -123,34 +124,19 @@ class _LayerGraph:
         dev = x.device
         sin = torch.empty_like(x)
         sin.copy_(x)
-        before = _side_attrs(cl)
-        try:
-            with torch.cuda.device(dev):
-                s = capture_stream_for(dev)
-                s.wait_stream(torch.cuda.current_stream(dev))
-                g = torch.cuda.CUDAGraph()
-                # PRIVATE pool (pool=None), not the shared per-card one: the rollback capture this forward leaves on
-                # the cache layer stays alive until the step ends, and in a shared pool it can sit in memory that a
-                # later replay of another graph (an attention layer's MLP graph) uses as scratch -- the rollback
-                # then restores garbage state and the model degenerates into repetition.
-                with torch.cuda.graph(g, pool=None, stream=s, capture_error_mode="thread_local"):
-                    sout = self.prev(sin, *args, **kwargs)
-                torch.cuda.current_stream(dev).wait_stream(s)
-        except Exception as e:                           # not capturable here: eager for this layer from now on
-            print(f"[layer-graph] layer {self.idx}: capture failed ({type(e).__name__}: {str(e)[:160]}); eager",
-                  flush=True)
-            torch.cuda.synchronize(dev)
-            for k in list(_side_attrs(cl)):
-                if k not in before:
-                    delattr(cl, k)
-            for k, v in before.items():
-                setattr(cl, k, v)
-            self.disabled = True
-            return None
-        if isinstance(sout, tuple):                      # some transformers versions return (hidden,) tuples
-            self.disabled = True
-            print(f"[layer-graph] layer {self.idx}: tuple output, eager", flush=True)
-            return None
+        with qdev.device_ctx(dev):                       # a failure ends the request; the next one tries again
+            s = capture_stream_for(dev)
+            s.wait_stream(qdev.current_stream(dev))
+            g = torch.cuda.CUDAGraph()
+            # PRIVATE pool (pool=None), not the shared per-card one: the rollback capture this forward leaves on
+            # the cache layer stays alive until the step ends, and in a shared pool it can sit in memory that a
+            # later replay of another graph (an attention layer's MLP graph) uses as scratch -- the rollback
+            # then restores garbage state and the model degenerates into repetition.
+            with torch.cuda.graph(g, pool=None, stream=s, capture_error_mode="thread_local"):
+                sout = self.prev(sin, *args, **kwargs)
+            qdev.current_stream(dev).wait_stream(s)
+        if isinstance(sout, tuple):
+            raise RuntimeError("QV_LAYER_GRAPH=1 does not work with this transformers version: its layers return tuples")
         side = _side_attrs(cl)
         ent = (g, sin, sout, side)
         self.graphs[key] = ent
@@ -159,7 +145,7 @@ class _LayerGraph:
 
 def install(model) -> int:
     """Wrap every linear-attention decoder layer of `model` (Qwen3.5 / 3.6 / 3.8 hybrids). Returns how many."""
-    if os.environ.get("QV_LAYER_GRAPH", "0") != "1" or not torch.cuda.is_available():
+    if os.environ.get("QV_LAYER_GRAPH", "0") != "1" or not qdev.HW.caps.graphs:
         return 0
     layers = getattr(getattr(model, "model", None), "layers", None) or []
     n = 0

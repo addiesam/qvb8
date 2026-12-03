@@ -34,7 +34,12 @@ Storage layout (little-endian throughout):
     [ Q * 4 B     ] row_tau_s      fp32, the row's bucket step
     [ Q * 1 B     ] row_nbits      uint8, bits per index in this row
     [ Q * 8 B     ] row_bit_off    uint64, this row's first index bit
-    [ ceil(total_bits/8) B ] ids   bit-packed, row-major, LSB-first
+    [ escapes     ] see below
+    [ ceil(total_bits/8) + 8 B ] ids   bit-packed, row-major, LSB-first
+v9 / v10 / v11 differ in where the escapes sit (see unpack_tensor):
+  v9, or escape mode 0:  n_esc * 8 B flat index, n_esc * 4 B fp32 value, THEN the ids
+  escape mode 1:         fp32 pool (index, value), FP8 pool (index, code), Q * 4 B row scales, THEN the ids
+The ids end the blob and carry 8 trailing pad bytes (pack_bits_rows) so a reader may load a whole word there.
 
 Rows are bit-packed back to back with NO padding between them, so a
 row's ids start at an arbitrary bit position -- row_bit_off records it.
@@ -161,36 +166,26 @@ def _combine_escapes(e32_idx: np.ndarray, e32_vals: np.ndarray,
     return esc_idx[order], esc_vals[order]
 
 
-# Dekker split factor for fp32: 2^ceil(24/2) + 1.
-_DEKKER_SPLIT = np.float32(4097.0)
-
-
 def fma32(a: np.ndarray, b, c: np.ndarray) -> np.ndarray:
     """Correctly-rounded a*b + c in fp32, matching the CUDA kernel's fmaf.
 
-    A plain `c + a*b` rounds twice, once on the product and once on the
-    sum, and diverges from the fused result wherever c and a*b nearly
-    cancel. TwoProduct (Dekker split) and TwoSum recover both rounding
-    errors exactly in fp32; adding them back reproduces the single-rounded
-    value, so calibration certifies the number inference computes.
+    A plain `c + a*b` rounds twice and diverges from the fused result. Here the product of two fp32 values is exact
+    in fp64; the fp64 sum is rounded to ODD (TwoSum gives its error, which sets the last bit when inexact); an
+    fp64 round-to-odd value then narrows to fp32 with the same result as one rounding of the exact value.
 
-    numpy only: this runs in pack_model_qvb8's forked workers, where
-    importing torch deadlocks the pool.
+    numpy only: this runs in pack_model_qvb8's forked workers, where importing torch deadlocks the pool.
     """
-    a = np.asarray(a, dtype=np.float32)
-    b = np.asarray(b, dtype=np.float32)   # scalar or per-row, broadcast
-    prod = (a * b).astype(np.float32)
-    ca = (_DEKKER_SPLIT * a).astype(np.float32)
-    ah = (ca - (ca - a)).astype(np.float32)
-    al = (a - ah).astype(np.float32)
-    cb = (_DEKKER_SPLIT * b).astype(np.float32)
-    bh = (cb - (cb - b)).astype(np.float32)
-    bl = (b - bh).astype(np.float32)
-    perr = (((ah * bh - prod) + ah * bl) + al * bh + al * bl).astype(np.float32)
-    ssum = (c + prod).astype(np.float32)
-    bv = (ssum - c).astype(np.float32)
-    serr = ((c - (ssum - bv)) + (prod - bv)).astype(np.float32)
-    return (ssum + (serr + perr)).astype(np.float32)
+    a = np.asarray(a, dtype=np.float32).astype(np.float64)
+    b = np.asarray(b, dtype=np.float32).astype(np.float64)    # scalar or per-row, broadcast
+    c = np.asarray(c, dtype=np.float32).astype(np.float64)
+    p = a * b                                                 # exact: 24 + 24 bits
+    s = np.asarray(p + c)
+    bv = s - p
+    err = (p - (s - bv)) + (c - bv)                           # exact sum = s + err
+    bits = s.view(np.int64) if s.ndim else np.frombuffer(s.tobytes(), np.int64).reshape(())
+    fix = np.isfinite(s) & (err != 0) & ((bits & 1) == 0)
+    s = np.where(fix, np.nextafter(s, np.where(err > 0, np.inf, -np.inf)), s)
+    return s.astype(np.float32)
 
 
 def reconstruct(min_s: np.ndarray, tau_s: np.float32, ids: np.ndarray,
@@ -376,9 +371,16 @@ def read_header(blob: bytes):
         _HEADER_FMT_V9, blob[:HEADER_BYTES])
     if magic != MAGIC:
         raise Qvb8Error(f"not a QVB8 blob (magic {magic:#x})")
-    if version not in (9, VERSION):
-        raise Qvb8Error(f"QVB8 version {version}, expected {VERSION} (or 9)")
+    if version not in (9, 10, VERSION):
+        raise Qvb8Error(f"QVB8 version {version}, expected {VERSION} (or 9, 10)")
     return Q, P, tau, n_esc
+
+
+def check_nbits(nbits: np.ndarray, where: str = "") -> None:
+    """A row wider than MAX_CERTIFIED_NBITS is outside the format's certificate: refuse the pack."""
+    if len(nbits) and int(nbits.max()) > MAX_CERTIFIED_NBITS:
+        raise Qvb8Error(f"{where or 'qvb8 pack'}: a row has {int(nbits.max())} bits per index, more than the certified "
+                        f"{MAX_CERTIFIED_NBITS}")
 
 
 def unpack_tensor(blob: bytes):
@@ -409,6 +411,7 @@ def unpack_tensor(blob: bytes):
     tau_s = np.frombuffer(blob, "<f4", count=Q, offset=cur).copy(); cur += 4 * Q
     nbits = np.frombuffer(blob, np.uint8, count=Q, offset=cur).astype(np.int64); cur += Q
     bit_off = np.frombuffer(blob, "<u8", count=Q, offset=cur).astype(np.int64); cur += 8 * Q
+    check_nbits(nbits)
     if version == 9 or esc_mode == 0:
         if version == 9:
             n_fp8 = 0

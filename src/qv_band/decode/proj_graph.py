@@ -8,9 +8,11 @@ when called with that same input tensor (identity check), so the stock forward i
 
 The first output is returned as a clone (the conv cache may keep a slice of it past this step); the rest are the
 graph's static outputs, consumed within the same layer call. Rows 2..MAX_ROWS only (verify / decode); anything else
-(prefill chunks, a different input) runs eagerly. QV_PROJ_GRAPH=0 turns it off.
+(prefill chunks, a different input) runs eagerly. QV_PROJ_GRAPH=0 turns it off. A capture that fails ends the request;
+the next one tries it again.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import os
 
@@ -40,18 +42,16 @@ class _Lead(torch.nn.Module):
 
     def forward(self, x):
         rows = x.numel() // x.shape[-1]
-        if not x.is_cuda or torch.cuda.is_current_stream_capturing() or not (2 <= rows <= MAX_ROWS):
+        if qdev.capturing_stream() or not (2 <= rows <= MAX_ROWS):
             self.last_in = None
             return self.mods[0](x)
         key = (tuple(x.shape), x.dtype, x.device)
         ent = self._g.get(key)
         if ent is None:
-            if key not in self._seen or key in self._g:      # first sighting, or capture failed before
+            if key not in self._seen:                        # first sighting
                 self._seen.add(key)
                 return self._eager(x)
             ent = self._capture(x, key)
-            if ent is None:
-                return self._eager(x)
         g, sin, souts = ent
         sin.copy_(x)
         g.replay()
@@ -59,23 +59,17 @@ class _Lead(torch.nn.Module):
         return souts[0].clone()
 
     def _capture(self, x, key):
+        from qv_band.formats.qvb8.moe_graph import pool_for
         sin = x.detach().clone()
-        s = torch.cuda.Stream(device=x.device)
-        s.wait_stream(torch.cuda.current_stream(x.device))
-        try:
-            with torch.cuda.stream(s):
-                [m(sin) for m in self.mods]                  # warm on the capture stream
-            torch.cuda.current_stream(x.device).wait_stream(s)
-            g = torch.cuda.CUDAGraph()
-            from qv_band.formats.qvb8.moe_graph import pool_for
-            pool = pool_for(x.device) if self._pool == "per-device" else self._pool
-            with torch.cuda.device(x.device), torch.cuda.graph(g, pool=pool, stream=s, capture_error_mode="thread_local"):   # see moe_graph
-                souts = [m(sin) for m in self.mods]
-        except Exception as e:                               # not capturable: stay eager for this shape
-            print(f"[proj-graph] capture failed for {key[0]} ({type(e).__name__}: {e}); eager", flush=True)
-            torch.cuda.synchronize(x.device)
-            self._g[key] = None
-            return None
+        s = qdev.Stream(device=x.device)
+        s.wait_stream(qdev.current_stream(x.device))
+        with qdev.stream(s):
+            [m(sin) for m in self.mods]                      # warm on the capture stream
+        qdev.current_stream(x.device).wait_stream(s)
+        g = torch.cuda.CUDAGraph()
+        pool = pool_for(x.device) if self._pool == "per-device" else self._pool
+        with qdev.device_ctx(x.device), torch.cuda.graph(g, pool=pool, stream=s, capture_error_mode="thread_local"):   # see moe_graph
+            souts = [m(sin) for m in self.mods]
         self._g[key] = (g, sin, souts)
         return self._g[key]
 
@@ -98,7 +92,7 @@ class _Follow(torch.nn.Module):
 
 def install(model) -> int:
     """Group the input projections of every module that has all of a GROUPS entry. Returns how many groups."""
-    if os.environ.get("QV_PROJ_GRAPH", "1") == "0" or not torch.cuda.is_available():
+    if os.environ.get("QV_PROJ_GRAPH", "1") == "0" or not qdev.HW.caps.graphs:
         return 0
     pool = "per-device"       # one pool per card (moe_graph.pool_for): layers may be split over two GPUs
     n = 0

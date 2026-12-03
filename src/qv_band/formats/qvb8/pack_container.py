@@ -1,5 +1,6 @@
 """pack_container: QVB8 pack reader (release build -- the pack writer / calibration is not included)."""
 from __future__ import annotations
+from qv_band.formats.qvb8.decode import check_nbits
 import struct
 from typing import Literal
 import numpy as np
@@ -73,6 +74,7 @@ def unpack_formula(blob: bytes, *, skip_bit_decode: bool=False, fp16_list=None, 
     cur += 4 * Q
     nbits = np.frombuffer(blob, np.uint8, count=Q, offset=cur).copy()
     cur += Q
+    check_nbits(nbits, where)
     bit_off = _bit_offsets_from_nbits(nbits, P)
     payload_bytes = _bits_payload_bytes(nbits, P)
     buf = np.frombuffer(blob, np.uint8, count=payload_bytes + 8, offset=cur).copy()

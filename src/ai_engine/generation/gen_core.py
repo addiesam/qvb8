@@ -70,7 +70,7 @@ class DEFAULTS:
     # (the model's window), so the CLIENT's max_tokens is what limits a reply; memory is limited by the server's flags.
     MAX_OUTPUT_TOKENS = 1 << 30
 
-    MEMORY_LIMIT_GB = 48.0
+    MEMORY_LIMIT_GB = None       # no cap: only a launcher sets one (--max-memory-gb)
 
     # KV-cache method -- ONE named preset, not a pile of independent flags.
     # See KV_CACHE_PRESETS for the full menu.
@@ -147,11 +147,9 @@ class DEFAULTS:
     PREFILL_CHUNK = int(os.environ.get("QV_BAND_PREFILL_CHUNK", "512"))
 
     # Speculative draft tokens proposed per step. 0 disables drafting.
-    # DRAFT_K is the default for the non-DFlash drafters (mtp / n-gram ...); a DFlash drafter (dflash,
-    # n-gram_with_dflash) defaults to its full block (block_size - 1 from its config.json), and to DRAFT_K_DFLASH
-    # only if that cannot be read. An explicit --draft / draft_k always wins.
+    # DRAFT_K is the default of a drafter whose plug-in has no default_k (n-gram, mtp ...); a block drafter (dflash,
+    # deeponet) drafts its whole block by default (its plug-in's default_k). An explicit --draft / draft_k always wins.
     DRAFT_K = 8
-    DRAFT_K_DFLASH = 7
     # DFlash: the model's own trained block drafter (qv_band.decode.
     # dflash_draft). Measured 1.7-3.2x over plain decoding on the 9B/27B/
     # 35B-A3B packs. A model with no DFlash drafter uses n-gram instead.
@@ -225,7 +223,12 @@ KV_CACHE_PRESETS: dict[str, str] = {
 KV_CACHE_CHOICES = tuple(k for k in KV_CACHE_PRESETS if k != "int8")   # the int8 KV baseline is not in the release
 
 
-DRAFTER_CHOICES = ("dflash", "n-gram", "n-gram_with_dflash", "dspark")
+# Drafters are plug-ins (qv_band.decode.drafters: one interface, one table). Tools that are not part of the engine add
+# theirs here: the DeepONet sample recorder.
+from qv_band.api import drafters as _drafters  # noqa: E402
+EXTRA_DRAFTERS = {}
+DRAFTER_CHOICES = _drafters.names(EXTRA_DRAFTERS)
+DrafterBuildError = _drafters.DrafterBuildError
 
 # Which weights the DFlash drafter runs -- see DEFAULTS.DRAFT_PACK.
 #   dense = the plain HF checkpoint (fastest on the 27B/9B; the default)
@@ -301,8 +304,9 @@ def _set_unless_user(name: str, value: str) -> None:
         _ENV_SET_BY_US[name] = value
 
 
-def apply_kv_shadow(model_dir: str, params: "GenParams") -> dict:
-    """Resolve --kv-shadow against the model's real shape and export it.
+def apply_kv_shadow(model_dir: str, params: "GenParams") -> tuple[dict, str]:
+    """Resolve --kv-shadow against the model's real shape and export it. Returns (what /health shows, the lines to
+    print when the model uses it).
 
     WHY AN ENV VAR AND NOT A FUNCTION ARGUMENT. qv_band/kv_cache_qvb8.py
     reads QV_BAND_JOINED_CACHE_MB at IMPORT time (module level, line ~189)
@@ -338,7 +342,7 @@ def apply_kv_shadow(model_dir: str, params: "GenParams") -> dict:
         types = cfg.get("layer_types")
         try:                                                 # a model that runs layers more than once (a loop)
             from types import SimpleNamespace as _NS         # has one cache layer per EXECUTION: its adapter says
-            from qv_band.engine.adapter import find_adapter
+            from qv_band.api import find_adapter
             _ad = find_adapter(_NS(**raw))
             _ex = _ad.execution_layer_types(raw) if _ad is not None else None
             if _ex is not None:
@@ -378,17 +382,16 @@ def apply_kv_shadow(model_dir: str, params: "GenParams") -> dict:
     _set_unless_user("QV_BAND_GLOBAL_DENSE_VIEW_MB", str(int(round(glob))))
     covers = params.kv_shadow_covers_tokens(kv_heads, head_dim, n_full)
     ctx = ctx_sz
-    print(f"[kv-shadow] {per_layer:g} MB per layer x {n_full} full-attention layers = {glob:g} MB total "
-          f"(kv_heads={kv_heads} head_dim={head_dim})", flush=True)
+    text = (f"[kv-shadow] {per_layer:g} MB per layer x {n_full} full-attention layers = {glob:g} MB total "
+            f"(kv_heads={kv_heads} head_dim={head_dim})")
     if covers:
         # The number that matters, and the one that used to be unknowable:
         # past this context the shadow stops being cached and every decode
         # step re-expands the whole history.
         flag = "OK" if (ctx and covers >= ctx) else "SHORT of --ctx-size"
-        print(f"[kv-shadow] covers {covers} tokens of context ({flag})",
-              flush=True)
+        text += f"\n[kv-shadow] covers {covers} tokens of context ({flag})"
     return dict(kv_shadow_mode=params.kv_shadow, kv_shadow_mb=per_layer,
-                kv_shadow_global_mb=glob, kv_shadow_covers_tokens=covers)
+                kv_shadow_global_mb=glob, kv_shadow_covers_tokens=covers), text
 
 
 # ---------------------------------------------------------------------------
@@ -434,7 +437,7 @@ class GenParams:
     prefill_linear: str = "qvb8"
 
     # drafting
-    draft_k: int | None = None          # None -> DRAFT_K_DFLASH for a DFlash drafter, else DRAFT_K
+    draft_k: int | None = None          # None -> the drafter plug-in's default_k, else DRAFT_K
     drafter: str = DEFAULTS.DRAFTER
     draft_ctx: int = DEFAULTS.DRAFT_CTX
     draft_model: str = DEFAULTS.DRAFT_MODEL
@@ -444,12 +447,13 @@ class GenParams:
     device: str = "auto"
     # compute dtype of the model: "bf16" / "fp16" (--dtype), None = the model's own (its config). Chosen, never automatic.
     dtype: str | None = None
-    max_memory_gb: float = DEFAULTS.MEMORY_LIMIT_GB
+    max_memory_gb: float | None = DEFAULTS.MEMORY_LIMIT_GB
     # torch intra-op threads when the model runs on CPU. None = the engine's
     # measured default (1, see load_model). An application passes its own
     # setting here; it must not call torch.set_num_threads itself, because
     # load_model runs after it and would silently override the value.
     cpu_threads: int | None = None
+    tp: Any = None                      # qv_band TPOptions: TP over the processes of torchrun (generation/tp_options.py)
 
     def __post_init__(self) -> None:
         if self.kv_cache not in KV_CACHE_PRESETS:
@@ -464,7 +468,8 @@ class GenParams:
             raise ValueError(
                 f"draft_pack must be one of {DRAFT_PACK_CHOICES}, "
                 f"got {self.draft_pack!r}")
-        if self.drafter in ("dflash", "n-gram_with_dflash") and self.draft_model in (None, "", "auto"):
+        if self.drafter in ("dflash", "n-gram_with_dflash") and self.draft_model in (None, "", "auto") \
+                and self.draft_k != 0:
             # Fail here, not later inside build_drafter: a dflash run without
             # a checkpoint is a configuration mistake, and the message must
             # name the flag that fixes it.
@@ -477,14 +482,8 @@ class GenParams:
                 f"device must be one of {DEVICE_CHOICES} or 'cuda:<int>', "
                 f"got {self.device!r}")
         if self.draft_k is None:
-            if self.drafter in ("dflash", "n-gram_with_dflash"):
-                # Full block: a DFlash drafter drafts its whole block in one pass anyway, and verifying 8 or 16 rows
-                # costs about the same here (mma_multi), so k = block_size - 1 (Qwen DFlash2: 8 -> 7; Ripple and
-                # Qwen3.5-9B DFlash: 16 -> 15). DRAFT_K_DFLASH only when the block size cannot be read.
-                blk = _dflash_block_size(self.draft_model)
-                self.draft_k = blk - 1 if blk and blk > 1 else DEFAULTS.DRAFT_K_DFLASH
-            else:
-                self.draft_k = DEFAULTS.DRAFT_K
+            # the drafter's own default (plug-in default_k: a block drafter drafts its whole block), else DRAFT_K
+            self.draft_k = _drafters.default_k(self.drafter, self.draft_model, EXTRA_DRAFTERS) or DEFAULTS.DRAFT_K
         if self.draft_k < 0:
             raise ValueError(f"draft_k must be >= 0, got {self.draft_k}")
         if self.prefill_chunk < 1:
@@ -708,8 +707,8 @@ def add_generation_args(ap, *, include_device_mem: bool = True) -> None:
     ap.add_argument(
         "--draft", dest="draft_k", type=int, default=None,
         metavar="N",
-        help=f"speculative draft tokens proposed per step (default: a DFlash drafter's full block, block_size-1 "
-             f"from its config -- 7 for the Qwen DFlash2 drafters, 15 for Ripple; {DEFAULTS.DRAFT_K} for the "
+        help=f"speculative draft tokens proposed per step (default: a block drafter's whole block from its config -- "
+             f"DFlash block_size-1, DeepONet K; {DEFAULTS.DRAFT_K} for the "
              f"other drafters; 0 disables drafting).")
     _dd = DEFAULTS.DRAFTER
     if os.environ.get("QV_USE_DSPARK"):
@@ -753,16 +752,6 @@ def add_generation_args(ap, *, include_device_mem: bool = True) -> None:
         add_memory_limit_arg(ap, default=DEFAULTS.MEMORY_LIMIT_GB)
 
 
-def _dflash_block_size(draft_dir) -> int | None:
-    """dflash_config.block_size from a DFlash checkpoint or its qvb8 pack (both carry config.json); None if unreadable."""
-    try:
-        import json
-        with open(os.path.join(str(draft_dir), "config.json")) as f:
-            return int(json.load(f).get("dflash_config", {}).get("block_size") or 0) or None
-    except Exception:                                  # noqa: BLE001
-        return None
-
-
 def params_from_args(args) -> GenParams:
     """Build a GenParams from a parsed argparse.Namespace.
 
@@ -781,12 +770,13 @@ def params_from_args(args) -> GenParams:
     # NOT given --draft-model resolves it HERE, once, loudly: the model's own "<name>-DFlash2" / "-DFlash" next to the checkpoints
     # (the same rule llm_server.sh uses); a model without a drafter stops with an error. Without this
     # a launch without --draft-model died with a ValueError for every model.
-    if kwargs.get("drafter") in ("dflash", "n-gram_with_dflash") and kwargs.get("draft_model") in (None, "", "auto"):
+    if kwargs.get("drafter") in ("dflash", "n-gram_with_dflash") and kwargs.get("draft_model") in (None, "", "auto") \
+            and kwargs.get("draft_k") != 0:                  # --draft 0: no drafter, nothing to find
         model = getattr(args, "model", None)
         found = None
         if model:
             try:
-                from qv_band.decode.dflash_draft import find_dflash_draft
+                from qv_band.api import find_dflash_draft
                 found = find_dflash_draft(model)
             except Exception:
                 found = None
@@ -867,13 +857,11 @@ def load_model(model_dir: str, params: GenParams, *, verbose: bool = True
             f"no manifest.json or config.json in {pack} (neither a QV-band pack nor a checkpoint folder)")
 
     gpu_dev, use_gpu, use_cuda = resolve_device(params.device)
-    if use_cuda:
-        # One-launch RMSNorm / gated RMSNorm / SwiGLU in place of the eager op chains (about a
-        # third of a prefill chunk); patches a transformers class only if its source is exactly
-        # the one the kernels reproduce.
-        from qv_band.decode.fused_pointwise import install as _install_fused_pointwise
-        _install_fused_pointwise()
-
+    from qv_band.api import caps_for
+    caps = caps_for(gpu_dev or "cpu")
+    if params.kv_cache not in caps.kv_caches:
+        raise SystemExit(f"--kv-cache {params.kv_cache} does not run on {caps.name}; it runs "
+                         + ", ".join(caps.kv_caches))
     if not use_gpu:
         # qv_anchored_cpu's own thread pool (kernel_cpu_c.py, sized to
         # os.cpu_count()) already saturates every core decoding the packed
@@ -892,14 +880,16 @@ def load_model(model_dir: str, params: GenParams, *, verbose: bool = True
 
     t0 = time.time()
     if use_gpu:
-        from qv_band.run.run_inference import load_qv_model
+        from qv_band.api import load_qv_model
         os.environ["QV_KV_CACHE"] = params.kv_cache      # an adapter's build_target reads it
         os.environ["QV_KV_TAU"] = str(params.kv_tau)
         os.environ["QV_DRAFTER"] = params.drafter or ""       # an adapter that drafts by itself reads them
         os.environ["QV_DRAFT"] = str(params.draft_k)
-        model, tok = load_qv_model(model_dir, None if dense else pack, device=gpu_dev, dtype=params.dtype)
-        from qv_band.formats.qvb8.module import enable_bf16_gemm
+        model, tok = load_qv_model(model_dir, None if dense else pack, device=gpu_dev, dtype=params.dtype,
+                                    tp=params.tp)
+        from qv_band.api import bind_loaded, enable_bf16_gemm
         n_bf16, n_lin = enable_bf16_gemm(model)
+        bind_loaded()                              # an adapter's own model (the others were bound while loading)
         if verbose and n_lin:
             if params.dtype == "fp16":
                 print(f"[load] --dtype fp16: the fp16 path runs; the bf16 GEMM ({n_bf16}/{n_lin} linears are bf16-certified) "
@@ -910,16 +900,20 @@ def load_model(model_dir: str, params: GenParams, *, verbose: bool = True
             from ai_engine.generation.int8_prefill import install as _install_int8_prefill
             _install_int8_prefill(model, pack, verbose=verbose)
     else:
-        from qv_band.run.run_inference_cpu import load_qv_model_cpu
+        from qv_band.api import bind_loaded, load_qv_model_cpu
         model, tok = load_qv_model_cpu(model_dir, pack, verbose=verbose)
+        bind_loaded()                              # the plan binds its packed linears (and prints the plan)
     load_seconds = time.time() - t0
     if use_cuda:
         # the device WITH its index (the pipeline's main card): "cuda" alone is each thread's own current device
-        from qv_band.run.placement import home_device
+        from qv_band.api import home_device
         home = home_device(model)
         if home is not None:
             gpu_dev = str(home)
 
+    if getattr(model, "ctx_size", None):          # its buffers were made for this many positions
+        params.ctx_size = model.ctx_size
+        params._clamp_output_budget()
     params.resolve_ctx_size(model)
 
     return ModelBundle(model=model, tok=tok, pack=pack, gpu_dev=gpu_dev,
@@ -932,132 +926,25 @@ def load_model(model_dir: str, params: GenParams, *, verbose: bool = True
 # ---------------------------------------------------------------------------
 
 
-class DrafterBuildError(RuntimeError):
-    """A drafter failed to build. Always raised: there is no fallback to another drafter."""
+# Drafters are plug-ins (qv_band.decode.drafters: one interface, one table). Tools that are not part of the engine add
+# theirs here: the DeepONet sample recorder.
 
 
 def build_drafter(kind: str, bundle: ModelBundle, *,
                   max_ctx: int = DEFAULTS.DRAFT_CTX,
                   params: "GenParams | None" = None):
-    """Build the drafter object for `kind` ("dflash" | "n-gram" | "mtp" |
-    "dspark" | "n-gram_with_mtp"), or None when kind is falsy or draft is
-    disabled.
-
-    "dflash" reads `params.draft_model` -- the DFlash checkpoint directory,
-    which is REQUIRED (no auto-discovery): a missing or wrong path raises
-    DrafterBuildError rather than silently degrading to n-gram.
-    The CUDA vs CPU builder split is handled here so no interface repeats
-    it.
-
-    A drafter that cannot be built raises DrafterBuildError: not found is not found, nothing is replaced by n-gram.
-    """
-    if not kind:
+    """The drafter `kind` for the loaded target, or None when kind is empty or the target drafts by itself.
+    A drafter that cannot be built raises DrafterBuildError: nothing is replaced by n-gram."""
+    if not kind or getattr(params, "draft_k", None) == 0:   # --draft 0: no drafter
         return None
-    if kind not in DRAFTER_CHOICES:
-        raise ValueError(
-            f"drafter must be one of {DRAFTER_CHOICES}, got {kind!r}")
-
-    model, pack, model_dir = bundle.model, bundle.pack, bundle.pack
-    use_cuda, gpu_dev = bundle.use_cuda, bundle.gpu_dev
-    if getattr(model, "spec_propose", None) is not None:  # the target drafts by itself (engine/spec.py protocol)
+    if getattr(bundle.model, "spec_propose", None) is not None:  # the target drafts by itself (engine/spec.py protocol)
         return None
-
-    def _ngram():
-        from qv_band.decode.ngram_draft import NGramDrafter
-        return NGramDrafter(max_ctx=max_ctx)
-
-    if kind == "n-gram":
-        return _ngram()
-
-    if kind in ("dflash", "n-gram_with_dflash"):
-        from qv_band.decode.dflash_draft import (build_dflash_drafter,
-                                                 find_dflash_pack_for)
-        draft_dir = getattr(params, "draft_model", DEFAULTS.DRAFT_MODEL)
-        # The drafter checkpoint is EXPLICIT: no auto-discovery, no guessing.
-        # A wrong path must fail loudly at startup rather than silently
-        # degrade to n-gram (which costs ~40% throughput and looks like
-        # "the server got slow" instead of "the drafter is missing").
-        if draft_dir in (None, "", "auto"):
-            raise DrafterBuildError(
-                "--drafter dflash needs --draft-model DIR (the DFlash "
-                "checkpoint to load); 'auto' is not accepted any more. "
-                "llm_server.sh fills it in automatically.")
-        draft_dir = os.path.abspath(os.path.expanduser(str(draft_dir)))
-        if not os.path.isdir(draft_dir):
-            # A mistyped path is the usual cause ("...-DFlash" for the
-            # published "...-DFlash2"). Name the checkpoint that IS on disk
-            # instead of only saying "not a directory" -- the caller can
-            # then paste the right path.
-            hint = ""
-            try:
-                from qv_band.decode.dflash_draft import suggest_dflash_draft
-                alt = suggest_dflash_draft(draft_dir)
-                if alt:
-                    hint = (f"; did you mean {alt!r}? "
-                            f"(pass --draft-model {alt})")
-            except Exception:
-                hint = ""
-            raise DrafterBuildError(
-                f"--draft-model {draft_dir!r} is not a directory{hint}")
-        # CUDA only (CPU/XPU have never run DFlash).
-        if not use_cuda:
-            raise DrafterBuildError(f"DFlash drafter {draft_dir!r} needs a CUDA launch")
-        # A qvb8 pack of the drafter cuts its weights to ~52-62%, but the
-        # drafter only ever proposes a BLOCK of 8-16 tokens, so it runs its
-        # GEMMs at M=8..16 where the packed path's overhead dominates its
-        # weight saving -- on the 27B/9B the packed drafter is SLOWER end to
-        # end than the dense one. So the pack is opt-in (--draft-pack), not
-        # automatic: dense is the default (see DEFAULTS.DRAFT_PACK).
-        draft_pack_mode = getattr(params, "draft_pack",
-                                 DEFAULTS.DRAFT_PACK)
-        if draft_pack_mode in ("pack", "auto"):
-            # The pack is looked up from the EXPLICIT drafter path, not from
-            # the target's name: the caller said which drafter to load, so
-            # the packed copy of THAT drafter is the one to use. (For a dense
-            # drafter dir, target_name() yields its basename, e.g.
-            # "Qwen3.8-27B-DFlash2", and the pack is published as
-            # "<that>_qvb8_*".)
-            draft_pack = find_dflash_pack_for(draft_dir)
-        else:                                   # "dense"
-            draft_pack = None
-        try:
-            d = build_dflash_drafter(model, draft_dir, device=gpu_dev or "cpu",
-                                     pack_dir=draft_pack)
-            if kind == "n-gram_with_dflash":
-                from qv_band.decode.dflash_draft import NGramWithDFlashDrafter
-                from qv_band.decode.ngram_draft import NGramDrafter
-                d = NGramWithDFlashDrafter(NGramDrafter(max_ctx=max_ctx), d)
-                print(f"n-gram_with_dflash: n-gram window {max_ctx} + DFlash tail", flush=True)
-            return d
-        except Exception as exc:
-            raise DrafterBuildError(
-                f"dflash drafter failed to build: {exc!r}") from exc
-
-
-
-    try:
-        if kind == "n-gram_with_mtp":
-            if use_cuda:
-                from qv_band.decode.spec_decode import build_n_gram_with_mtp_drafter_cuda
-                return build_n_gram_with_mtp_drafter_cuda(
-                    model, pack, model_dir, max_ctx=max_ctx, device=gpu_dev)
-            from qv_band.decode.spec_decode import build_n_gram_with_mtp_drafter
-            return build_n_gram_with_mtp_drafter(
-                model, pack, model_dir, max_ctx=max_ctx)
-        if kind == "dspark":
-            raise DrafterBuildError("--drafter dspark: this model has no drafter of its own (use --drafter dflash with a drafter pack)")
-        # kind == "mtp"
-        if use_cuda:
-            from qv_band.decode.spec_decode import build_drafter_cuda
-            return build_drafter_cuda(model, pack, model_dir, device=gpu_dev)
-        # NOTE: alias the import -- importing it under the name
-        # "build_drafter" would shadow THIS function inside its own body and
-        # make a recursive call below raise UnboundLocalError.
-        from qv_band.decode.spec_decode import build_drafter as build_mtp_drafter
-        return build_mtp_drafter(model, pack, model_dir)
-    except Exception as exc:
-        raise DrafterBuildError(
-            f"{kind} drafter failed to build: {exc!r}") from exc
+    from types import SimpleNamespace
+    target = SimpleNamespace(model=bundle.model, pack=bundle.pack, tok=bundle.tok, use_cuda=bundle.use_cuda,
+                             device=bundle.gpu_dev)
+    opts = SimpleNamespace(draft_model=getattr(params, "draft_model", DEFAULTS.DRAFT_MODEL),
+                           draft_pack=getattr(params, "draft_pack", DEFAULTS.DRAFT_PACK), max_ctx=max_ctx)
+    return _drafters.build(kind, target, opts, EXTRA_DRAFTERS)
 
 
 # ---------------------------------------------------------------------------
@@ -1115,7 +1002,7 @@ def run_generate(bundle: ModelBundle, drafter, ids, params: GenParams, *,
     speculative_generate is already @torch.no_grad(), so no grad guard is
     added here.
     """
-    from qv_band.decode.spec_decode import speculative_generate
+    from qv_band.api import speculative_generate
     _adapter = getattr(bundle.model, "_qv_adapter", None)
     _own_loop = _adapter.generate_fn() if _adapter is not None else None
     if _own_loop is not None:                 # a model whose stack needs another loop kind (decode/hybrid_generate)

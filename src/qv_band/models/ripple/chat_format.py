@@ -20,6 +20,8 @@ import json
 import re
 import time
 
+from qv_band.engine.chat_format import ChatFormat
+
 THINK_START, THINK_END = "<think>", "</think>"
 _TOOL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 
@@ -93,7 +95,7 @@ class StreamGate:
         return out
 
 
-class RippleChatFormat:
+class RippleChatFormat(ChatFormat):
     name = "ripple"
 
     def split(self, text: str) -> tuple[str | None, str, bool]:

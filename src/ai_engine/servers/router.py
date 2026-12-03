@@ -2,7 +2,7 @@
 (qv_band/design_doc/serving_topology.md). The router is the same for every model; what differs per kind of server is
 only how a backend is scored.
 
-    python -m ai_engine.servers.router --port 8000
+    python -m ai_engine.cli.serve router --port 8000
         --backend v100c1=http://host-b:8080 --backend gb10=http://127.0.0.1:8080       (LLM servers)
         --backend h3c0=http://host-b:8101 --backend h3c1=http://host-b:8102        (job servers)
         --store pc=http://host-c:8082
@@ -25,7 +25,7 @@ model's name, e.g. Qwen3.8-27B); the backends of one model form a group, and a r
 is accepted, as a single server accepts any. With several, an unknown or missing "model" gets --default-model, or 404
 with the list. GET /v1/models lists the models that are up.
 
-    python -m ai_engine.servers.router \
+    python -m ai_engine.cli.serve router \
         --backend v100c1=http://host-b:8080 --backend v100c0=http://host-b:8081 \
         --backend gb10=http://127.0.0.1:8080 \
         --rate v100c1=300/12 --rate v100c0=300/12 --rate gb10=500/15 --port 8000
@@ -61,6 +61,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import math
 import os
 import sys
 import socket
@@ -68,6 +69,8 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from ai_engine.web.base_handler import peer_closed
 
 POST_ROUTES = ("/v1/chat/completions", "/v1/completions", "/generate")
 
@@ -92,8 +95,19 @@ class Replica:
         self.state_time = 0.0                 # when the state now held was ASKED for
         self.lock = threading.Lock()
 
-    def conn(self, timeout: float) -> http.client.HTTPConnection:
-        from qv_band.common import tls
+    def long_conn(self) -> http.client.HTTPConnection:
+        """A connection for work that may take hours: no time limit. TCP keep-alive finds a machine that is gone."""
+        c = self.conn(timeout=10)            # for the connection itself
+        c.connect()
+        c.sock.settimeout(None)
+        c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for opt, val in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, opt):
+                c.sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), val)
+        return c
+
+    def conn(self, timeout: float | None) -> http.client.HTTPConnection:
+        from qv_band.api import tls
         return tls.http_connection(self.host, self.port, timeout)
 
     def queued_seconds(self) -> float:
@@ -124,17 +138,24 @@ RETRYABLE_ERRORS = ("OutOfMemoryError", "CUDA out of memory", "StageUnavailable"
 class AsyncJob:
     """An async job as the router submitted it: enough to run it again on another backend when the one holding it is lost
     (down, restarted without its queue: a 404) or failed through no fault of the request (out of memory on that card, a
-    block stage gone). The client keeps the id it got first; the router answers it from wherever the job runs now."""
-    __slots__ = ("route", "model", "raw", "ctype", "r", "bid", "tried", "moves")
+    block stage gone). The client keeps the id it got first; the router answers it from wherever the job runs now.
+    A job that was RUNNING when its backend ended is not moved: it may be what ended it (out of host RAM, for example),
+    and it could end the next backend too."""
+    __slots__ = ("route", "model", "raw", "ctype", "r", "bid", "tried", "moves", "running")
 
     def __init__(self, route, model, raw, ctype, r, bid):
         self.route, self.model, self.raw, self.ctype, self.r, self.bid = route, model, raw, ctype, r, bid
-        self.tried, self.moves = [], 0
+        self.tried, self.moves, self.running = [], 0, False
+
+
+ENDED = ("the server ended while it ran this job (often: not enough host RAM). Servers started by the launchers start "
+         "again by themselves. The job was not sent to another server, because it could end that one too. Try a "
+         "smaller job, or send this one again")
 
 
 class Router:
     def __init__(self, replicas: list, poll: float, down_after: float, default_max_tokens: int,
-                 queue_timeout: float = 600.0, net_mb_s: float = 3.0, bytes_per_token: float = 41e3,
+                 queue_timeout: float = 0.0, net_mb_s: float = 3.0, bytes_per_token: float = 41e3,
                  pull: str = "cost"):
         self.replicas, self.poll, self.down_after = replicas, poll, down_after
         self.net_mb_s = net_mb_s                     # link speed between two pools, MB/s (learned per pair from pulls)
@@ -502,10 +523,12 @@ class Handler(BaseHTTPRequestHandler):
     # ---- job servers: status, results, panels ----------------------------------------------------------------------
     def _ask(self, r: Replica, method: str, path: str, body: bytes | None = None, timeout: float = 600.0):
         """One request to r, nothing sent to the client yet; -> (status, content type, body) or None (unreachable)."""
+        self._ask_sent = False
         try:
-            c = r.conn(timeout=timeout)
+            c = r.conn(timeout=timeout) if timeout is not None else r.long_conn()
             hdr = {"Content-Type": self.headers.get("Content-Type") or "application/json"} if body is not None else {}
             c.request(method, path, body, hdr)
+            self._ask_sent = True                    # the whole request reached it: from here on it may be working on it
             resp = c.getresponse()
             data = resp.read()
             c.close()
@@ -606,10 +629,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 return self._json(err[0], {"error": err[1]})
             try:
-                ans = self._ask(r, "POST", self.path, raw, timeout=3600.0)
+                ans = self._ask(r, "POST", self.path, raw, timeout=None)
             finally:
                 with r.lock:
                     r.inflight -= 1
+            if ans is None and self._ask_sent:       # it took the job and ended: the job may be the reason (AsyncJob)
+                print(f"[router] {path}: {r.name} ended while it had this job: not sent to another backend", flush=True)
+                return self._json(502, {"error": ENDED})
             # A backend that could not START or FINISH the job through no fault of the request (unreachable, or 503
             # "retryable": a block stage went away) -- nothing of an answer has reached the client, so the job goes to
             # the next backend of the route. Anything else (200, 4xx, a real 500) is the answer.
@@ -673,14 +699,19 @@ class Handler(BaseHTTPRequestHandler):
                     if j.get("status") == "error" and any(e in str(j.get("error") or "") for e in RETRYABLE_ERRORS):
                         why = f"it failed there ({str(j.get('error'))[:80]})"
                     else:
+                        a.running = j.get("status") == "running"
                         if j.get("status") in ("done", "error", "cancelled"):
                             a.raw = b""              # finished: the request body is not needed any more
                         j["id"] = jid
                         if a.moves:
                             j["moved"] = a.moves
                         return self._relay(a.r, 200, "application/json", json.dumps(j).encode())
+            if why is not None and a.running and (ans is None or ans[0] == 404):
+                print(f"[router] job {jid}: {why} while the job ran there: not moved", flush=True)
+                return self._json(200, {"id": jid, "status": "error", "error": ENDED})
             if why is None or not a.raw:
                 return self._relay(a.r, *ans) if ans is not None else self._json(502, {"error": "backend unreachable"})
+            a.running = False
             if not self._resubmit(a, jid, why):
                 if ans is not None:
                     return self._relay(a.r, *ans)
@@ -753,7 +784,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(503, {"error": "no replica up"})
             return self._json(404, {"error": f"model {body.get('model')!r} is not served here; \"model\" must be one of "
                                              f"{group} (or start the router with --default-model)"})
-        deadline = time.time() + self.router.queue_timeout
+        limit = self.router.queue_timeout
+        deadline = time.time() + limit if limit else math.inf
         # the prompt's keys ONCE, outside the lock: it is a tokenization of the whole prompt on a replica (seconds for a
         # long one); under pick_lock and repeated every 0.2 s of waiting it stalled every other request's routing
         nk = self.router.keys_for(body, [r for r in group if r.up])
@@ -765,6 +797,9 @@ class Handler(BaseHTTPRequestHandler):
                     res = _reserve(ranked[0], +1)
             if ranked or why.get("too_long") or not any(r.up for r in group) or time.time() > deadline:
                 break
+            if peer_closed(self.connection):  # the client gave up waiting
+                self.close_connection = True
+                return None
             time.sleep(0.2)
         if not ranked and why.get("too_long"):
             return self._json(413, {"error": f"the prompt ({nk[0]} tokens) plus max_tokens exceeds the context window of "
@@ -775,6 +810,7 @@ class Handler(BaseHTTPRequestHandler):
                                                      else "no replica up (or none can admit this prompt)"})
         t0 = time.time()
         self._busy_retry = 0                 # handler objects serve one connection: reset per request
+        self._last_error = None
         held = ranked[0]                     # the reservation stays until the response ends (or moves on a retry)
         try:
             for cand in ranked:
@@ -789,6 +825,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._pull(r, cand[5])
                 res["fwd"] = time.time()
                 sent = self._forward_post(r, path, raw)
+                if sent is False:
+                    print(f"[router] {path}: {r.name} ended while it had this request: not sent to another replica",
+                          flush=True)
+                    self._json(502, {"error": ENDED})
+                    return
                 if sent is None:             # failed (or refused: full) before any byte reached the client: next replica
                     print(f"[router] {r.name} {'is full' if getattr(self, '_busy_retry', 0) else 'failed before responding'}"
                           f"; trying the next replica", flush=True)
@@ -806,6 +847,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Retry-After", str(busy))
                     self.end_headers()
                     self.wfile.write(b)
+                elif self._last_error is not None:
+                    self._relay(*self._last_error)       # what the last replica said, e.g. out of memory
                 else:
                     self._json(502, {"error": "every replica failed"})
             except OSError:
@@ -837,9 +880,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _forward_post(self, r: Replica, path: str, raw: bytes):
         """Forward one request and stream the answer back. None = failed before anything was sent to the client
-        (the caller may retry elsewhere); True = forwarded (complete, or cut off after bytes were sent)."""
+        (the caller may retry elsewhere); True = forwarded (complete, or cut off after bytes were sent); False = the
+        replica took the request and ended without an answer (not for another replica, see AsyncJob)."""
         try:
-            c = r.conn(timeout=3600)
+            c = r.long_conn()
             c.request("POST", path, raw, {"Content-Type": "application/json", "Content-Length": str(len(raw))})
         except Exception:                           # noqa: BLE001 - nothing sent yet
             return None
@@ -847,7 +891,7 @@ class Handler(BaseHTTPRequestHandler):
         up = c.sock                                 # now: a Connection-close answer sets c.sock = None in getresponse()
 
         def watch():                                # the client left: close the replica link, the replica sees it
-            from ai_engine.web.base_handler import peer_closed      # and stops generating (its own peer check)
+            # and stops generating (its own peer check)
             while not done.wait(1.0):
                 if peer_closed(self.connection):
                     left.set()
@@ -858,17 +902,17 @@ class Handler(BaseHTTPRequestHandler):
                     return
         threading.Thread(target=watch, daemon=True).start()
         try:
-            res = self._relay(r, c)
+            res = self._relay_stream(r, c)
         finally:
             done.set()
         return True if left.is_set() else res      # the client left: nobody to retry for
 
-    def _relay(self, r: Replica, c):
+    def _relay_stream(self, r: Replica, c):
         try:
             resp = c.getresponse()
-        except Exception:                           # noqa: BLE001 - nothing sent yet
+        except Exception:                           # noqa: BLE001 - nothing sent to the client yet
             c.close()
-            return None
+            return False
         if resp.status == 429 or (resp.status == 503 and resp.getheader("Retry-After")):
             # the replica has no room now (its admission control): nothing reached the client, try the next one
             self._busy_retry = max(getattr(self, "_busy_retry", 0), int(resp.getheader("Retry-After") or 5))
@@ -876,7 +920,7 @@ class Handler(BaseHTTPRequestHandler):
             c.close()
             return None
         if resp.status >= 500:
-            resp.read()
+            self._last_error = (r, resp.status, resp.getheader("Content-Type", "application/json"), resp.read())
             c.close()
             return None
         self.send_response(resp.status)
@@ -918,7 +962,7 @@ def _named(items, what):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="ai_engine.servers.router", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="ai_engine.cli.serve router", description=__doc__.split("\n\n")[0])
     ap.add_argument("--backend", action="append", required=True, metavar="NAME=URL", help="a model server of any kind: LLM or job server (repeat)")
     ap.add_argument("--rate", action="append", metavar="NAME=PREFILL/DECODE",
                     help="measured tok/s of a replica (default 300/12)")
@@ -929,7 +973,8 @@ def main(argv=None):
     ap.add_argument("--default-max-tokens", type=int, default=1024, help="decode budget when a request gives none")
     ap.add_argument("--max-inflight", action="append", metavar="NAME=N",
                     help="at most N requests at a time on that replica (one-card V100: 1); others wait in the router")
-    ap.add_argument("--queue-timeout", type=float, default=600.0, help="seconds a request may wait for a free replica")
+    ap.add_argument("--queue-timeout", type=float, default=0.0,
+                    help="seconds a request may wait for a free replica (default 0: no limit)")
     ap.add_argument("--store", action="append", metavar="NAME=URL",
                     help="a prefix store (DRAM-only machine, servers/prefix_store.py): pull donor, never gets requests")
     ap.add_argument("--panel", default=None, metavar="NAME",
@@ -961,7 +1006,7 @@ def main(argv=None):
     router.default_model, router.panel = a.default_model, a.panel
     Handler.router = router
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
-    from qv_band.common import tls as _tls
+    from qv_band.api import tls as _tls
     _tls.wrap_server(srv)                 # TLS when the deployment sets QV_TLS_* (qv_band/common/tls.py)
     print(f"[router] {len(reps)} replicas: " + ", ".join(f"{r.name}={r.url} ({r.prefill_tps:g}/{r.decode_tps:g} tok/s)"
                                                          for r in reps) + f"; listening on {a.host}:{a.port}", flush=True)
@@ -972,4 +1017,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    raise SystemExit("start it with: python -m ai_engine.cli.serve router ...")

@@ -13,6 +13,7 @@ Two deviations from the shipped code, both semantics-preserving:
     exactly 0 for a bias-free relu2 MLP, is added). Only experts that received a token are run here.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import importlib
 import importlib.util
@@ -26,21 +27,20 @@ import torch.nn.functional as F
 _PKG = "qv_nemotron_h_remote"
 
 
+_ON_CUDA = qdev.KIND == "cuda"          # this process's hardware (backends/device.py)
+_NEMO_GEMM = os.environ.get("QV_NEMO_GEMM", "1") != "0"
 _NORM_C = {}
 
 
 def _rmsnorm_fn(x, weight, bias=None, z=None, eps=1e-6, group_size=None, norm_before_gate=True, **_):
     """Grouped gated RMSNorm. Large CUDA inputs (prefill) take a torch.compile'd fusion of the eight elementwise
     passes (10.3 -> 1.8 ms for 4096 x 8192); small ones (decode, inside CUDA graphs) stay eager."""
-    if x.is_cuda and x.numel() // x.shape[-1] > 64 and bias is None and _NORM_C.get("ok", True):
-        try:
-            f = _NORM_C.get("f")
-            if f is None:
-                import torch as _t
-                f = _NORM_C["f"] = _t.compile(_rmsnorm_eager, dynamic=True)
-            return f(x, weight, bias, z, eps, group_size, norm_before_gate)
-        except Exception:
-            _NORM_C["ok"] = False
+    if _ON_CUDA and x.numel() // x.shape[-1] > 64 and bias is None:     # by row count only; a failure is an error
+        f = _NORM_C.get("f")
+        if f is None:
+            import torch as _t
+            f = _NORM_C["f"] = _t.compile(_rmsnorm_eager, dynamic=True)
+        return f(x, weight, bias, z, eps, group_size, norm_before_gate)
     return _rmsnorm_eager(x, weight, bias, z, eps, group_size, norm_before_gate)
 
 
@@ -98,14 +98,9 @@ def _sparse_moe(self, hidden_states, topk_indices, topk_weights):
     (the old loop scanned the whole routing table once per expert), tokens gathered once, results index_add-ed.
     Prefill (rows > _TRACE_MAX) takes the grouped bmm path instead, when the layer has an expert stack."""
     if (hidden_states.shape[0] * hidden_states.shape[1] > _TRACE_MAX
-            and os.environ.get("QV_NEMO_GEMM", "1") != "0"
-            and getattr(self, "_qv_stk", None) is not None
-            and getattr(self, "_qv_grp_ok", True)):
-        try:
-            return _grouped_moe(self, hidden_states, topk_indices, topk_weights)
-        except Exception as exc:
-            self._qv_grp_ok = False
-            print(f"[nemotron] grouped moe disabled: {type(exc).__name__}: {exc}", flush=True)
+            and _NEMO_GEMM
+            and getattr(self, "_qv_stk", None) is not None):
+        return _grouped_moe(self, hidden_states, topk_indices, topk_weights)       # a failure is an error, no other path
     T, k = topk_indices.shape
     out = torch.zeros_like(hidden_states, dtype=topk_weights.dtype)
     flat = topk_indices.reshape(-1)
@@ -131,7 +126,7 @@ def _grouped_moe(self, hidden_states, topk_indices, topk_weights):
     instead of 2*E per-expert decode+GEMM pairs. Same maths; the differences are the padded GEMM shapes
     (rows up to the busiest expert) and the fp16 bmm operands/store (the certified fp16 decode is the
     weight operand, exactly as in the per-expert path). QV_NEMO_GEMM=0 keeps the per-expert loop."""
-    from qv_band.formats.qvb8.module import _load_ext
+    _load_ext = qdev.HW.qvb8_kernels
     T, k = topk_indices.shape
     E = len(self.experts)
     u, d = self._qv_stk
@@ -152,17 +147,15 @@ def _grouped_moe(self, hidden_states, topk_indices, topk_weights):
     xs = hidden_states.index_select(0, tok)
     xpad = xs[pos.clamp_(min=0)].to(torch.float16)             # fp16 bmm operand (the per-expert path narrows too)
     ext = _load_ext()
-    _ei = torch.empty(0, dtype=torch.int64, device=dev)       # _qv_stk exists => no escape entries
-    _ev = torch.empty(0, dtype=torch.float32, device=dev)
     W = ext.decode(u["ids"], u["min_s"].reshape(-1), u["nbits"].reshape(-1),
                    u["bit_off"].reshape(-1), u["P"], u["tau_s"].reshape(-1),
-                   _ei, _ev).view(E, u["Q"], u["P"])
+                   u["esc"], u["esc_vals"]).view(E, u["Q"], u["P"])
     h = torch.bmm(xpad, W.transpose(1, 2))
     h.clamp_min_(0)
     h.mul_(h)                                                  # relu^2, in place
     W = ext.decode(d["ids"], d["min_s"].reshape(-1), d["nbits"].reshape(-1),
                    d["bit_off"].reshape(-1), d["P"], d["tau_s"].reshape(-1),
-                   _ei, _ev).view(E, d["Q"], d["P"])
+                   d["esc"], d["esc_vals"]).view(E, d["Q"], d["P"])
     h = torch.bmm(h, W.transpose(1, 2))
     y = h[e_sorted, rank] * topk_weights.reshape(-1)[order, None]
     out = torch.zeros_like(hidden_states, dtype=topk_weights.dtype)
@@ -182,8 +175,9 @@ def _fla_gla():
         if os.environ.get("QV_NEMO_SSD", "fla") != "torch":
             try:
                 from fla.ops.simple_gla import chunk_simple_gla as fn
-            except Exception:
-                fn = None
+            except Exception as exc:
+                raise SystemExit(f"[nemotron] QV_NEMO_SSD=fla but fla cannot be imported ({type(exc).__name__}: {exc}); "
+                                 "install it or set QV_NEMO_SSD=torch") from exc
         _FLA.append(fn)
     return _FLA[0]
 
@@ -270,7 +264,7 @@ def _mamba2_forward(self, hidden_states, cache_params=None, attention_mask=None)
         self._tr_u[:, :L].copy_(u)
         self._tr_B[:, :L].copy_(Bh)
         self._tr_h0.copy_(h0)
-    elif x.is_cuda and _fla_gla() is not None and L > _TRACE_MAX:                          # prefill chunk: fla's fused scan
+    elif _ON_CUDA and _fla_gla() is not None and L > _TRACE_MAX:                          # prefill chunk: fla's fused scan
         # Mamba-2 SSD == scalar-decay linear attention: h_t = exp(a_t) h_{t-1} + B_t (x) (dt_t x_t), y_t = C_t h_t.
         # fp32 inputs (state error 4e-4 vs 1.9e-3 for bf16: the final state is carried into decode).
         o, ht = _fla_gla()(
@@ -320,33 +314,19 @@ def _flash_ok() -> bool:
         from flash_attn import flash_attn_func
         q = torch.zeros(1, 8, 2, 64, device="cuda", dtype=torch.bfloat16)
         flash_attn_func(q, q, q, causal=True)
-        torch.cuda.synchronize()
+        qdev.synchronize()
         return True
     except Exception:
         return False
 
 
-_CC = {}
-
-
 def _causal_conv1d():
-    """causal_conv1d_fn if it imports AND launches on this GPU (an sm mismatch only shows at the first call);
-    QV_NEMO_CONV=0 keeps the F.conv1d + act path. The test uses the real shape class (dim 10240, kernel 4)
-    so the first real call is never the first launch."""
-    if os.environ.get("QV_NEMO_CONV", "1") == "0":
+    """causal_conv1d_fn, or None: the layer then uses torch. Decided once for the process (layers/conv1d.py)."""
+    from qv_band.layers.conv1d import use_package
+    if not use_package():
         return None
-    f = _CC.get("f")
-    if f is None:
-        try:
-            from causal_conv1d import causal_conv1d_fn
-            x = torch.zeros(1, 10240, 4099, device="cuda", dtype=torch.bfloat16)
-            w = torch.zeros(10240, 4, device="cuda", dtype=torch.bfloat16)
-            causal_conv1d_fn(x, w, None, activation="silu")
-            torch.cuda.synchronize()
-            f = _CC["f"] = causal_conv1d_fn
-        except Exception:
-            f = _CC["f"] = False
-    return f or None
+    from causal_conv1d import causal_conv1d_fn
+    return causal_conv1d_fn
 
 
 def _flash_attention(module, query, key, value, attention_mask, dropout=0.0, scaling=None, **_):
@@ -385,8 +365,9 @@ def rollback(model, cache, keep: int, attn_len_before: int) -> None:
 # ---------------------------------------------------------------------------------------------------------------
 def _stack_experts(mods):
     """Concatenate the packed ids of every expert (see QVBandExpertsV8.build_stack); None when not eligible
-    (escape entries, mixed shapes, odd P)."""
-    if not mods or not mods[0].ids.is_cuda or any(m.esc_idx.numel() for m in mods):
+    (escapes without the fp16 table, mixed shapes, odd P). Escapes are kept as (expert * Q + row) * P + column for the
+    fused kernel and the stacked decode."""
+    if not mods or not mods[0].ids.is_cuda or any(m.esc_idx.numel() and m.fp16_table_missing for m in mods):
         return None
     if any(m.out_features != mods[0].out_features or m.in_features != mods[0].in_features for m in mods):
         return None
@@ -407,12 +388,15 @@ def _stack_experts(mods):
                 tau_s=torch.stack([m.tau_s for m in mods]).contiguous(),
                 nbits=torch.stack([m.nbits for m in mods]).contiguous(),
                 bit_off=torch.stack([m.bit_off + o * 8 for m, o in zip(mods, offs)]).contiguous(),
-                Q=int(mods[0].out_features), P=int(mods[0].in_features))
+                Q=int(mods[0].out_features), P=int(mods[0].in_features),
+                esc=torch.cat([m.esc_idx.to(torch.int64) + e * int(m.out_features) * int(m.in_features)
+                               for e, m in enumerate(mods)]).contiguous(),
+                esc_vals=torch.cat([m.esc_vals.float() for m in mods]).contiguous())
 
 
 def _fused_moe_forward(self, hidden_states):
     """NemotronHMoE.forward on the fused relu^2 expert kernel: router, latent in, experts, latent out, shared."""
-    from qv_band.formats.qvb8.module import _load_ext
+    _load_ext = qdev.HW.qvb8_kernels
     shp = hidden_states.shape
     if shp[0] * shp[1] > _TRACE_MAX:                 # prefill: grouped per-expert GEMMs beat the per-pair kernel
         return type(self).forward(self, hidden_states)
@@ -423,7 +407,8 @@ def _fused_moe_forward(self, hidden_states):
     y = _load_ext().moe_experts_relu2(
         x.contiguous(), idx.contiguous(), w.float(),
         u["ids"], u["min_s"], u["tau_s"], u["nbits"], u["bit_off"], u["Q"], u["P"],
-        d["ids"], d["min_s"], d["tau_s"], d["nbits"], d["bit_off"], d["Q"], d["P"])
+        d["ids"], d["min_s"], d["tau_s"], d["nbits"], d["bit_off"], d["Q"], d["P"],
+        u["esc"], u["esc_vals"], d["esc"], d["esc_vals"])
     return self.fc2_latent_proj(y).view(shp) + self.shared_experts(residuals)
 
 
@@ -434,7 +419,7 @@ class _Graphed:
 
     def __init__(self, mod, kind: str, max_rows: int = 8):
         self.mod, self.orig, self.kind, self.max_rows = mod, mod.forward, kind, max_rows
-        self.graphs, self.disabled = {}, False
+        self.graphs = {}
 
     def _capture(self, key, x, cache):
         try:
@@ -454,12 +439,12 @@ class _Graphed:
                     del self.graphs[k]
                 snap = (cache.conv_states[i].clone(), cache.ssm_states[i].clone())
             call = (lambda t: self.orig(t)) if self.kind == "moe" else (lambda t: self.orig(t, cache_params=cache))
-            side = torch.cuda.Stream()
-            side.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(side):
+            side = qdev.Stream()
+            side.wait_stream(qdev.current_stream())
+            with qdev.stream(side):
                 for _ in range(2):
                     call(static_in)
-            torch.cuda.current_stream().wait_stream(side)
+            qdev.current_stream().wait_stream(side)
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g):
                 static_out = call(static_in)
@@ -468,17 +453,15 @@ class _Graphed:
                 cache.ssm_states[i].copy_(snap[1])
             self.graphs[key] = (g, static_in, static_out)
             return self.graphs[key]
-        except Exception as exc:
-            self.disabled = True
-            self.graphs.clear()
-            torch.cuda.synchronize()
-            print(f"[nemotron] graph capture failed ({self.kind}): {type(exc).__name__}: {exc}", flush=True)
-            return None
+        except Exception:
+            self.graphs.pop(key, None)              # nothing half-made stays; the error ends this request
+            qdev.synchronize()
+            raise
 
     def __call__(self, hidden_states, *args, cache_params=None, attention_mask=None, **kw):
         eager = lambda: (self.orig(hidden_states) if self.kind == "moe" else
                          self.orig(hidden_states, cache_params=cache_params, attention_mask=attention_mask))
-        if self.disabled or not hidden_states.is_cuda or torch.cuda.is_current_stream_capturing():
+        if qdev.capturing_stream():
             return eager()
         rows = hidden_states.shape[0] * hidden_states.shape[1]
         if rows > self.max_rows:
@@ -501,10 +484,7 @@ class _Graphed:
                    id(cache_params.conv_states[i]), id(cache_params.ssm_states[i]))
         else:
             key = (tuple(hidden_states.shape), hidden_states.dtype)
-        ent = self.graphs.get(key) or self._capture(key, hidden_states, cache_params)
-        if ent is None:
-            return eager()
-        g, sin, sout = ent
+        g, sin, sout = self.graphs.get(key) or self._capture(key, hidden_states, cache_params)
         sin.copy_(hidden_states)
         g.replay()
         return sout.clone()
@@ -515,7 +495,7 @@ def install_fast_paths(model) -> dict:
     (QV_NEMOTRON_FAST=0 disables all of it)."""
     import os
     st = {"moe_fused": 0, "moe_eager": 0, "mamba_graphed": 0}
-    if os.environ.get("QV_NEMOTRON_FAST", "1") == "0" or not torch.cuda.is_available():
+    if os.environ.get("QV_NEMOTRON_FAST", "1") == "0" or not qdev.HW.caps.graphs:
         return st
     for blk in model.model.layers:
         if blk.block_type == "moe":
@@ -533,7 +513,7 @@ def install_fast_paths(model) -> dict:
         elif blk.block_type == "mamba":
             blk.mixer.forward = _Graphed(blk.mixer, "mamba", _TRACE_MAX)
             st["mamba_graphed"] += 1
-    torch.cuda.empty_cache()
+    qdev.empty_cache()
     return st
 
 
@@ -572,7 +552,10 @@ def build_text_skeleton(model_dir: str, config, attn_impl: str):
     # The shipped class refuses transformers' own flash_attention_2 dispatch, so FA2 is registered as a custom
     # attention function. QV_ATTN_IMPL=sdpa (or no usable flash-attn) -> torch SDPA.
     impl = "sdpa"
-    if attn_impl == "flash_attention_2" and _flash_ok():
+    if attn_impl == "flash_attention_2" and not _flash_ok():
+        raise SystemExit("[nemotron] flash_attention_2 was asked for but flash-attn does not run on this card; "
+                         "set QV_ATTN_IMPL=sdpa")
+    if attn_impl == "flash_attention_2":
         from transformers import AttentionInterface
         AttentionInterface.register("qv_fa2", _flash_attention)
         impl = "qv_fa2"
@@ -583,6 +566,7 @@ def build_text_skeleton(model_dir: str, config, attn_impl: str):
             base._qv_nomask = True
     text_cfg._attn_implementation = impl
     print(f">>> nemotron attention: {impl}", flush=True)
+    _fla_gla()                                  # the scan is chosen now: a missing fla stops the start, not a request
     mod.modeling_nemotron_h.NemotronHMoE.moe = _sparse_moe
     mod.modeling_nemotron_h.NemotronHMamba2Mixer.forward = _mamba2_forward
     _patch_logits_to_keep(mod.modeling_nemotron_h)

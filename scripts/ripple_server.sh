@@ -13,7 +13,7 @@ launch() {
   : "${MODEL:?set MODEL to the target pack dir (qvb8 or qvb8r)}"
   : "${DRAFT:?set DRAFT to the DFlash2 drafter pack dir}"
   export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-  exec "${PYTHON:-python}" -m ai_engine.cli.serve "$MODEL" \
+  exec "${PYTHON:-python}" -m ai_engine.cli.serve llm "$MODEL" \
     --host 0.0.0.0 --port "$PORT" --device auto --max-memory-gb 100 ${MAX_OUT:+--max-output-tokens "$MAX_OUT"} \
     --kv-cache qvb8 --kv-tau-threshold 0.2 --kv-residual 256 --kv-shadow 512MB \
     --prefill-chunk 8192 --prefill-linear qvb8 \

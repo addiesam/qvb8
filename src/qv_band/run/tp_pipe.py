@@ -30,6 +30,12 @@ pieces. Fewer messages: fewer network round trips per prompt.
 Wire: payloads are compressed losslessly (fp16 bytes split into high / low planes, zlib level 1; QV_TP_PP_ZIP=0
 disables it). The hidden states' high bytes (sign, exponent) compress well; nothing is rounded, output stays exact.
 
+When a request fails on a stage (out of memory, for example), that stage sends a FAIL message round the ring instead of
+its result, and the driver ends that request. Every message carries its job's number, so late messages of an ended job
+are recognised and dropped. A new job starts with a RESET of its slot on every stage. Inside a stage with several cards,
+each message is one guarded region (parallel/guard), so all its cards fail or succeed together. A lost connection
+between machines still ends the service.
+
 Messages between machines go over gloo (TCP, host memory: any NCCL / CUDA / GPU mix, any network); inside a
 machine the stage leader hands them to its cards with NCCL broadcasts.
 
@@ -39,6 +45,7 @@ Launch on every machine (stage order = machine order of their first global rank;
 Dense Qwen3.5-family models; greedy (exact: speculative output == plain output).
 """
 from __future__ import annotations
+from qv_band.backends import caps_for, device as qdev
 
 import argparse
 import json
@@ -53,17 +60,19 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from qv_band.formats.qvb8.tp import TPGroup, split_weighted
+from qv_band.common.recover import free_memory, is_oom
+from qv_band.parallel import guard
+from qv_band.parallel.group import TPGroup, split_weighted
 
-STOP, RUN, RESET = 0, 1, 2
+STOP, RUN, RESET, FAIL = 0, 1, 2, 3         # FAIL: T = the stage that failed, commit = 1 when it was out of memory
 CTRL, FWD = 0, 1
-NH = 8                      # int64 header: kind, T, commit, msg (CTRL / FWD), feature layers, H, slot, wire bytes
+NH = 9                      # int64 header: kind, T, commit, msg (CTRL / FWD), feature layers, H, slot, wire bytes, job
 ZIP = os.environ.get("QV_TP_PP_ZIP", "1") == "1"
 CHUNK = int(os.environ.get("QV_TP_PP_CHUNK", "64"))
 
 
-def _hdr(kind, T=0, c=0, msg=CTRL, nf=0, H=0, slot=0):
-    return [kind, T, c, msg, nf, H, slot, 0]
+def _hdr(kind, T=0, c=0, msg=CTRL, nf=0, H=0, slot=0, job=0):
+    return [kind, T, c, msg, nf, H, slot, 0, job]
 
 
 def _zip(a: torch.Tensor) -> bytes | None:
@@ -121,10 +130,12 @@ class Pipe:
         self.stages = sorted(nodes.values(), key=lambda rs: rs[0])
         self.n = len(self.stages)
         for s, rs in enumerate(self.stages):          # every rank takes part in creating every group
-            g = dist.new_group(rs, backend="nccl") if len(rs) > 1 else None
+            g = dist.new_group(rs, backend=caps_for(qdev.KIND).dist_backend) if len(rs) > 1 else None
+            c = dist.new_group(rs, backend="gloo") if len(rs) > 1 else None
             if self.rank in rs:
                 self.stage, self.ranks, self.group = s, rs, g
                 self.tp = TPGroup(rs.index(self.rank), len(rs), g)
+                guard.install(self.tp, torch.device(qdev.KIND, qdev.current_device()), c, f"stage{s}")
         self.leader = self.ranks[0]
         self.is_leader = self.rank == self.leader
         self.first, self.last = self.stage == 0, self.stage == self.n - 1
@@ -192,10 +203,13 @@ class Link:
         n, w = _size(h), h[7]
         if n:
             dist.recv(self.rb[:w or n], src)
-            if w:
-                self.gb[:n].copy_(_unzip(self.rb[:w].numpy().tobytes(), n))
-            else:
-                self.gb[:n].copy_(self.rb[:n])
+            try:
+                if w:
+                    self.gb[:n].copy_(_unzip(self.rb[:w].numpy().tobytes(), n))
+                else:
+                    self.gb[:n].copy_(self.rb[:n])
+            except Exception as e:                # noqa: BLE001 -- e.g. no host memory: this message's job fails. The
+                return failed(self.p, h, e)       # whole message was received, so the next one starts in the right place
             h[7] = 0
         return h
 
@@ -205,11 +219,11 @@ class Link:
         if p.tp.world > 1:
             if p.is_leader:
                 self.gh.copy_(torch.tensor(h, dtype=torch.long))
-            dist.broadcast(self.gh, p.leader, group=p.group)
+            p.tp.broadcast(self.gh, p.leader)
             h = self.gh.tolist()
             n = _size(h)
             if n:
-                dist.broadcast(self.gb[:n], p.leader, group=p.group)
+                p.tp.broadcast(self.gb[:n], p.leader)
         return h, self.gb[:_size(h)]
 
     def get(self, src):
@@ -221,6 +235,15 @@ class Link:
         for ws in self.works:
             for w in ws:
                 w.wait()
+
+
+def failed(p, h, e) -> list:
+    """The message that tells the driver that the job of message h failed here."""
+    print(f"[pp] stage {p.stage}, card {p.tp.rank}: slot {h[6]} job {h[8]} failed ({type(e).__name__}: {e}); serving on",
+          flush=True)
+    out = _hdr(FAIL, p.stage, int(is_oom(e)), FWD, slot=h[6], job=h[8])
+    free_memory(e)
+    return out
 
 
 class Stage:
@@ -309,6 +332,8 @@ class PipeDecoder:
     def __init__(self, st: Stage, slot=0, drv=None):
         self.st, self.p, self.slot, self.drv = st, st.p, slot, drv
         self.dec = st.decs[slot]
+        self.job = 0
+        self.rope_delta = self.dec.rope_delta                         # text only here: 0 on every stage
         self.t_max, self.dev, self.H = self.dec.t_max, self.dec.dev, st.H
         self.offload, self.prefix = False, None
         self.graphs = self.dec.graphs
@@ -318,7 +343,7 @@ class PipeDecoder:
 
     def _ctrl(self, kind, tokens=()):
         T = len(tokens)
-        h = _hdr(kind, T, self.pending, CTRL, slot=self.slot)
+        h = _hdr(kind, T, self.pending, CTRL, slot=self.slot, job=self.job)
         self.pending = 0
         if self.p.n == 1:                                             # one machine: no network
             pay = torch.tensor(list(tokens) or [0], dtype=torch.long, device=self.dev).view(torch.uint8)
@@ -345,6 +370,9 @@ class PipeDecoder:
     def _consume(self):
         """The FWD answering this slot's oldest CTRL: this stage's layers on it -> tokens, features."""
         h, pay = self._msg()
+        if h[0] == FAIL:
+            raise (torch.OutOfMemoryError if h[2] else RuntimeError)(
+                f"pipeline stage {h[1]} {'ran out of memory' if h[2] else 'failed'} (its log has the error)")
         _, prior = self.st.apply(h, pay)
         if h[0] != RUN:
             return h[0]
@@ -402,7 +430,10 @@ class PipeDecoder:
 class Driver:
     """Several users on the last stage: one generate() thread per busy slot, run one at a time in the order of
     events -- a new job, or the next message off the ring (it names its slot). The leader picks the events and
-    broadcasts them, so every card of the last stage runs the same GPU work (and collectives) in the same order."""
+    broadcasts them, so every card of the last stage runs the same GPU work (and collectives) in the same order.
+
+    One event = one turn of a slot's thread = one guarded region. When a turn fails on any card of the stage, every
+    card ends that job: its thread gets the error, and its messages still on the ring are dropped when they arrive."""
 
     def __init__(self, st: Stage, drafter, tp, eos, prefill="graph"):
         self.st, self.p, self.tp, self.eos, self.mode = st, st.p, tp, eos, prefill
@@ -411,6 +442,10 @@ class Driver:
         self.drafters = [drafter] + [drafter.fork() for _ in range(n - 1)] if drafter is not None else [None] * n
         self.busy = [False] * n
         self.mail = [None] * n
+        self.job_no = [0] * n                                         # the slot's current job: the same on every card
+        self.done = [None] * n                                        # leader: called with the job's result
+        self.result = [None] * n
+        self.err = None
         self.wake = [threading.Semaphore(0) for _ in range(n)]
         self.back = threading.Semaphore(0)
         self.inflight = 0
@@ -421,32 +456,71 @@ class Driver:
     def wait(self, slot):
         self.back.release()                                           # hand the turn back to the driver
         self.wake[slot].acquire()
-        return self.mail[slot]
+        m, self.mail[slot] = self.mail[slot], None
+        if isinstance(m, BaseException):                              # another card, or another turn, ended this job
+            raise m
+        return m
 
-    def _job(self, slot, ids, max_new, on_tokens, done, sp=(0.0, 0, 1.0), stop=None):
-        from qv_band.run.tp_graph import generate
-        torch.cuda.set_device(self.dev)
-        try:
+    def _job(self, slot, ids, max_new, on_tokens, sp=(0.0, 0, 1.0), stop=None):
+        try:                                                          # everything: an error outside would never hand the turn back
+            from qv_band.run.tp_graph import generate
+            qdev.set_device(self.dev)
             with torch.no_grad():
                 out, s = generate(self.pds[slot], ids, max_new, self.drafters[slot], self.tp, self.eos,
                                   on_tokens=on_tokens, prefill=self.mode, temperature=sp[0], top_k=int(sp[1]),
                                   top_p=sp[2], stop=stop)
-            if done is not None:
-                done(out, s)
-        except Exception as e:                                        # noqa: BLE001
-            print(f"[pp] slot {slot} failed: {e!r}", flush=True)
-            if done is not None:
-                done(None, {"error": repr(e)})
+            self.result[slot] = (out, s)
+        except BaseException as e:                                    # noqa: BLE001 -- PeerFailed too: _turn raises it
+            self.err = e
         finally:
             self.busy[slot] = False
             self.back.release()
+
+    # --- one turn of a slot's thread (called in the driver's guarded region)
+    def _turn(self, go):
+        """go() lets the slot's thread run. Returns when it waits for its next message or ends; its error is raised
+        here."""
+        go()
+        self.back.acquire()
+        e, self.err = self.err, None
+        if e is not None:
+            raise e
+
+    def _wake(self, slot, mail):
+        self.mail[slot] = mail
+        self.wake[slot].release()
+
+    def _finish(self, slot):
+        """After a turn that every card finished: hand over the result of a job that ended in it."""
+        r, self.result[slot] = self.result[slot], None
+        if r is not None:
+            d, self.done[slot] = self.done[slot], None
+            if d is not None:
+                d(*r)
+
+    def _abort(self, slot, e):
+        """End the slot's job on this card. Every card of the stage does this after the same turn."""
+        self.result[slot] = None                                      # this card may have finished: the job failed all the same
+        if self.busy[slot]:                                           # its thread waits for a message: it gets the error
+            self._wake(slot, e)
+            self.back.acquire()
+            self.err = None
+        print(f"[pp] slot {slot} job {self.job_no[slot]} ended: {type(e).__name__}: {e}; serving on", flush=True)
+        self.job_no[slot] = -self.job_no[slot]                        # no message has this number: late ones are dropped
+        self.pds[slot].pending = 0
+        if self.drafters[slot] is not None:
+            self.drafters[slot]._reset_state()
+        d, self.done[slot] = self.done[slot], None
+        if d is not None:
+            d(None, {"error": f"{type(e).__name__}: {e}", "oom": is_oom(e)})
+        free_memory(e)
 
     # --- the driver loop (main thread, every card of the last stage)
     def _bcast(self, ev):
         if self.tp is not None and self.tp.world > 1:
             if self.p.is_leader:
                 self.ev.copy_(torch.tensor(ev, dtype=torch.long))
-            dist.broadcast(self.ev, self.p.leader, group=self.p.group)
+            self.tp.broadcast(self.ev, self.p.leader)
             ev = self.ev.tolist()
         return ev
 
@@ -456,17 +530,14 @@ class Driver:
             else [0.0, 0.0, 1.0]
         if self.tp is None or self.tp.world <= 1:
             return v
-        t = torch.tensor(v, dtype=torch.float64, device=self.dev)
-        dist.broadcast(t, self.p.leader, group=self.p.group)
-        return t.tolist()
+        return self.tp.broadcast(torch.tensor(v, dtype=torch.float64, device=self.dev), self.p.leader).tolist()
 
     def _ids(self, ids, n):
         if self.tp is None or self.tp.world <= 1:
             return ids
         t = torch.tensor(ids, dtype=torch.long, device=self.dev) if self.p.is_leader else \
             torch.empty(n, dtype=torch.long, device=self.dev)
-        dist.broadcast(t, self.p.leader, group=self.p.group)
-        return t.tolist()
+        return self.tp.broadcast(t, self.p.leader).tolist()
 
     def serve(self, get_job):
         """get_job(block) -> {"ids", "max_new", "on_tokens", "done"} | None (nothing now) | "STOP" (leader only).
@@ -494,12 +565,22 @@ class Driver:
                 return
             if ev[0] == JOB:
                 slot = ev[1]
-                ids = self._ids(job["ids"] if job else None, ev[2])
-                sp = self._sp(job)
-                self.busy[slot] = True
-                on_t, done, stp = (job["on_tokens"], job.get("done"), job.get("stop")) if job else (None, None, None)
-                threading.Thread(target=self._job, args=(slot, ids, ev[3], on_t, done, sp, stp), daemon=True).start()
-                self.back.acquire()
+                self.job_no[slot] = abs(self.job_no[slot]) + 1
+                self.pds[slot].job, self.pds[slot].pending = self.job_no[slot], 0
+                self.done[slot] = job.get("done") if job else None
+                on_t, stp = (job["on_tokens"], job.get("stop")) if job else (None, None)
+
+                def go(slot=slot, job=job, ev=ev):
+                    ids = self._ids(job["ids"] if job else None, ev[2])
+                    sp = self._sp(job)
+                    th = threading.Thread(target=self._job, args=(slot, ids, ev[3], on_t, sp, stp), daemon=True)
+                    self.busy[slot] = True                            # before it runs: it may end at once
+                    try:
+                        th.start()
+                    except BaseException:
+                        self.busy[slot] = False
+                        raise
+                self._event(slot, go)
                 continue
             if self.p.n == 1:
                 h, pay = self.st.local.pop(0)
@@ -507,9 +588,18 @@ class Driver:
                 h, pay = self.st.link.get(self.p.prev)
             self.inflight -= 1
             slot = h[6]
-            self.mail[slot] = (h, pay)
-            self.wake[slot].release()
-            self.back.acquire()
+            if h[8] == self.job_no[slot]:                             # else: a late message of a job that was ended
+                self._event(slot, lambda: self._wake(slot, (h, pay)))
+
+    def _event(self, slot, go):
+        """One event of `slot` on every card of this stage: a guarded turn, or the end of its job when it failed."""
+        try:
+            with guard.region():
+                self._turn(go)
+        except Exception as e:                                        # noqa: BLE001 -- this job only
+            self._abort(slot, e)
+            return
+        self._finish(slot)
 
     def stop(self):
         pd = PipeDecoder(self.st, 0, None)
@@ -518,14 +608,27 @@ class Driver:
 
 @torch.no_grad()
 def serve(st: Stage):
-    """Stages before the last: receive (CTRL on stage 0, FWD after), run, pass the FWD on -- until STOP."""
+    """Stages before the last: receive (CTRL on stage 0, FWD after), run, pass the FWD on -- until STOP. A job that
+    failed here, or on an earlier stage, is not computed any further: each of its messages goes on as a FAIL."""
     p, L = st.p, st.link
+    bad = {}                                                          # slot -> the FAIL header of its failed job
     while True:
         h, pay = L.get(p.prev)
-        kind, T = h[0], h[1]
-        out, _ = st.apply(h, pay)
+        kind, T, slot = h[0], h[1], h[6]
+        if kind == FAIL:
+            bad[slot] = h
+        if slot in bad and bad[slot][8] == h[8]:
+            out, hdr = None, bad[slot]
+        else:
+            hdr = _hdr(kind, T, h[2], FWD, st.nf_out, st.H, slot, h[8])
+            try:
+                with guard.region():
+                    out, _ = st.apply(h, pay)
+            except Exception as e:                                    # noqa: BLE001 -- this job only
+                out, hdr = None, failed(p, h, e)
+                bad[slot] = hdr
         if p.is_leader:
-            L.send(p.next, _hdr(kind, T, h[2], FWD, st.nf_out, st.H, h[6]), out)
+            L.send(p.next, hdr, out)
         if kind == STOP:
             L.flush()
             if p.is_leader and L.raw:
@@ -538,7 +641,7 @@ def build_stage(p: Pipe, model_path, device, draft=None, max_len=4096, block=8, 
                 verbose=True):
     """This machine's stage: the model's layers (lo..hi-1), one captured StaticDecoder per slot. -> (Stage, model, caps)"""
     from transformers import AutoConfig
-    from qv_band.run.tp_qwen35 import build
+    from qv_band.parallel.build import build
     from qv_band.run.tp_graph import StaticDecoder
     cfg = AutoConfig.from_pretrained(model_path, local_files_only=True)
     NL = getattr(cfg, "text_config", cfg).num_hidden_layers
@@ -576,7 +679,7 @@ def main():
     prompts = a.prompt or ["Explain in three sentences why the sky is blue."]
     local = int(os.environ.get("LOCAL_RANK", "0"))
     device = f"cuda:{local}"
-    torch.cuda.set_device(device)
+    qdev.set_device(device)
     p = Pipe()
     st, model, caps = build_stage(p, a.model, device, a.draft, a.max_len, a.block, a.slots)
     dist.barrier()

@@ -21,6 +21,8 @@ from __future__ import annotations
 import json
 import time
 
+from qv_band.engine.chat_format import ChatFormat
+
 MSG, END = "\x1e", "\x03"                       # <|message_model|>, <|end_message|>
 THINK, TEXT, TOOL = "\x02T", "\x02C", "\x02J"   # channel openers
 _MARK = {"<|message_model|>": MSG, "<|end_message|>": END, "<|content_thinking|>": THINK,
@@ -157,7 +159,7 @@ class StreamGate:
         return new
 
 
-class InklingChatFormat:
+class InklingChatFormat(ChatFormat):
     name = "inkling"
 
     def split(self, text):

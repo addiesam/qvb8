@@ -10,6 +10,7 @@ Escapes (ids the band could not certify) are stored with their exact value and d
 paths one kernel adds x[m, c] * delta to y[m, q]."""
 from __future__ import annotations
 
+from qv_band.backends import device as qdev
 import os
 import sys
 
@@ -21,37 +22,12 @@ import torch.nn.functional as F
 from . import container as QF
 
 
-
-def _load_ext():
-    """The qvb8r extension for the current GPU (kernels + the CPU embedding reader), built on first use and cached
-    per source / GPU arch / torch (common/jit_ext.py) -- no setup step."""
-    from qv_band.common.jit_ext import load_cuda_ext
-    here = os.path.join(os.path.dirname(__file__), "backends", "cuda_qvb8r")
-    # per current card (jit_ext caches per device); no --use_fast_math: fmaf(id, tau, min) and its fp16 rounding
-    # must match the certification
-    return load_cuda_ext("qvb8r_cuda", [os.path.join(here, "qvb8r_cuda.cu"), os.path.join(here, "qvb8r_cpu.cpp")],
-                         cflags=["-O3", "-fopenmp"], cuda_cflags=["-O3"], ldflags=["-fopenmp"])
-
-
 WPB, TC_WARPS = 8, 16         # tiles per block of the gemv/multi/decode and the tc kernels (qvb8r_cuda.cu)
 
 
 def _t(a, device):
     # copy: the arrays are read-only views into the file bytes, which are freed after load
     return torch.from_numpy(np.array(a, copy=True, order="C")).to(device)
-
-
-_FP16_HEADROOM = 16.0     # fallback below: scale X down by this (a power of two: exact) so an fp16 product cannot overflow
-
-
-def _mm_f32(xh: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
-    """(M, P) fp16 @ (n, P)^T fp16 -> fp32 (fp32 accumulate AND fp32 result). F.linear would round the result to fp16,
-    where a value past 65504 becomes inf. torch >= 2.8 returns fp32 straight from the GEMM; older torch gets the same
-    sum through an exact power-of-two down-scale of X (the result is then rounded to fp16 at 1/16 of the size)."""
-    try:
-        return torch.mm(xh, W.t(), out_dtype=torch.float32)
-    except TypeError:
-        return F.linear(xh / _FP16_HEADROOM, W).float() * _FP16_HEADROOM
 
 
 _SHARED_ATTRS = ("out_features", "in_features", "T", "chunks", "chunks_bf16", "fp16_table_missing", "cert",
@@ -69,12 +45,54 @@ class QVBandLinearV8R(nn.Module):
     # row chunks made the results differ by an ulp here and there although every weight is bit-identical) and fewer,
     # larger GEMMs (MiniMax-H3 denoise 101 s -> 81 s). Every layer tensor of the 27B (<= 178 MB) and of MiniMax-H3
     # (<= 308 MB) is one chunk; lm_head (2.5 GB) still is not.
-    CHUNK_BYTES = int(os.environ.get("QVB8R_CHUNK_MB", "512")) << 20   # decoded-weight chunk of an M > 16 pass (a full 16 GB card: lower it)
+    CHUNK_BYTES = int(os.environ.get("QVB8R_CHUNK_MB", "0")) << 20   # decoded-weight chunk of an M > 16 pass (a full 16 GB card: lower it); 0: the hardware's own
     # Opt-in per module (enable_bf16_gemm, set by loaders of bf16-native models), as QVB8's: a bf16 activation with M > 8
     # decodes the band to bf16 and runs bf16 GEMMs -- the model's own precision, with bf16's range. Only for a pack whose
     # certificate covers bf16 (restore "fp16+bf16"): the fp16 path below would clamp a bf16 stream at 65504, and a bf16
     # network (MiniMax-H3 DiT: massive activations) turns NaN there.
-    bf16_gemm = False
+    def _fact(name, default=False):               # changing one of these binds again
+        def put(self, v):
+            if v != self.__dict__.get("_" + name, default):
+                if self.__dict__.get("_binding") is not None:
+                    raise RuntimeError(f"{self._where}: {name} was fixed by the execution plan")
+                self.__dict__["_" + name] = v
+                if "_fwd" in self.__dict__:
+                    self._bind()
+        return property(lambda self: self.__dict__.get("_" + name, default), put)
+    bf16_gemm, bf16_certified, fp16_table_missing = map(_fact, ("bf16_gemm", "bf16_certified", "fp16_table_missing"))
+    run_dtype = _fact("run_dtype", None)          # fp32 inputs are computed and returned in it (swap/run_dtype.py)
+    del _fact
+
+    def _bind(self):
+        """Fix the forward for this process's hardware. It does not depend on where the weight rests."""
+        binding = self.__dict__.get("_binding")
+        self.__dict__["_fwd"] = qdev.HW.bind_qvb8r_linear(self) if binding is None else \
+            qdev.HW.use_qvb8r_plan(self, binding)
+
+    def plan(self, binding):
+        """Use the functions that the execution plan chose (core.Binding); its facts must be those of this weight."""
+        have = dict(cert=self.bf16_certified, missing=self.fp16_table_missing)
+        if binding.hardware != qdev.HW.caps.name or any(binding.facts[k] != v for k, v in have.items()):
+            raise RuntimeError(f"{self._where}: the execution plan does not fit this weight or hardware")
+        self.__dict__["_bf16_gemm"] = binding.facts["gemm"]
+        self.__dict__["_binding"] = binding
+        self._bind()
+        return self
+
+    def forward(self, x):
+        return self._fwd(self, x)
+
+    def __getstate__(self):
+        return {k: v for k, v in self.__dict__.items() if k not in ("_fwd", "_plan", "_binding")}
+
+    def __setstate__(self, state):
+        state = dict(state)
+        for fact in ("bf16_gemm", "bf16_certified", "fp16_table_missing", "run_dtype"):
+            if fact in state:                     # a share file from before these were properties
+                state["_" + fact] = state.pop(fact)
+        super().__setstate__(state)
+        self._bind()
+
 
     def __init__(self, d: dict, bias=None, device="cuda", path: str | None = None, rows=None, cols=None):
         """rows / cols: keep only these output rows ([(r0, r1), ...]) x input columns ((c0, c1)) -- a Tensor Parallel
@@ -151,7 +169,7 @@ class QVBandLinearV8R(nn.Module):
         inv = np.empty(Q, np.int64); inv[d["perm"]] = np.arange(Q)
         rows_per_block = [int(tiles[t0:t0 + n, 2].sum()) for _, t0, n in blocks8]
         first_row = [int(tiles[t0, 1]) for _, t0, n in blocks8]
-        budget = max(1, self.CHUNK_BYTES // (2 * P)); self.chunks = []; b = 0
+        budget = max(1, (self.CHUNK_BYTES or qdev.HW.qvb8r_chunk_mb << 20) // (2 * P)); self.chunks = []; b = 0
         orows, spans = [], []; o0 = 0
         while b < len(blocks8):
             e, rows = b, 0
@@ -179,6 +197,7 @@ class QVBandLinearV8R(nn.Module):
         buf("chunk_orows", np.concatenate(orows))
         buf("chunk_eflat", f16); buf("chunk_evals", v16)
         buf("chunk_eflat_bf16", fb); buf("chunk_evals_bf16", vb)
+        self._bind()
 
     @classmethod
     def ref(cls, path: str, bias=None):
@@ -197,6 +216,7 @@ class QVBandLinearV8R(nn.Module):
             m.register_buffer(n, None, persistent=False)
         m.chunks, m.chunks_bf16 = [], []
         m.bias = None if bias is None else nn.Parameter(bias.detach().to("cpu"), requires_grad=False)
+        m._bind()
         return m
 
     def rebuild_buffers(self) -> dict:
@@ -289,146 +309,33 @@ class QVBandLinearV8R(nn.Module):
         return (self.words, self.off, self.states, self.tiles, blocks, self.tab, self.perm, self.min_s, self.tau_s,
                 self.drow)
 
-    def _escapes(self, xf, y, delta):
-        y = y.contiguous(); _load_ext().fix_escapes(xf, self.esc_uq, self.esc_ptr, self.esc_c, delta, y); return y
-
-    def _gemv(self, x2):
-        xf = x2.float().contiguous()
-        y = _load_ext().gemv(xf.view(-1), *self._core(self.blocks8))
-        return self._escapes(xf, y.view(1, -1), self.esc_delta)
-
-    def _multi(self, x2):
-        # The kernel reads X transposed (P, MB): one vector load gives a lane all MB rows of its column. Reading (M, P)
-        # in place (no copy) measured 2.6x slower on a V100 (MB scalar loads per symbol): keep the copy.
-        xf = x2.float().contiguous()
-        xk = x2.contiguous() if x2.dtype == torch.bfloat16 else xf
-        return self._escapes(xf, _load_ext().multi(xk, *self._core(self.blocks8)), self.esc_delta)
-
-    def _tc(self, x2):
-        xf = x2.float().contiguous()
-        xh = xf.clamp(-65504, 65504).half().contiguous()                     # saturating fp16, as QVB8's mma path
-        y = _load_ext().tc(xh, *self._core(self.blocks16), self.T)
-        return self._escapes(xf, y, self.esc_delta16)
-
-    def _chunked_bf16(self, x2):
-        """bf16 GEMM, the bias fused into it (one rounding, as QVB8's cuBLASLt epilogue): the result already holds the bias."""
-        y = torch.empty(x2.shape[0], self.out_features, device=x2.device, dtype=torch.bfloat16)
-        bias = None if self.bias is None else self.bias.to(torch.bfloat16)
-        if len(self.chunks_bf16) == 1 and x2.shape[0] >= self.in_features:
-            # ONE chunk and more rows of X than columns of W (image / video token counts): put the decoded WEIGHT rows back in
-            # output order (a contiguous Q x P row copy) and let the GEMM write y directly, as _chunked does. The y[:, orows]
-            # below is a strided column scatter of the whole M x Q result -- Qwen-Image-Edit 1 MP: 0.9 s of index_put per
-            # call, 11%. Same values: each output element is the same row . column product plus the same bias.
-            # decoded straight into output row order (row_base -1, as dense()): no row copy after it
-            W = self._whole(torch.bfloat16)
-            return F.linear(x2, W, bias)
-        for b0, nb, base, rows, o0, o1, e0, e1 in self.chunks_bf16:
-            W = _load_ext().decode(*self._core(self.blocks8), self.in_features, 1, b0, nb, base, rows)
-            if e1 > e0:
-                W.view(-1)[self.chunk_eflat_bf16[e0:e1]] = self.chunk_evals_bf16[e0:e1].to(torch.bfloat16)
-            y[:, self.chunk_orows[o0:o1]] = F.linear(x2, W, None if bias is None else bias[self.chunk_orows[o0:o1]])
-        return y
-
-    def _chunked(self, x2):
-        # fp16 weight x saturating fp16 X, fp32 accumulate: QVB8's M > 8 precision (a bf16 weight would carry 3
-        # fewer mantissa bits)
-        # cast then clamp == clamp in fp32 then cast (|x| > 65504 becomes 65504 or inf, both clamp to 65504),
-        # without a full fp32 copy of X (34 MB for a 512-token MLP down_proj input)
-        xh = x2.half()
-        xh = xh.clamp(-65504, 65504) if xh is x2 else xh.clamp_(-65504, 65504)   # fp16 in: .half() is x2 itself, never clamp the caller's tensor in place
-        y = torch.empty(x2.shape[0], self.out_features, device=x2.device, dtype=x2.dtype)
-        # fp32 or bf16 activation: the product is accumulated AND returned in fp32, then rounded ONCE to the activation dtype
-        # (QVB8's path; an fp16-output GEMM would round twice, and a value past 65504 becomes inf: an fp32 STREAM -- a network
-        # trained in bf16 on a GPU without bf16, e.g. MiniMax-H3 on a V100 -- would turn NaN). An fp16 activation: F.linear.
-        wide = x2.dtype in (torch.float32, torch.bfloat16)
-        if len(self.chunks) == 1 and x2.dtype != torch.bfloat16:
-            Wo = self._whole(torch.float16)
-            return _mm_f32(xh, Wo).to(x2.dtype) if wide else F.linear(xh, Wo)
-        for b0, nb, base, rows, o0, o1, e0, e1 in self.chunks:
-            W = _load_ext().decode(*self._core(self.blocks8), self.in_features, 0, b0, nb, base, rows)
-            if e1 > e0:
-                W.view(-1)[self.chunk_eflat[e0:e1]] = self.chunk_evals[e0:e1].half()
-            y[:, self.chunk_orows[o0:o1]] = _mm_f32(xh, W).to(x2.dtype) if wide else F.linear(xh, W)
-        return y
-
-    _PATHS = ("_gemv",) * 2 + ("_multi",) * 7 + ("_tc",) * 8 + ("_chunked",)   # index = min(M, 17)
-    _TC_SPLIT_MAX = 48                                                         # see forward
-
-    def forward(self, x):
-        shp = x.shape; x2 = x.reshape(-1, shp[-1])
-        if x2.device != self.words.device:
-            x2 = x2.to(self.words.device)
-        # honour autocast like nn.Linear (and QVBandLinearV8): fp32 in under autocast -> computed/returned in its dtype
-        out_dtype = x.dtype
-        if x2.dtype == torch.float32 and torch.is_autocast_enabled(x2.device.type):
-            ad = torch.get_autocast_dtype(x2.device.type)
-            if ad in (torch.bfloat16, torch.float16):
-                x2, out_dtype = x2.to(ad), ad
-        if x2.shape[0] == 0:
-            return x2.new_empty(*shp[:-1], self.out_features, dtype=out_dtype)
-        if self.fp16_table_missing and x2.dtype == torch.float16:
-            from qv_band.formats.qvb8.escape_split import fp16_missing_error
-            raise fp16_missing_error(self._where)
-        path = self._PATHS[min(x2.shape[0], 17)]
-        if self.bf16_gemm and self.bf16_certified and x2.dtype == torch.bfloat16 and x2.shape[0] > 8:
-            path = "_chunked_bf16"
-        M = x2.shape[0]
-        if path == "_chunked" and M <= self._TC_SPLIT_MAX and _sm80(x2.device):
-            # 17..48 rows (a verify step of 2-3 requests): equal tensor-core passes of <= 16 rows instead of decoding the
-            # whole matrix for one GEMM. Ripple-65B qvb8r 2.5e-3, all linears, the dev GPU: 32 rows 2276 -> 1207 ms, 48 rows
-            # 2292 -> 1809 ms; at 64 rows the GEMM is level again. Each row's result does not depend on its pass.
-            # Measured on sm_121 only, so pre-Ampere cards keep the old route until measured there.
-            n = -(-M // 16)
-            step = -(-M // n)
-            y = torch.cat([getattr(self, self._PATHS[min(M - i, step)])(x2[i:i + step]) for i in range(0, M, step)])
-        else:
-            y = getattr(self, path)(x2)
-        if self.bias is not None and path != "_chunked_bf16":
-            y = y + self.bias.to(y.dtype)
-        return y.to(out_dtype).reshape(*shp[:-1], self.out_features)
-
-    def _whole(self, dtype):
-        """The whole weight (Q, P) fp16 / bf16 in output row order, escapes applied: the decode writes each row at its
-        own index (row_base -1); the escape tables of that order (esc_flat*) are the ones dense() uses."""
-        W = _load_ext().decode(*self._core(self.blocks8), self.in_features, 0 if dtype == torch.float16 else 1,
-                               0, self.blocks8.shape[0], -1, 0)
-        ef, ev = (self.esc_flat_bf16, self.esc_val_bf16) if dtype == torch.bfloat16 else (self.esc_flat, self.esc_val)
-        if ef.numel():
-            W.view(-1)[ef] = ev.to(W.dtype)
-        return W
 
     def dense(self, dtype=torch.bfloat16):
         """The exact weight (Q, P) in `dtype` (escapes applied) -- for audits / re-packing, never on the hot path."""
         code = {torch.float16: 0, torch.bfloat16: 1}.get(dtype, 2)
-        W = _load_ext().decode(*self._core(self.blocks8), self.in_features, code, 0, self.blocks8.shape[0], -1, 0)
+        W = qdev.HW.qvb8r_kernels().decode(*self._core(self.blocks8), self.in_features, code, 0, self.blocks8.shape[0], -1, 0)
         if dtype == torch.float16 and self.fp16_table_missing:
             from qv_band.formats.qvb8.escape_split import fp16_missing_error
             raise fp16_missing_error(self._where)
         ef, ev = (self.esc_flat_bf16, self.esc_val_bf16) if dtype == torch.bfloat16 else (self.esc_flat, self.esc_val)
         if ef.numel():
-            W.view(-1)[ef] = ev.to(W.dtype)
+            W.view(-1).index_copy_(0, ef, ev.to(W.dtype))      # not W[ef] = ...: that breaks Intel GPUs
         return W.to(dtype)
 
 
-_SM80 = {}
-
-
-def _sm80(dev) -> bool:
-    """Ampere or newer (cached per device)."""
-    r = _SM80.get(dev)
-    if r is None:
-        r = _SM80[dev] = dev.type == "cuda" and torch.cuda.get_device_capability(dev)[0] >= 8
-    return r
-
-
 class QVBandEmbeddingV8R(nn.Module):
-    """Rows decoded on the CPU (C++/OpenMP); only the looked-up rows reach `device`."""
+    """Packed rows, decoded where the table rests (`device`): a kernel on the card, or C++/OpenMP in host RAM. Both give
+    the same bits. Which one is fixed when the module is built or moved. Looked-up rows stay on the table's card; from
+    host RAM they go to the device of the ids."""
+
+    _TABLES = ("words", "off", "states", "tiles", "tab", "inv", "row_tile", "min_s", "tau_s", "drow", "esc_ptr",
+               "esc_col", "esc_val")
 
     def __init__(self, d: dict, out_dtype=torch.bfloat16, device="cuda", path: str | None = None):
         super().__init__()
         tab, tiles, words, off = QF.runtime_tables(d)
         Q, P = int(d["Q"]), int(d["P"])
-        self.num_embeddings, self.embedding_dim, self._out_dtype, self.device = Q, P, out_dtype, device
+        self.num_embeddings, self.embedding_dim, self._out_dtype = Q, P, out_dtype
         inv = np.empty(Q, np.int32); inv[d["perm"]] = np.arange(Q, dtype=np.int32)
         row_tile = np.empty(Q, np.int32)
         for t, (_, r0, nr) in enumerate(tiles):
@@ -447,10 +354,56 @@ class QVBandEmbeddingV8R(nn.Module):
         er = ei // P; o = np.argsort(er, kind="stable")
         ptr = np.zeros(Q + 1, np.int64); np.add.at(ptr, er + 1, 1); ptr = np.cumsum(ptr)
         C = lambda a: torch.from_numpy(np.array(a, copy=True, order="C"))
-        self._c = (C(words.view(np.int32)), C(off), C(d["states"].view(np.int64)), C(tiles), C(tab.view(np.int32)),
+        c = (C(words.view(np.int32)), C(off), C(d["states"].view(np.int64)), C(tiles), C(tab.view(np.int32)),
                    C(inv), C(row_tile), C(d["min_s"]), C(d["tau_s"]), C(d["drow"].astype(np.int32)), C(ptr),
                    C((ei % P)[o].astype(np.int32)),
                    C(ev[o]))
+        for name, t in zip(self._TABLES, c):
+            self.register_buffer(name, t.to(device), persistent=False)
+        self._bind()
+
+    def _apply(self, fn, recurse=True):
+        keep = {n: self._buffers[n] for n in ("min_s", "tau_s", "esc_val")}      # fp32: they only change device
+        for n in keep:
+            self._buffers[n] = None
+        try:
+            out = super()._apply(fn, recurse)
+        finally:
+            for n, b in keep.items():
+                self._buffers[n] = b.to(self.words.device)
+        self._bind()
+        return out
+
+    def _bind(self):
+        if self.words.device.type == "cpu":
+            self._lookup = self._in_ram
+        else:
+            self.__dict__["_rows"] = qdev.get(self.words.device).bind_qvb8r_embedding(self)
+            self._lookup = self._on_card
+
+    def __getstate__(self):
+        return {k: v for k, v in self.__dict__.items() if k not in ("_lookup", "_rows")}
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self._bind()
+
+    @property
+    def device(self):
+        return self.words.device
+
+    def _tables(self):
+        return [self._buffers[n] for n in self._TABLES]
+
+    def _on_card(self, ids):
+        rows = ids.reshape(-1).to(self.words.device, torch.int64).contiguous()
+        return self._rows(self, rows).to(self._out_dtype)
+
+    def _in_ram(self, ids):
+        rows = ids.reshape(-1).to("cpu", torch.int64).contiguous()
+        y = qdev.HW.qvb8r_codec().embed_rows(                # rows read on the CPU: the same code on every machine
+            rows, *self._tables(), self.embedding_dim)
+        return y.to(self._out_dtype).to(ids.device)
 
     @classmethod
     def from_packfile(cls, path: str, *, out_dtype=torch.bfloat16, tau: float | None = None, device: str = "cuda",
@@ -458,21 +411,18 @@ class QVBandEmbeddingV8R(nn.Module):
         return cls(QF.read(path, blob), out_dtype=out_dtype, device=device, path=path)
 
     def extra_repr(self):
-        return f"{self.num_embeddings}, {self.embedding_dim}, rows decoded on CPU"
+        return f"{self.num_embeddings}, {self.embedding_dim}, packed rows on {self.device}"
 
     @property
     def weight(self):
         """Dense (Q, P) table on `device`, for callers that need all of it (as QVBandEmbeddingV8.weight).
-        Decoded in row chunks so the CPU never holds the whole table in fp32."""
+        Decoded in row chunks, so memory never holds the whole table in fp32."""
         out = torch.empty(self.num_embeddings, self.embedding_dim, dtype=self._out_dtype, device=self.device)
         step = max(1, (64 << 20) // (4 * self.embedding_dim))
         for r0 in range(0, self.num_embeddings, step):
-            rows = torch.arange(r0, min(r0 + step, self.num_embeddings), dtype=torch.int64)
-            out[r0:r0 + len(rows)] = _load_ext().embed_rows(rows, *self._c, self.embedding_dim).to(self._out_dtype)
+            rows = torch.arange(r0, min(r0 + step, self.num_embeddings), dtype=torch.int64, device=self.device)
+            out[r0:r0 + len(rows)] = self._lookup(rows)
         return out
 
     def forward(self, ids):
-        flat = ids.reshape(-1).to("cpu", torch.int64)
-        y = _load_ext().embed_rows(flat, *self._c, self.embedding_dim)
-        return y.to(self._out_dtype).to(ids.device if ids.device.type != "cpu" else self.device) \
-                .reshape(*ids.shape, self.embedding_dim)
+        return self._lookup(ids).reshape(*ids.shape, self.embedding_dim)

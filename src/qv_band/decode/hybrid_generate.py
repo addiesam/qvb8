@@ -26,7 +26,7 @@ import time
 
 import torch
 
-from qv_band.decode.spec_decode import Stats, _IncStreamer
+from qv_band.decode.spec_decode import Stats, IncStreamer
 from qv_band.engine.spec import sampling_probs
 
 
@@ -134,7 +134,7 @@ def hybrid_generate(model, drafter, tok, ids, *, max_new: int = 40, stream: bool
     if spec and int(os.environ.get("QV_NEMO_NGRAM", "0")) > 0:
         ng = _NGram(ids[0].tolist(), n_long=int(os.environ["QV_NEMO_NGRAM"]),
                     n_short=int(os.environ.get("QV_NEMO_NGRAM_SHORT", "0")))
-    inc = _IncStreamer(tok) if stream else None
+    inc = IncStreamer(tok) if stream else None
     done = lambda: (out_ids, st, None) if return_cache else (out_ids, st)
 
     def emit(new):

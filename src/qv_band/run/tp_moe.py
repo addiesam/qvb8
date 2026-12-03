@@ -14,6 +14,7 @@ Per block, every card:
 One all-reduce per MoE block, the same count as a dense MLP.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import os
 import re
@@ -22,9 +23,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from qv_band.formats.qvb8.module import QVBandLinearV8
 from qv_band.formats.qvb8r.to_qvb8 import load_linear_any
-from qv_band.formats.qvb8.tp import ColumnParallelLinear, RowParallelLinear, split_weighted
+from qv_band.parallel.group import split_weighted
+from qv_band.parallel.share import column, row
 from qv_band.run.expert_parallel import expert_range as _ep_range, localize, route_softmax_topk
 
 
@@ -38,48 +39,17 @@ class TPMoeBlock(nn.Module):
         self.sd = shared_down                                    # row share (local part; no reduce here)
         self.shared_gate = shared_gate
         self.tp, self.hidden = tp, hidden
-        # experts with escape entries (a handful per model) cannot go into the fused stack: they stay in it with
-        # their escapes stripped and routing weight 0, and run exactly here (dense, graph-safe, no host sync)
-        self.exact = nn.ModuleDict()
-        if experts is not None:
-            for i in range(n_local):
-                gu, dn = experts.gate_up_experts[i], experts.down_experts[i]
-                if gu.esc_idx.numel() or dn.esc_idx.numel():
-                    self.exact[str(i)] = nn.ModuleList([gu, dn])
-                    experts.gate_up_experts[i], experts.down_experts[i] = _no_esc(gu), _no_esc(dn)
-        self.exact_ids = [int(k) for k in self.exact]
 
     def forward(self, h):
         shp = h.shape
         x = h.reshape(-1, self.hidden)
         top, idx = route_softmax_topk(self.router(x), self.top_k)       # run/expert_parallel.py: the common EP routing
         loc, w = localize(idx, top, self.e0, self.n_local)
-        w_f = w
-        if self.exact_ids:
-            w_f = w.clone()
-            for i in self.exact_ids:
-                w_f = torch.where(loc == i, torch.zeros_like(w_f), w_f)
-        y = self.experts(x, loc, w_f) if self.n_local > 0 else torch.zeros_like(x)
-        for i in self.exact_ids:
-            gu, dn = self.exact[str(i)]
-            wi = (w * (loc == i).to(w.dtype)).sum(-1, keepdim=True)
-            g, u = gu(x).chunk(2, dim=-1)
-            y = y + (dn(F.silu(g) * u) * wi).to(y.dtype)
+        y = self.experts(x, loc, w) if self.n_local > 0 else torch.zeros_like(x)
         if self.sd is not None:
             sh = self.sd(F.silu(self.sg(x)) * self.su(x))
             y = y + torch.sigmoid(self.shared_gate(x)) * sh
         return self.tp.all_reduce(y).reshape(shp)
-
-
-def _no_esc(m):
-    """A view of a QVB8 linear without its escape entries (shares the packed ids)."""
-    import copy
-    c = copy.copy(m)
-    c._buffers = dict(m._buffers)
-    c._parameters, c._modules = dict(m._parameters), dict(m._modules)
-    c.esc_idx = m.esc_idx[:0].clone()
-    c.esc_vals = m.esc_vals[:0].clone()
-    return c
 
 
 def _shard_path(path, rank):
@@ -97,31 +67,54 @@ def expert_range(num_experts, tp, weights=None):
     return _ep_range(num_experts, tp.rank, tp.world, weights)
 
 
+def _shared_range(cfg, tp, weights):
+    """This card's columns of the shared expert."""
+    return split_weighted(cfg.shared_expert_intermediate_size, tuple(weights) if weights else (1,) * tp.world, tp.rank, unit=128)
+
+
+def _files(pack, man, prefix) -> dict:
+    """{layer: {name in its MoE block: file}}"""
+    out, pat = {}, re.compile(re.escape(prefix) + r"layers\.(\d+)\.mlp\.(.+)")
+    for key, ent in man.items():
+        if m := pat.match(key):
+            out.setdefault(int(m.group(1)), {})[m.group(2)] = os.path.join(pack, ent["pack"])
+    return out
+
+
+def moe_bytes(pack, man, cfg, tp, weights=None, prefix="model.language_model.", keep=None) -> int:
+    """About how many bytes this card's part of the blocks needs: its experts, its share of the shared expert, and the
+    routers and gates. keep(layer): whether this rank holds that layer (None: every layer)."""
+    (e0, e1), (s0, s1) = expert_range(cfg.num_experts, tp, weights), _shared_range(cfg, tp, weights)
+    total = 0.0
+    for li, files in _files(pack, man, prefix).items():
+        if keep is not None and not keep(li):
+            continue
+        for name, path in files.items():
+            if "#expert" in name:
+                part = e0 <= int(name.rsplit("#expert", 1)[1]) < e1
+            else:
+                part = (s1 - s0) / cfg.shared_expert_intermediate_size if name.startswith("shared_expert.") else 1
+            total += part * os.path.getsize(path)
+    return int(total)
+
+
 def build_moe_blocks(model, pack, man, cfg, tp, device, weights=None, prefix="model.language_model.",
-                     verbose=False):
-    """Replace every layer's HF MoE block (on meta) by a TPMoeBlock with this card's experts and shared share."""
+                     verbose=False, keep=None):
+    """Replace every layer's HF MoE block (on meta) by a TPMoeBlock with this card's experts and shared share.
+    keep(layer): whether this rank holds that layer (None: every layer; the others are another rank's)."""
     from qv_band.formats.qvb8.backends_experts import QVBandExpertsV8
     E, H = cfg.num_experts, cfg.hidden_size
-    e0, e1 = expert_range(E, tp, weights)
-    w = tuple(weights) if weights else (1,) * tp.world
-    s0, s1 = split_weighted(cfg.shared_expert_intermediate_size, w, tp.rank, unit=128)
-    per_layer = {}
-    pat = re.compile(re.escape(prefix) + r"layers\.(\d+)\.mlp\.(.+)")
-    for key, ent in man.items():
-        m = pat.match(key)
-        if m:
-            per_layer.setdefault(int(m.group(1)), {})[m.group(2)] = os.path.join(pack, ent["pack"])
-    for li, files in sorted(per_layer.items()):
+    (e0, e1), (s0, s1) = expert_range(E, tp, weights), _shared_range(cfg, tp, weights)
+    for li, files in sorted(_files(pack, man, prefix).items()):
+        if keep is not None and not keep(li):
+            continue
         def lin(name):
             return load_linear_any(files[name], device)
         router = lin("gate.weight").to(device)
         shared_gate = lin("shared_expert_gate.weight").to(device)
-        sg = ColumnParallelLinear.from_linear(lin("shared_expert.gate_proj.weight"), tp, rows=[(s0, s1)],
-                                              device=device)
-        su = ColumnParallelLinear.from_linear(lin("shared_expert.up_proj.weight"), tp, rows=[(s0, s1)],
-                                              device=device)
-        sd = RowParallelLinear.from_linear(lin("shared_expert.down_proj.weight"), tp, cols=(s0, s1),
-                                           device=device).local
+        sg = column(lin("shared_expert.gate_proj.weight"), [(s0, s1)], tp, device)
+        su = column(lin("shared_expert.up_proj.weight"), [(s0, s1)], tp, device)
+        sd = row(lin("shared_expert.down_proj.weight"), (s0, s1), tp, device).local
         gu = {e - e0: _shard_path(files[f"experts.gate_up_proj#expert{e:03d}"], tp.rank) for e in range(e0, e1)}
         dn = {e - e0: _shard_path(files[f"experts.down_proj#expert{e:03d}"], tp.rank) for e in range(e0, e1)}
         experts = QVBandExpertsV8.from_packfiles(gu, dn, num_experts=e1 - e0, device=device) if e1 > e0 else None
@@ -129,5 +122,5 @@ def build_moe_blocks(model, pack, man, cfg, tp, device, weights=None, prefix="mo
         model.model.layers[li].mlp = blk
         if verbose and li % 10 == 0:
             print(f"[tp{tp.rank}] MoE layer {li}: experts {e0}..{e1 - 1}, shared cols {s0}..{s1}, "
-                  f"VRAM {torch.cuda.memory_allocated(device) / 1e9:.2f} GB", flush=True)
+                  f"VRAM {qdev.allocated(device) / 1e9:.2f} GB", flush=True)
     return e0, e1

@@ -13,6 +13,7 @@ Not for a model whose compute per weight is small (an LLM decoding 1-8 tokens pe
 Only the buffers of QVBand* modules are streamed; every other parameter / buffer of a block is moved to the card once and stays.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import os
 
@@ -20,7 +21,7 @@ import torch
 import torch.nn as nn
 
 _PROFILE = os.environ.get("QV_STREAM_PROFILE") == "1"
-_CACHES = ("_mma_cache", "_rb_cache")        # lazily built per-device tensors of QVBandLinearV8: must not outlive the block's visit
+LAZY_CACHES = ("_rb_cache",)        # lazily built per-device tensors of QVBandLinearV8: must not outlive the block's visit
 
 
 RESIDENT_FRACTION = 0.7  # a component whose packed weights are more than this share of the card's VRAM is streamed from host RAM
@@ -43,22 +44,22 @@ def vram_budget_bytes() -> int | None:
 
 def card_bytes(dev) -> int:
     """Size of the card as this process sees it: the whole card, or the budget when one is set (the smaller)."""
-    total = torch.cuda.get_device_properties(dev).total_memory
+    total = qdev.properties(dev).total_memory
     b = vram_budget_bytes()
     return total if b is None else min(total, b)
 
 
 def free_bytes(dev) -> int:
     """Free VRAM as this process sees it: the card's free memory, capped by budget - what this process already reserved."""
-    free = torch.cuda.mem_get_info(dev)[0]
+    free = qdev.memory(dev)[0]
     b = vram_budget_bytes()
-    return free if b is None else max(0, min(free, b - torch.cuda.memory_reserved(dev)))
+    return free if b is None else max(0, min(free, b - qdev.reserved(dev)))
 
 
 def apply_vram_budget() -> None:
     """Make the budget real on every visible card (an allocation past it raises OOM, as on a smaller card). Call once at start."""
     b = vram_budget_bytes()
-    if b is None or not torch.cuda.is_available():
+    if b is None or not qdev.is_available():
         return
     # A budget makes every cached byte count: the default allocator hoards dead
     # segments (measured 0.9-1.8 GiB reserved-but-unallocated at OOM time on an
@@ -68,9 +69,9 @@ def apply_vram_budget() -> None:
     # and not in the pipelines.
     import os
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    for i in range(torch.cuda.device_count()):
-        total = torch.cuda.get_device_properties(i).total_memory
-        torch.cuda.set_per_process_memory_fraction(min(1.0, b / total), i)
+    for i in range(qdev.device_count()):
+        total = qdev.properties(i).total_memory
+        qdev.set_memory_fraction(min(1.0, b / total), i)
 
 
 def needs_streaming(cdir: str, dev) -> bool:
@@ -110,36 +111,34 @@ def pin_exact(t: "torch.Tensor") -> "torch.Tensor":
     good (measured on the V100: 3.0 GiB of blocks -> 5.0 GiB RSS, still 5.0 after del). Here: ordinary host memory, page-
     locked with cudaHostRegister, unlocked when the returned tensor goes (a view that outlives it is then just pageable)."""
     import weakref
-    if t.is_pinned() or not torch.cuda.is_available() or t.numel() == 0:
+    if t.is_pinned() or not qdev.is_available() or t.numel() == 0:
         return t
     base = torch.empty(t.numel() * t.element_size(), dtype=torch.uint8)
     out = base.view(t.dtype).view(t.shape)
     out.copy_(t.detach().to("cpu"))
-    cr = torch.cuda.cudart()
-    rc = int(cr.cudaHostRegister(base.data_ptr(), base.numel(), 0))
+    rc = qdev.host_register(base.data_ptr(), base.numel(), 0)
     if rc != 0:
-        cr.cudaGetLastError()                     # clear it: else the NEXT torch CUDA call reports this error
         global _PIN_FAIL_SAID
         if not _PIN_FAIL_SAID:
             _PIN_FAIL_SAID = True
-            print(f"[block_stream] cudaHostRegister failed (error {rc}, {base.numel()} bytes): kept pageable", flush=True)
+            print(f"[block_stream] page-locking failed (error {rc}, {base.numel()} bytes): kept pageable", flush=True)
         return out
     weakref.finalize(out, _unregister, base)      # `base` stays alive until it is unlocked
     return out
 
 
 def _unregister(base):
-    torch.cuda.cudart().cudaHostUnregister(base.data_ptr())
+    qdev.host_unregister(base.data_ptr())
 
 class BlockStreamer:
     def __init__(self, blocks, device, *, ahead: int = 2, cyclic: bool = False):
         self.blocks = list(blocks)
         self.dev = torch.device(device)
         self.ahead, self.cyclic = int(ahead), bool(cyclic)
-        self.copy = torch.cuda.Stream(self.dev)
+        self.copy = qdev.Stream(self.dev)
         self.host: list[list] = []                # per block: (module, buffer name, pinned host tensor)
         self.gpu: dict[int, list] = {}            # resident blocks: (module, name, device tensor)
-        self.ready: dict[int, torch.cuda.Event] = {}
+        self.ready: dict = {}                     # block -> device event
         self.host_bytes = 0
         self.disk: list[list] = []                # per block: packed modules built on_disk (weights re-read from their file)
         self.disk_bytes = 0
@@ -153,7 +152,9 @@ class BlockStreamer:
         self.read_ahead = int(os.environ.get("QV_STREAM_READ_AHEAD", "0"))
         self.staged: dict = {}                    # block -> Future of its pinned host entries (read + rebuilt)
         self._readers = None
+        from qv_band.backends import run_on
         for i, blk in enumerate(self.blocks):
+            run_on(blk, self.dev)                 # the buffers below are swapped directly: bind to the card once
             entries, on_disk = [], []
             for mod in blk.modules():
                 if _is_packed(mod) and getattr(mod, "on_disk", False):
@@ -202,9 +203,9 @@ class BlockStreamer:
             else:
                 self.pending[i] = self._pool.submit(self._from_disk, i)
             return
-        with torch.cuda.stream(self.copy):
+        with qdev.stream(self.copy):
             entries = [(m, n, h.to(self.dev, non_blocking=True)) for m, n, h in self.host[i]]
-            ev = torch.cuda.Event(); ev.record(self.copy)
+            ev = qdev.Event(); ev.record(self.copy)
         self.gpu[i], self.ready[i] = entries, ev
 
     def _stage(self, i):
@@ -238,21 +239,21 @@ class BlockStreamer:
             from concurrent.futures import ThreadPoolExecutor
             self._mod_pool = ThreadPoolExecutor(max_workers=n, thread_name_prefix="disk_mod")
         dev = self.dev
-        idx = None if dev.type != "cuda" else (dev.index if dev.index is not None else torch.cuda.current_device())
+        idx = None if dev.type != "cuda" else (dev.index if dev.index is not None else qdev.current_device())
 
         def one(m):
             if idx is not None:
-                torch.cuda.set_device(idx)
+                qdev.set_device(idx)
             return m, m.rebuild_buffers()
         return list(self._mod_pool.map(one, mods))
 
     def _from_staged(self, i):
         """Copy worker: wait for block i's pinned host copy, put it on the card on the copy stream."""
         host = self.staged.pop(i).result()
-        with torch.cuda.device(self.dev), torch.cuda.stream(self.copy):
+        with qdev.device_ctx(self.dev), qdev.stream(self.copy):
             entries = [(m, n, h.to(self.dev, non_blocking=True)) for m, n, h in self.host[i]]
             entries += [(m, n, h.to(self.dev, non_blocking=True)) for m, n, h in host]
-            ev = torch.cuda.Event(); ev.record(self.copy)
+            ev = qdev.Event(); ev.record(self.copy)
             ev.synchronize()                     # the pinned sources go back to the allocator once this returns
         return entries, ev
 
@@ -260,13 +261,13 @@ class BlockStreamer:
         """Worker thread: rebuild block i's packed buffers from their files and copy them to the card on the copy stream.
         Pageable host tensors: each copy is staged by the driver and the host copy is freed as soon as it returns, so
         host RAM holds about one module's buffers at a time (plus any pinned entries of the block)."""
-        with torch.cuda.device(self.dev), torch.cuda.stream(self.copy):
+        with qdev.device_ctx(self.dev), qdev.stream(self.copy):
             entries = [(m, n, h.to(self.dev, non_blocking=True)) for m, n, h in self.host[i]]
             for mod, bufs in self._rebuild_all(i):
                 for n, b in bufs.items():
                     if b is not None:
                         entries.append((mod, n, b.to(self.dev, non_blocking=True)))
-            ev = torch.cuda.Event(); ev.record(self.copy)
+            ev = qdev.Event(); ev.record(self.copy)
             ev.synchronize()                     # the pageable sources may be freed once this returns
         return entries, ev
 
@@ -281,7 +282,7 @@ class BlockStreamer:
             prof = _PROFILE and self._prof_begin(i)
             self._queue(i)
             self._collect(i)
-            cur = torch.cuda.current_stream(self.dev)
+            cur = qdev.current_stream(self.dev)
             if prof:
                 self.ready[i].synchronize(); self._prof_mark("wait")
             cur.wait_event(self.ready[i])
@@ -297,17 +298,17 @@ class BlockStreamer:
     def _post(self, i):
         def hook(mod, args, out):
             if _PROFILE and getattr(self, "_pt", None) is not None:
-                torch.cuda.synchronize(self.dev); self._prof_mark("compute")
+                qdev.synchronize(self.dev); self._prof_mark("compute")
                 if i == len(self.blocks) - 1:
                     self._prof_end()
             for m, n, h in self.host[i]:
                 m._buffers[n] = h                    # the block goes back to the host copy; the device tensors are released
-                for c in _CACHES:
+                for c in LAZY_CACHES:
                     m.__dict__.pop(c, None)
             for m in self.disk[i]:
                 for n in list(m._buffers):
                     m._buffers[n] = None             # back to the file
-                for c in _CACHES:
+                for c in LAZY_CACHES:
                     m.__dict__.pop(c, None)
             self.gpu.pop(i, None); self.ready.pop(i, None)
             if self.cyclic and i == len(self.blocks) - 1:
@@ -321,7 +322,7 @@ class BlockStreamer:
     # (both synchronized, so the run is slower while profiling); one line per pass over the streamed blocks
     def _prof_begin(self, i):
         import time
-        torch.cuda.synchronize(self.dev)
+        qdev.synchronize(self.dev)
         if i == 0 or not hasattr(self, "_pacc"):
             self._pacc = {"wait": 0.0, "compute": 0.0, "n": 0}
         self._pt = time.perf_counter(); self._pacc["n"] += 1

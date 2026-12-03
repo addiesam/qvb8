@@ -22,6 +22,7 @@ them beside the already-loaded text model instead of changing either:
 Requests without images never reach this module.
 """
 from __future__ import annotations
+from qv_band.api import device as qdev
 
 import base64
 import io
@@ -34,7 +35,7 @@ import time
 
 _ADAPTER = None
 
-from qv_band.decode.spec_decode import PREFIX_MIN, PREFIX_TAIL, _bytes_of  # noqa: E402
+from qv_band.api import PREFIX_MIN, PREFIX_TAIL, bytes_of  # noqa: E402
 
 
 def has_images(messages) -> bool:
@@ -219,9 +220,13 @@ class VisionAdapter:
         from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import (
             Qwen2VLImageProcessorPil)
         pp = pack if os.path.isfile(os.path.join(pack, "preprocessor_config.json")) else source
-        max_px = int(os.environ.get("LLM_VISION_MAX_PIXELS", str(1024 * 1024)))
-        self.image_processor = Qwen2VLImageProcessorPil.from_pretrained(
-            pp, size={"shortest_edge": 65536, "longest_edge": max_px})
+        # The picture size limit is the model's own (preprocessor_config.json). A launcher may set a lower one.
+        self.image_processor = Qwen2VLImageProcessorPil.from_pretrained(pp)
+        max_px = os.environ.get("LLM_VISION_MAX_PIXELS")
+        if max_px:
+            self.image_processor = Qwen2VLImageProcessorPil.from_pretrained(
+                pp, size={"shortest_edge": 65536, "longest_edge": int(max_px)})
+        print(f"[vision] picture size {self.image_processor.size}", flush=True)
 
         # Vision tower class + rope-index owner for this architecture.
         mt = self.config.model_type
@@ -346,7 +351,7 @@ class VisionAdapter:
         host = os.environ.get("QV_PREFIX_STORE", "gpu") == "host"
         # --prefix-store host: copied straight from the live cache into pinned host RAM, never a second copy on the card
         snap = _to_host(past, {}) if host else copy.deepcopy(past)
-        size = _host_bytes(snap, set()) if host else _bytes_of(snap, set())   # the same budget for host RAM
+        size = _host_bytes(snap, set()) if host else bytes_of(snap, set())   # the same budget for host RAM
         if size > self._PREFIX_BYTES:
             return                                   # one snapshot alone would exceed the budget
         self._prefixes.insert(0, {"tokens": tokens, "hashes": hashes[:n_cov], "n": n,
@@ -397,7 +402,7 @@ class VisionAdapter:
                     if self.tower_host:
                         for t_, h_ in self._host_tensors:
                             t_.data = h_
-                        torch.cuda.empty_cache()
+                        qdev.empty_cache()
             emb = emb.to(dev)
             mask = (ids.to(dev) == img_id).unsqueeze(-1).expand_as(emb)
             emb = emb.masked_scatter(mask, feats.to(dev, emb.dtype))
@@ -468,7 +473,7 @@ class VisionAdapter:
                     if self.tower_host:
                         for t_, h_ in self._host_tensors:
                             t_.data = h_                # the card copies are freed with this
-                        torch.cuda.empty_cache()
+                        qdev.empty_cache()
                 mask = (ids[:, start:] == img_id).unsqueeze(-1).expand_as(emb)
                 emb = emb.masked_scatter(mask, feats.to(emb.dtype))
             pos, delta = self._rope_index(ids, mm, grid)
@@ -547,6 +552,30 @@ class VisionAdapter:
         return int(torch.multinomial(probs, 1))
 
 
+class ServiceVision:
+    """Pictures for a model that several processes compute (qv_band TPService). The tower runs in this process. The
+    prompt, with the pictures' features in it, goes to every process with the request. Same generate() contract."""
+
+    def __init__(self, bundle):
+        import types
+        self.bundle = bundle
+        self.tower = VisionAdapter(types.SimpleNamespace(pack=bundle.pack, gpu_dev=bundle.gpu_dev, tok=bundle.tok,
+                                                         model=None))
+
+    def generate(self, messages, *, tools=None, think=False, max_new=1024, temperature=0.0, top_k=20, top_p=0.95,
+                 on_token=None, should_stop=None, on_progress=None, prefill_chunk=None) -> dict:
+        t0, tok = time.time(), self.bundle.tok
+        images = len(split_messages(messages)[1])
+
+        def picture(embed, dev):
+            return self.tower.prepare(messages, tok, embed, dev, tools=tools, think=think)
+        job = self.bundle.model.run(max_new, (float(temperature or 0.0), int(top_k or 0), float(top_p or 1.0)), picture,
+                                    on_token, should_stop, on_progress)
+        return {"text": tok.decode(job.out, skip_special_tokens=True), "prompt_tokens": len(job.ids),
+                "completion_tokens": len(job.out), "seconds": round(time.time() - t0, 2), "images": images,
+                "stopped": job.cancel}
+
+
 def adapter(bundle, drafter=None):
     """Lazily build (once) the vision adapter for the served bundle. A model whose adapter names one gets that
     (e.g. vision_cradio.py: C-RADIO tower, same generate() contract); `drafter` is the server's speculative drafter,
@@ -554,7 +583,9 @@ def adapter(bundle, drafter=None):
     global _ADAPTER
     if _ADAPTER is None or _ADAPTER.bundle is not bundle:
         _ma = getattr(bundle.model, "_qv_adapter", None)
-        if _ma is not None and _ma.vision_adapter:      # the model's adapter names another image-input kind
+        if getattr(bundle.model, "takes_pictures", False):      # a TP service
+            _ADAPTER = ServiceVision(bundle)
+        elif _ma is not None and _ma.vision_adapter:      # the model's adapter names another image-input kind
             import importlib
             mod, cls = _ma.vision_adapter.split(":")
             _ADAPTER = getattr(importlib.import_module(mod), cls)(bundle, drafter)
@@ -563,4 +594,4 @@ def adapter(bundle, drafter=None):
     return _ADAPTER
 
 
-__all__ = ["has_images", "split_messages", "VisionAdapter", "adapter"]
+__all__ = ["has_images", "split_messages", "VisionAdapter", "ServiceVision", "adapter"]

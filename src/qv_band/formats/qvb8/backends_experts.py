@@ -6,11 +6,12 @@ and `from_packfile` signature as QVBandLinearV8, so nothing downstream has to kn
 from __future__ import annotations
 
 
+from qv_band.backends import device as qdev
 import numpy as np
 import torch
 import torch.nn as nn
 
-from qv_band.formats.qvb8.module import QVBandLinearV8, _load_ext
+from qv_band.formats.qvb8.module import QVBandLinearV8
 
 
 def _blob_shape(blob: bytes) -> tuple[int, int]:
@@ -22,70 +23,28 @@ def _blob_shape(blob: bytes) -> tuple[int, int]:
     return read_header(blob)[:2]
 
 
-class QVBandLinearCPUV8(nn.Module):
-    """CPU QVB8 linear.
+TABLE_ROWS = 256                      # token rows with their own entry in the kernel table; more rows use the last one
 
-    Decodes with numpy through the packer's own reference reconstruction,
-    so the CPU path is the codec's definition rather than a second
-    implementation that could drift from it. Same public shape as
-    QVBandLinearCPU.
-    """
 
-    def __init__(self, blob: bytes, bias=None):
-        super().__init__()
-        Q, P = _blob_shape(blob)
-        self.in_features, self.out_features = int(P), int(Q)
-        self._blob = blob
-        self._W = None
-        self.bias = None if bias is None else nn.Parameter(bias,
-                                                           requires_grad=False)
+def run_loop(experts, hidden_states, top_k_index, top_k_weights):
+    return experts._forward_loop(hidden_states, top_k_index, top_k_weights)
 
-    @classmethod
-    def from_packfile(cls, path: str, *, bias=None,
-                      mmap_file: bool = True) -> "QVBandLinearCPUV8":
-        # `mmap_file` mirrors QVBandLinearCPU.from_packfile's signature so
-        # the two are interchangeable. QVB8 reads the blob whole (its rows
-        # are bit-packed back to back, so there is no per-row range to map
-        # lazily), and the flag is accepted and ignored rather than making
-        # the caller know which format it holds.
-        del mmap_file
-        with open(path, "rb") as fh:
-            return cls(fh.read(), bias=bias)
 
-    def _weights(self) -> torch.Tensor:
-        """Dense weights, decoded once.
+def run_fused(experts, hidden_states, top_k_index, top_k_weights):
+    g, d = experts._stk
+    return qdev.HW.qvb8_kernels().moe_experts(
+        hidden_states.contiguous(), top_k_index.contiguous(),
+        top_k_weights.float(),
+        g["ids"], g["min_s"], g["tau_s"], g["nbits"], g["bit_off"], g["Q"], g["P"],
+        d["ids"], d["min_s"], d["tau_s"], d["nbits"], d["bit_off"], d["Q"], d["P"],
+        g["esc"], g["esc_vals"], d["esc"], d["esc_vals"])
 
-        A CPU run has no kernel to fuse decode into the matmul, so the
-        alternative is decoding per call -- which for any real model is
-        far more expensive than the memory this holds.
-        """
-        if self._W is None:
-            if self._blob[:4] == b"QVBD":
-                from qv_band.formats.qvb8.pack_container import unpack_formula
-                from qv_band.formats.qvb8.decode import reconstruct
-                d = unpack_formula(self._blob)
-                # fp16 is the restore precision (what the CUDA decode stores
-                # and the certificate covers), so narrow the fp32 formula
-                # value, escapes included, exactly like the GPU path does.
-                W = reconstruct(d["min_s"], d["tau_s"], d["codes"],
-                                d["esc_idx"], d["esc_vals"]
-                                ).astype(np.float16).astype(np.float32)
-            else:
-                from qv_band.formats.qvb8.pack import decode_tensor
-                W = decode_tensor(self._blob)
-            self._W = torch.from_numpy(W)
-            # Drop the packed bytes: the dense weights supersede them, and
-            # holding both is the compressed size on top of the dense one
-            # for the rest of the process's life.
-            self._blob = None
-        return self._W
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        W = self._weights()
-        y = torch.nn.functional.linear(x.to(W.dtype), W)
-        if self.bias is not None:
-            y = y + self.bias.to(y.dtype)
-        return y.to(x.dtype)
+def loop_kernel(hardware: str):
+    """The kernel of every hardware: one GEMM per expert that gets tokens. The input dtype is free (the kernels convert
+    it); the key says fp16."""
+    from qv_band.core import Kernel, KernelKey
+    return Kernel(KernelKey("experts", "qvb8", hardware, "fp16"), "one GEMM per expert", run_loop)
 
 
 class QVBandExpertsV8(nn.Module):
@@ -120,6 +79,8 @@ class QVBandExpertsV8(nn.Module):
         # Stacked layout for the fused decode kernel (see build_stack): None =
         # not built yet, False = cannot be used for this stack.
         self._stk = None
+        self.run = (run_loop, run_loop)             # the function for each number of token rows; prepare() fixes it
+        self.plan_line = "not prepared"             # what prepare() chose, for the start log
 
     @classmethod
     def from_packfiles(cls, gate_up_packfiles: dict[int, str],
@@ -139,9 +100,32 @@ class QVBandExpertsV8(nn.Module):
               for e in range(num_experts)]
         dn = [QVBandLinearV8.from_packfile(down_packfiles[e], device=device)
               for e in range(num_experts)]
-        return cls(gu, dn, num_experts=num_experts, act_fn=act_fn)
+        out = cls(gu, dn, num_experts=num_experts, act_fn=act_fn)
+        out.prepare()                                # refused (loop kept) when the experts are not on a CUDA card
+        return out
 
     # -- fused decode path ------------------------------------------------
+    def fused_problem(self) -> str | None:
+        """Why the fused kernel cannot run these experts, or None. Reads facts only."""
+        if "silu" not in type(self.act_fn).__name__.lower():
+            return f"the activation is {type(self.act_fn).__name__}, not SiLU"
+        gu, dn = list(self.gate_up_experts), list(self.down_experts)
+        for mods in (gu, dn):
+            if not mods:
+                return "there are no experts"
+            first = mods[0]
+            if not first.ids.is_cuda:
+                return "the experts are not on a CUDA card"
+            if any(m.esc_idx.numel() and m.fp16_table_missing for m in mods):
+                return "the pack has no fp16 escape table"
+            if any((m.out_features, m.in_features) != (first.out_features, first.in_features) for m in mods):
+                return "the experts have different shapes"
+            if first.in_features % 8:
+                return f"the experts' width {first.in_features} is not a multiple of 8"
+        if (gu[0].out_features, gu[0].in_features) != (2 * dn[0].in_features, dn[0].out_features):
+            return "the gate/up and down shapes do not fit together"
+        return None
+
     def build_stack(self) -> bool:
         """Concatenate every expert's packed ids into ONE buffer per
         projection, with per-row metadata laid out (expert, row), so a single
@@ -150,31 +134,16 @@ class QVBandExpertsV8(nn.Module):
         working: its `ids` becomes a VIEW of the stacked buffer and the original
         allocation is freed, so the peak extra memory is one expert.
 
-        Refused (returns False, loop path stays in use) when any expert carries
-        an escape entry, differing shapes, a non-SiLU
-        activation, or the device is not CUDA. Cached."""
+        Returns False (nothing is built) when fused_problem() has a reason. Cached."""
         if self._stk is not None:
             return self._stk is not False
         self._stk = False
-        if "silu" not in type(self.act_fn).__name__.lower():
+        if self.fused_problem():
             return False
         gu, dn = list(self.gate_up_experts), list(self.down_experts)
-        for mods in (gu, dn):
-            if not mods or not mods[0].ids.is_cuda:
-                return False
-            if any(m.esc_idx.numel() for m in mods):
-                return False
-            if any(m.out_features != mods[0].out_features
-                   or m.in_features != mods[0].in_features for m in mods):
-                return False
-            if mods[0].in_features % 8:
-                return False
-        if gu[0].out_features != 2 * dn[0].in_features \
-                or gu[0].in_features != dn[0].out_features:
-            return False
 
         def stack(mods):
-            dev = mods[0].ids.device
+            dev, Q, P = mods[0].ids.device, int(mods[0].out_features), int(mods[0].in_features)
             offs, total = [], 0
             for m in mods:
                 offs.append(total)
@@ -190,34 +159,41 @@ class QVBandExpertsV8(nn.Module):
                 tau_s=torch.stack([m.tau_s for m in mods]).contiguous(),
                 nbits=torch.stack([m.nbits for m in mods]).contiguous(),
                 bit_off=torch.stack([m.bit_off + o * 8 for m, o in zip(mods, offs)]).contiguous(),
-                Q=int(mods[0].out_features), P=int(mods[0].in_features))
+                Q=Q, P=P,
+                # the escapes the small-row kernels of one linear use (the fp16 table): (expert * Q + row) * P + column
+                esc=torch.cat([m.esc_idx.to(torch.int64) + e * Q * P for e, m in enumerate(mods)]).contiguous(),
+                esc_vals=torch.cat([m.esc_vals.float() for m in mods]).contiguous())
         self._stk = (stack(gu), stack(dn))
         return True
 
-    FUSED_MAX_TOKENS = 8
-    FUSED_MAX_TOKENS_SM80 = 64
-    _limit_by_dev: dict = {}
+
+    def prepare(self) -> None:
+        """Once the experts are on their card (backends.prepare, or the first from_packfiles on a card): build the
+        stack when the fused kernel can run these experts, and fix the kernel for each number of token rows.
+        generation/int8_moe asks for the same stack first and reuses it, so building it early changes nothing there."""
+        from qv_band.backends import open as open_backend
+        from qv_band.core import KernelTable, OpSpec, PlanError, WeightInfo
+        be = open_backend(self.gate_up_experts[0].ids.device)
+        self.build_stack()
+        why, first = self.fused_problem(), self.gate_up_experts[0]
+        kernels = be.expert_kernels()
+        key, table = kernels[0].key, KernelTable(kernels)
+        spec = OpSpec("experts", "experts", "fp16", "fp16", (self.num_experts, first.out_features, first.in_features))
+        choices, _, problems = table.choose(spec, key, WeightInfo("experts", "qvb8", spec.shape, 0, {"fused": why}),
+                                            TABLE_ROWS)
+        if problems:
+            raise PlanError(problems)
+        self.run = table.functions(key, choices, TABLE_ROWS)
+        self.plan_line = f"{key}; {', '.join(map(str, choices))}" + (f" (no fused kernel: {why})" if why else "")
 
     @classmethod
     def fused_max_tokens(cls, device) -> int:
-        lim = cls._limit_by_dev.get(device)
-        if lim is None:
-            sm80 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
-            lim = cls._limit_by_dev[device] = cls.FUSED_MAX_TOKENS_SM80 if sm80 else cls.FUSED_MAX_TOKENS
-        return lim
+        return qdev.HW.moe_fused_max_tokens
 
     def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor,
                 top_k_weights: torch.Tensor) -> torch.Tensor:
-        n_tok = top_k_index.shape[0]
-        if (hidden_states.is_cuda and n_tok <= self.fused_max_tokens(hidden_states.device)
-                and self.build_stack()):
-            g, d = self._stk
-            return _load_ext().moe_experts(
-                hidden_states.contiguous(), top_k_index.contiguous(),
-                top_k_weights.float(),
-                g["ids"], g["min_s"], g["tau_s"], g["nbits"], g["bit_off"], g["Q"], g["P"],
-                d["ids"], d["min_s"], d["tau_s"], d["nbits"], d["bit_off"], d["Q"], d["P"])
-        return self._forward_loop(hidden_states, top_k_index, top_k_weights)
+        rows = max(1, min(top_k_index.shape[0], len(self.run) - 1))
+        return self.run[rows](self, hidden_states, top_k_index, top_k_weights)
 
     def _forward_loop(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor,
                       top_k_weights: torch.Tensor) -> torch.Tensor:

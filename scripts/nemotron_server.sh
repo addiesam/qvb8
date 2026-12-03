@@ -17,7 +17,7 @@ launch() {
   : "${MODEL:?set MODEL to the target pack dir}"
   : "${DRAFT:?set DRAFT to the LiLiCorr drafter checkpoint dir}"
   export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-  exec "${PYTHON:-python}" -m ai_engine.cli.serve "$MODEL" \
+  exec "${PYTHON:-python}" -m ai_engine.cli.serve llm "$MODEL" \
     --host 0.0.0.0 --port "$PORT" --device auto --max-memory-gb "${MAX_MEM:-100}" \
     --kv-cache bf16 --prefill-chunk 8192 --prefill-linear qvb8 \
     --drafter dflash --draft-model "$DRAFT" --draft-pack dense --draft 7 \

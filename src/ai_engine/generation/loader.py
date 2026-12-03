@@ -90,11 +90,21 @@ def load_qvb8_llm(model_dir: str, params, *, verbose: bool = True,
         raise FileNotFoundError(f"LLM model folder not found: {model_dir}")
 
     # MUST precede load_model: importing qv_band freezes the shadow budgets.
-    shadow = apply_kv_shadow(model_dir, params)
+    shadow, text = apply_kv_shadow(model_dir, params)
     bundle = load_model(model_dir, params, verbose=verbose)
+    if getattr(bundle.model, "_qv_batch_target", False):
+        shadow = {}                                  # its own forward has its own KV
+    else:
+        print(text, flush=True)
+    from qv_band.api import allocated_now, note_grown
+    before = allocated_now()
     drafter = (build_drafter(params.drafter, bundle, max_ctx=params.draft_ctx,
                              params=params)
-               if params.draft_k > 0 else None)
+               if params.draft_k > 0 and params.tp is None else None)     # a TP service drafts on every rank
+    if drafter is not None:
+        from qv_band.api import bind_parts
+        bind_parts(f"the {params.drafter} drafter", drafter)
+        note_grown(f"the {params.drafter} drafter", before)              # what it added to the model's memory
     return LoadedLLM(bundle=bundle, drafter=drafter, shadow=shadow, params=params)
 
 

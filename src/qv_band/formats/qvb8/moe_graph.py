@@ -14,19 +14,20 @@ call with M <= QVBandExpertsV8.fused_max_tokens(device) rows the wrapper keeps o
 captured graph per (M, dtype): on first use it warms up eagerly (which also
 builds the experts' stacked layout, an allocation that must not happen inside
 capture), then captures; afterwards a call is `static_in.copy_(x); graph.replay();
-out = static_out.clone()`. Larger M (prefill), a non-CUDA device, or ANY failure
-during warm-up/capture falls back to the eager forward permanently for that
-block, so this can only ever make a step faster or leave it as it was.
+out = static_out.clone()`. Larger M (prefill) runs eagerly. A block whose
+experts cannot use the fused kernel gets no graph (its loop asks the host), and
+the start says so. A capture that fails ends the request; the next one tries it
+again.
 
 Replay is numerically identical to eager execution (same kernels, same
 arguments). QVB8_MOE_GRAPH=0 disables it.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import os
 
 import torch
-
 
 _POOLS: dict = {}
 
@@ -35,10 +36,10 @@ def pool_for(device) -> tuple:
     """One CUDA-graph memory pool PER CARD. A pool handle belongs to the card it is first used on: sharing one
     across cards (layers split over two GPUs) invalidates the other card's captures or leaves them empty."""
     d = torch.device(device)
-    idx = d.index if d.index is not None else torch.cuda.current_device()
+    idx = d.index if d.index is not None else qdev.current_device()
     if idx not in _POOLS:
-        with torch.cuda.device(idx):
-            _POOLS[idx] = torch.cuda.graph_pool_handle()
+        with qdev.device_ctx(idx):
+            _POOLS[idx] = qdev.pool_handle()
     return _POOLS[idx]
 
 
@@ -49,9 +50,9 @@ def capture_stream_for(device) -> "torch.cuda.Stream":
     """A capture stream PER CARD. torch.cuda.graph() without stream= reuses ONE class-level stream made on whichever
     card captured first; a later capture on the other card then records nothing (an empty graph)."""
     d = torch.device(device)
-    idx = d.index if d.index is not None else torch.cuda.current_device()
+    idx = d.index if d.index is not None else qdev.current_device()
     if idx not in _CAP_STREAMS:
-        _CAP_STREAMS[idx] = torch.cuda.Stream(device=idx)
+        _CAP_STREAMS[idx] = qdev.Stream(device=idx)
     return _CAP_STREAMS[idx]
 
 
@@ -62,21 +63,17 @@ class _BlockGraphs:
         self.limit = max_tokens         # device -> the fused path's token limit on that GPU
         self.pool = pool                # shared capture pool (None: one per graph)
         self.graphs: dict = {}
-        self.disabled = False
 
     def __call__(self, hidden_states: torch.Tensor):
-        if (self.disabled or not hidden_states.is_cuda
-                or hidden_states.dim() != 3):
+        if hidden_states.dim() != 3:
             return self.orig(hidden_states)
         b, s, h = hidden_states.shape
-        if b * s > self.limit(hidden_states.device) or torch.cuda.is_current_stream_capturing():
+        if b * s > self.limit(hidden_states.device) or qdev.capturing_stream():
             return self.orig(hidden_states)
         key = (b, s, hidden_states.dtype)
         ent = self.graphs.get(key)
         if ent is None:
             ent = self._capture(hidden_states, key)
-            if ent is None:
-                return self.orig(hidden_states)
         graph, static_in, static_out = ent
         static_in.copy_(hidden_states)
         graph.replay()
@@ -86,56 +83,51 @@ class _BlockGraphs:
         # Capture on the card that holds x, not the current device: with layers split over two cards
         # (QV_PIPELINE_SPLIT) the current device is cuda:0 while half the MLPs live on cuda:1, and a capture begun
         # on cuda:0 records nothing -- an EMPTY graph whose replay returns the warm-up output for every later call.
-        with torch.cuda.device(x.device):
+        with qdev.device_ctx(x.device):
             return self._capture_here(x, key)
 
     def _capture_here(self, x: torch.Tensor, key):
-        try:
-            static_in = torch.empty_like(x)
-            static_in.copy_(x)
-            # Eager warm-up on a side stream: builds the stacked expert layout,
-            # primes the allocator and any lazily-created state.
-            side = torch.cuda.Stream()
-            side.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(side):
-                for _ in range(2):
-                    self.orig(static_in)
-            torch.cuda.current_stream().wait_stream(side)
-            graph = torch.cuda.CUDAGraph()
-            pool = pool_for(x.device) if self.pool == "per-device" else self.pool
-            # thread_local: the two-card prefill runs one worker thread per card; a global-mode capture forbids the OTHER
-            # thread from synchronizing (cudaErrorStreamCaptureUnsupported in pipe_prefill).
-            with torch.cuda.graph(graph, pool=pool, stream=capture_stream_for(x.device), capture_error_mode="thread_local"):
-                static_out = self.orig(static_in)
-            ent = (graph, static_in, static_out)
-            self.graphs[key] = ent
-            return ent
-        except Exception as exc:                      # unsupported op, OOM, ...
-            self.disabled = True
-            self.graphs.clear()
-            if os.environ.get("QVB8_MOE_GRAPH_VERBOSE"):
-                print(f"[moe_graph] capture failed, using eager: "
-                      f"{type(exc).__name__}: {exc}", flush=True)
-            torch.cuda.synchronize(x.device)
-            return None
+        static_in = torch.empty_like(x)
+        static_in.copy_(x)
+        # Eager warm-up on a side stream: builds the stacked expert layout,
+        # primes the allocator and any lazily-created state.
+        side = qdev.Stream()
+        side.wait_stream(qdev.current_stream())
+        with qdev.stream(side):
+            for _ in range(2):
+                self.orig(static_in)
+        qdev.current_stream().wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        pool = pool_for(x.device) if self.pool == "per-device" else self.pool
+        # thread_local: the two-card prefill runs one worker thread per card; a global-mode capture forbids the OTHER
+        # thread from synchronizing (cudaErrorStreamCaptureUnsupported in pipe_prefill).
+        with torch.cuda.graph(graph, pool=pool, stream=capture_stream_for(x.device), capture_error_mode="thread_local"):
+            static_out = self.orig(static_in)
+        self.graphs[key] = ent = (graph, static_in, static_out)
+        return ent
 
 
 def install_moe_graphs(model) -> int:
     """Wrap every MoE block of `model` (blocks whose `.experts` is a
     QVBandExpertsV8). Returns how many were wrapped; 0 for dense models, so a
     dense model such as the 27B is left untouched."""
-    if os.environ.get("QVB8_MOE_GRAPH", "1") == "0" or not torch.cuda.is_available():
+    if os.environ.get("QVB8_MOE_GRAPH", "1") == "0" or not qdev.HW.caps.graphs:
         return 0
     from qv_band.formats.qvb8.backends_experts import QVBandExpertsV8
-    n = 0
+    n, without = 0, {}
     for mod in model.modules():
         ex = getattr(mod, "experts", None)
         if not isinstance(ex, QVBandExpertsV8) or getattr(mod, "_qvb8_moe_graph", False):
+            continue
+        if why := ex.fused_problem():
+            without[why] = without.get(why, 0) + 1
             continue
         g = _BlockGraphs(mod, QVBandExpertsV8.fused_max_tokens)
         mod.forward = g
         mod._qvb8_moe_graph = True
         n += 1
+    for why, count in without.items():
+        print(f"[moe-graph] {count} expert blocks run without a graph: {why}", flush=True)
     return n
 
 
@@ -155,7 +147,7 @@ def install_mlp_graphs(model) -> int:
     re-measured with --pipeline) but it pins ~2 GB of local
     memory per card (and blocks the rest-trim), and on the dev GPU it measured ~10%
     SLOWER (DFlash decode, 27B). Returns how many MLPs were wrapped."""
-    if os.environ.get("QVB8_MLP_GRAPH", "0") != "1" or not torch.cuda.is_available():
+    if os.environ.get("QVB8_MLP_GRAPH", "0") != "1" or not qdev.HW.caps.graphs:
         return 0
     layers = getattr(getattr(model, "model", None), "layers", None)
     if layers is None:
@@ -186,10 +178,7 @@ def install_lean_norms(model) -> int:
     if os.environ.get("QVB8_LEAN_NORM", "0") != "1":
         return 0
     import torch.nn.functional as F
-    try:
-        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeRMSNorm
-    except Exception:
-        return 0
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeRMSNorm
 
     def fwd(self, x):
         w = self.__dict__.get("_w1")

@@ -19,6 +19,8 @@ import weakref
 
 import torch
 
+from qv_band.backends import device as qdev
+
 DIR = "/dev/shm"
 _MINE: set[str] = set()                 # files this process wrote (the owner's copies)
 _LOCK = threading.Lock()
@@ -138,12 +140,9 @@ def _map(fname: str, nbytes: int, dtype, shape) -> torch.Tensor:
     """The mapped copy, page-locked for this process's card (unlocked when the returned tensor goes)."""
     base = torch.from_file(fname, shared=True, size=nbytes, dtype=torch.uint8)
     out = base.view(dtype).view(shape)
-    if torch.cuda.is_available() and nbytes:
+    if qdev.is_available() and nbytes:
         from qv_band.swap.block_stream import _unregister
-        cr = torch.cuda.cudart()
-        if int(cr.cudaHostRegister(base.data_ptr(), nbytes, 0)) != 0:
-            cr.cudaGetLastError()
-        else:
+        if qdev.host_register(base.data_ptr(), nbytes, 0) == 0:
             weakref.finalize(out, _unregister, base)
     return out
 

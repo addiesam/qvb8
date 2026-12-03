@@ -109,6 +109,11 @@ class ModelAdapter:
     def install(self, model, *, model_dir: str, config, tok) -> None:
         """Called once after the weights are in place: choose the layer / cache kinds for this model."""
 
+    def layer_ops(self, model) -> list:
+        """The ops of the loaded model that read no packed weight and that a kernel computes (layers/bind.ModuleOp).
+        The loader plans and binds them once, after install()."""
+        return []
+
     def generate_fn(self):
         """The decode loop for one request, or None = spec_decode.speculative_generate."""
         return None
@@ -117,6 +122,16 @@ class ModelAdapter:
                      kv_tau: float = 0.1):
         """(BatchTarget, tokenizer) for a model that runs its own forward -- the loader then builds NO HF skeleton
         and the server batches it with engine/target_engine. None (default) = the HF-skeleton path."""
+        return None
+
+    def tp_plan(self):
+        """The model's parallel/plan.TPPlan class (how its tensors are cut), or None = no tensor parallel through
+        parallel/build (a model with its own BatchTarget splits itself: engine/proc_tp)."""
+        return None
+
+    def tp_longctx(self, model, device):
+        """The run/tp_longctx.FamilyAdapter of this family (layer-major TP prefill with KV in host RAM), or None =
+        the generic chunk-by-chunk prefill."""
         return None
 
     def build_drafter(self, model, draft_dir: str, *, device: str = "cuda", pack_dir: str | None = None):

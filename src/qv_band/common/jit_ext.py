@@ -24,6 +24,7 @@ build-directory lock (CUDA / SYCL) or a host+pid lock file (C), which a later st
 died.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import functools
 import glob
@@ -170,11 +171,12 @@ def load_cuda_ext(name: str, sources: list[str], *, cflags=(), cuda_cflags=(), l
     not, with cards of different archs in one process) keep their own single global copy."""
     import torch
     idx = None if device is None else torch.device(device).index
-    dev = torch.cuda.current_device() if idx is None else idx      # "cuda" (no index) = the current card, not card 0
+    dev = qdev.current_device() if idx is None else idx      # "cuda" (no index) = the current card, not card 0
     hit = _LOADED.get((name, "dev", dev))                          # hot path: no hashing once a card has its build
     if hit is not None:
         return hit
-    maj, mnr = torch.cuda.get_device_capability(dev)
+    from qv_band.backends import open as open_backend
+    maj, mnr = open_backend(f"cuda:{dev}").cc           # the card's generation, read once by its Backend
     cc = maj * 10 + mnr
     arch = f"{cc}a" if maj >= 9 else f"{cc}"           # sm_90a / 100a / 120a / 121a: arch-specific features
     if (name, arch) in _LOADED:
@@ -202,6 +204,33 @@ def load_cuda_ext(name: str, sources: list[str], *, cflags=(), cuda_cflags=(), l
     return mod
 
 
+# -- torch CPU extension ----------------------------------------------------------------------------------------------
+def load_cpu_ext(name: str, sources: list[str], *, cflags=(), ldflags=()):
+    """A torch C++ extension for the CPU only (no GPU toolkit needed): format code such as the qvb8r encoder."""
+    if ("cpu", name) in _LOADED:
+        return _LOADED[("cpu", name)]
+    import platform as _pf
+    import torch
+    bdir = os.path.join(_CACHE, f"{name}-cpu-{_pf.machine().lower()}-"
+                                f"{_key(name, sources, cflags, ldflags, torch.__version__, _torch_home(torch))}")
+    os.makedirs(bdir, exist_ok=True)
+    built = glob.glob(os.path.join(bdir, f"{name}*.so")) + glob.glob(os.path.join(bdir, f"{name}*.pyd"))
+    mod = None
+    if built:
+        try:
+            mod = _import_built(name, built[0])
+        except ImportError as e:
+            print(f"[qv_band] cached {name} does not load ({e}); rebuilding", flush=True)
+    if mod is None:
+        _announce(name, "CPU", "the C++ compiler")
+        _venv_on_path()
+        import torch.utils.cpp_extension as ce
+        mod = ce.load(name=name, sources=list(sources), build_directory=bdir, verbose=False,
+                      extra_cflags=list(cflags), extra_ldflags=list(ldflags))
+    _LOADED[("cpu", name)] = mod
+    return mod
+
+
 # -- Intel XPU (SYCL) ------------------------------------------------------------------------------------------------
 def load_sycl_ext(name: str, sources: list[str], *, cflags=(), sycl_cflags=()):
     """SYCL extension for the XPU, compiled by torch's builder with the oneAPI compiler (icpx) on PATH."""
@@ -210,13 +239,43 @@ def load_sycl_ext(name: str, sources: list[str], *, cflags=(), sycl_cflags=()):
     import torch
     bdir = os.path.join(_CACHE, f"{name}-xpu-{_key(name, sources, cflags, sycl_cflags, torch.__version__, _torch_home(torch))}")
     os.makedirs(bdir, exist_ok=True)
-    if not glob.glob(os.path.join(bdir, f"{name}*.so")) and not glob.glob(os.path.join(bdir, f"{name}*.pyd")):
+    built = glob.glob(os.path.join(bdir, f"{name}*.so")) + glob.glob(os.path.join(bdir, f"{name}*.pyd"))
+    mod = None
+    if built:
+        # The folder name is the hash of every build input, so a module in it IS the build for this source, torch
+        # and flags: import it. torch's builder would re-run ninja and demand the SYCL toolchain at every start,
+        # which a machine that only RUNS the kernel (a deployment, a plain double-clicked launcher) does not have.
+        try:
+            mod = _import_built(name, built[0])
+        except ImportError as e:                    # a link cut short: build again below
+            print(f"[qv_band] cached {name} does not load ({e}); rebuilding", flush=True)
+    if mod is None:
         _announce(name, "XPU", "the oneAPI SYCL compiler")
-    _venv_on_path()
-    import torch.utils.cpp_extension as ce
-    mod = ce.load(name=name, sources=list(sources), build_directory=bdir, verbose=False,
-                  extra_cflags=list(cflags), extra_sycl_cflags=list(sycl_cflags))
+        _venv_on_path()
+        if os.name == "nt":                         # MSVC + oneAPI environment, found here (common/toolchain_win.py)
+            from qv_band.common import toolchain_win
+            toolchain_win.prepare()
+        import torch.utils.cpp_extension as ce
+        if ce.SYCL_HOME is None:                    # torch looked for icpx when it was imported, before prepare()
+            ce.SYCL_HOME = ce._find_sycl_home()
+        if os.name == "nt":
+            with toolchain_win.oem_console():
+                mod = ce.load(name=name, sources=list(sources), build_directory=bdir, verbose=False,
+                              extra_cflags=list(cflags), extra_sycl_cflags=list(sycl_cflags))
+        else:
+            mod = ce.load(name=name, sources=list(sources), build_directory=bdir, verbose=False,
+                          extra_cflags=list(cflags), extra_sycl_cflags=list(sycl_cflags))
     _LOADED[("sycl", name)] = mod
+    return mod
+
+
+def _import_built(name: str, path: str):
+    """Import an already built extension module from its file (torch must be imported first: it registers the
+    folders its own and the SYCL runtime's DLLs live in)."""
+    import torch  # noqa: F401
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
     return mod
 
 

@@ -19,6 +19,7 @@ src_tau_comp/run_hf_adapter.py:
       --prompt "Explain entropy in one sentence." --max-new-tokens 128
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev, start
 
 import argparse
 import gc
@@ -33,7 +34,7 @@ import torch.nn as nn
 from qv_band.formats.qvb8.module import QVBandLinearV8
 from qv_band.formats.qvb8.embedding import QVBandEmbeddingV8
 from qv_band.common.errors import UncertifiableTensor
-from qv_band.run.common import tensor_key_to_module, _resolve, make_resolve_key
+from qv_band.run.common import tensor_key_to_module, resolve_module, make_resolve_key
 # A routed MoE expert's manifest key is "<base_tensor>#expert<e>" (e.g.
 # "model.language_model.layers.0.mlp.experts.gate_up_proj#expert003"),
 # addressing one [out, in] slice of the checkpoint's 3-D [E, out, in] stack.
@@ -105,7 +106,7 @@ def _bind_packed_weight_forward(owner: nn.Module, packed: "QVBandLinearV8") -> N
 
 
 def _setattr_dotted(model: nn.Module, dotted: str, value):
-    parent = _resolve(model, dotted.rsplit(".", 1)[0]) if "." in dotted else model
+    parent = resolve_module(model, dotted.rsplit(".", 1)[0]) if "." in dotted else model
     setattr(parent, dotted.rsplit(".", 1)[-1], value)
 
 
@@ -218,8 +219,9 @@ def _repair_pack_dir_missing_dense(pack_dir: str, manifest: dict,
 
 
 def load_qv_model(model_dir: str, pack_dir: Optional[str], *,
-                  no_compress: bool = False, device: str = "cuda", dtype: Optional[str] = None):
-    """Build the model skeleton on meta, swap QV-band v7 anchored packs,
+                  no_compress: bool = False, device: str = "cuda", dtype: Optional[str] = None, tp=None):
+    """tp: engine/tp_service.TPOptions, for tensor parallel over the processes that torchrun started.
+    Build the model skeleton on meta, swap QV-band v7 anchored packs,
     stream the remaining dense tensors, and return (model, tokenizer).
     Extracted from main() so other harnesses (speculative decode, benchmarks)
     can reuse the exact deployed loading path."""
@@ -232,6 +234,7 @@ def load_qv_model(model_dir: str, pack_dir: Optional[str], *,
     args.no_compress = no_compress or pack_dir is None
     args.device = device
     args.dtype = dtype          # "bf16" / "fp16" (--dtype); None = the model's own dtype
+    args.tp = tp
     return _load_qv_model_impl(args)
 
 
@@ -348,6 +351,7 @@ def _install_pipeline_hooks(model, place, pl=None) -> int:
         edges = [0] + list(pl.bounds) + [len(layers)]
         spans = list(zip(edges, edges[1:]))
         gate = _sg.StageGate(len(spans), spans)
+        gate.devices = [str(place(f"model.layers.{lo}.weight")) for lo, _ in spans]
         first = {lo: k for k, (lo, hi) in enumerate(spans)}
         last = {hi - 1: k for k, (lo, hi) in enumerate(spans)}
         model._qv_stage_gate = gate
@@ -360,7 +364,7 @@ def _install_pipeline_hooks(model, place, pl=None) -> int:
             t = _sg.ticket() if gate is not None else None
             if t is not None and _i in first:
                 gate.enter(first[_i], t)
-            with torch.cuda.device(_dev):
+            with qdev.device_ctx(_dev):
                 out = _orig(*(_move(a, _dev) for a in args), **{k: _move(v, _dev) for k, v in kwargs.items()})
             if t is not None and _i in last:
                 gate.leave(last[_i], t)
@@ -386,7 +390,7 @@ def _install_pipeline_hooks(model, place, pl=None) -> int:
             outer = owner.forward
 
             def pinned(*a, _outer=outer, _main=main, **k):
-                with torch.cuda.device(_main):
+                with qdev.device_ctx(_main):
                     return _outer(*a, **k)
             owner.forward = pinned
     return n
@@ -447,6 +451,15 @@ def _stream_fp8_experts(model, model_dir, wm, device, block, resolve_key):
     return len(layers)
 
 
+def check_loaded(model, held) -> None:
+    """Stop the start when a weight that this process holds was not found: its tensor is still on meta, and the model
+    would only fail at its first request. held(name): False for layers that live on another machine."""
+    missing = [n for n, p in model.named_parameters() if p.is_meta and held(n)]
+    if missing:
+        raise RuntimeError(f"{len(missing)} weights of the model are missing from the pack: "
+                           + ", ".join(missing[:8]) + (" ..." if len(missing) > 8 else ""))
+
+
 def _build_target(args, base_cls):
     """(target, tok) from an adapter with its own forward, or None (the HF-skeleton path)."""
     import json as _json
@@ -472,17 +485,24 @@ def _build_target(args, base_cls):
 
 def _load_qv_model_impl(args):
     device = args.device
-    if not (torch.cuda.is_available() or
-            (hasattr(torch, "xpu") and torch.xpu.is_available())):
+    qdev.HW                    # the hardware class of this process, fixed before anything is loaded
+    if not qdev.is_available():
         raise RuntimeError("inference requires a CUDA or XPU GPU")
     backend = _backend(device)
 
     # A model adapter that runs its own forward (ModelAdapter.build_target) gets the folder instead of an HF
     # skeleton. Matched on config.json itself, so the installed transformers need not know the architecture.
     from qv_band.engine.adapter import ModelAdapter as _MA
-    _built = _build_target(args, _MA)
+    _built = _build_target(args, _MA)          # it opens its own devices (a TP rank must not open card 0 too)
     if _built is not None:
         return _built
+    if getattr(args, "tp", None) is not None:
+        from qv_band.engine.tp_service import build as build_tp_service
+        return build_tp_service(args.pack_dir or args.model, args.tp, args.dtype)
+    if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        raise SystemExit("started by torchrun as several processes, but without --tp: each one would load the whole "
+                         "model. Add --tp, or start it without torchrun")
+    start(device)              # before any weight reaches host memory
 
     # Pipeline placement over N cards (QV_PIPELINE=cuda:0,...,cuda:N-1, one process; run/placement.py):
     # each card holds a contiguous range of decoder layers, the LAST card is the main card (embedding, final norm,
@@ -496,7 +516,7 @@ def _load_qv_model_impl(args):
     if pipe_devs:
         main_device = device = pipe_devs[-1]
         if backend is torch.cuda:
-            torch.cuda.set_device(torch.device(main_device))
+            qdev.set_device(torch.device(main_device))
     import re
     _layer_re = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
     # A model over machines (QV_LAYERS_HERE, run/placement.py): weights this process does not hold are never read.
@@ -504,7 +524,7 @@ def _load_qv_model_impl(args):
     _here = _placement.layers_here()
     if _here is not None:
         print(f">>> this process holds decoder layers {_here[0]}..{'last' if _here[1] is None else _here[1] - 1}"
-              f"{' only (no embedding, norm, lm_head)' if _here[2] else ' and the non-layer weights'}", flush=True)
+              f"{' and the non-layer weights' if not _here[2] else ' and the embedding (no norm, lm_head)' if _placement.holds_embedding() else ' only (no embedding, norm, lm_head)'}", flush=True)
     def _place(name: str) -> str:
         """The card a parameter/buffer/module of this name belongs on, always with
         an index: a bare "cuda" (the single-card default) never compares equal to
@@ -512,7 +532,7 @@ def _load_qv_model_impl(args):
         round trip at load (to_device / the final placement pass)."""
         d = pl.place(name) if pl is not None else main_device
         if d == "cuda" and torch.cuda.is_available():
-            d = f"cuda:{torch.cuda.current_device()}"
+            d = f"cuda:{qdev.current_device()}"
         return d
     from accelerate import init_empty_weights
     from accelerate.utils import set_module_tensor_to_device
@@ -530,11 +550,14 @@ def _load_qv_model_impl(args):
     adapter = find_adapter(config)            # facts about this model family; None = generic path
     print(f">>> model adapter: {adapter.name if adapter else 'none (generic)'}", flush=True)
     text_cfg = adapter.text_config(config) if adapter else getattr(config, "text_config", config)
+    from qv_band.layers.bind import kernels
+    # before the model is built; the choice (package or torch) does not depend on the dtype
+    kernels("hybrid layers", ["hybrid.conv1d"], torch.float32).conv1d(text_cfg)
     _attn_forced = adapter.skeleton_attn_impl if adapter else None
     _attn_impl = _attn_forced or os.environ.get("QV_ATTN_IMPL", "").strip()
     if not _attn_impl:
         from transformers.utils import is_flash_attn_2_available
-        _attn_impl = "flash_attention_2" if is_flash_attn_2_available() else "sdpa"
+        _attn_impl = "flash_attention_2" if qdev.HW.flash_attention and is_flash_attn_2_available() else "sdpa"
     text_cfg._attn_implementation = _attn_impl
     if pipe_devs:
         pl = _placement.build(pipe_devs, args.model, getattr(args, "pack_dir", None), int(text_cfg.num_hidden_layers))
@@ -596,6 +619,52 @@ def _load_qv_model_impl(args):
                   f"directory and will stream DENSE instead (not compressed): "
                   f"{list(failed)[:10]}{'...' if len(failed) > 10 else ''}",
                   flush=True)
+        # The start check: kernels and memory of the qvb8 linears, before any weight is loaded.
+        from qv_band.run.start_plan import check_linears, format_of, plain_bytes
+        planned, bindings, others = {}, {}, {}
+
+        def _also(what, name, info):                  # counted as memory, where the code below puts it
+            at = others.setdefault(str(_place(name)), {})
+            at[what] = at.get(what, 0) + os.path.getsize(os.path.join(args.pack_dir, info["pack"]))
+        expert_groups = {}
+        for tkey, info in tensors.items():
+            expert_of, expert = _parse_expert_key(tkey)
+            if expert is not None:
+                block = tensor_key_to_module(expert_of).rpartition(".")[0]
+                if _held(block):
+                    _also("experts", block, info)
+                    projs = expert_groups.setdefault(block, (str(_place(block)), {}))[1]
+                    projs.setdefault(expert_of.rsplit(".", 1)[-1], []).append((os.path.join(args.pack_dir, info["pack"]), info))
+                continue
+            if not format_of(info["pack"]):
+                continue
+            module = tensor_key_to_module(tkey)
+            for path in (module, "model." + module):
+                try:
+                    owner = resolve_module(model, path)
+                except AttributeError:
+                    continue
+                if isinstance(owner, nn.Linear) and _held(path):
+                    dev = str(_place(path))
+                    if torch.device(dev).type in ("cuda", "xpu"):
+                        planned.setdefault(dev, {})[path] = os.path.join(args.pack_dir, info["pack"])
+                elif isinstance(owner, nn.Embedding) and _held(path) and not (_HOST_EMBED_ENABLED and pl is not None):
+                    _also("embedding", path, info)
+                break
+        for shard in (p for p in os.listdir(args.pack_dir) if p.endswith(".safetensors")):
+            def _at(key):
+                tgt = _resolve_key(key)
+                return str(_place(tgt)) if tgt is not None and tgt not in skip_weights and _held(tgt) else None
+            for dev, n in plain_bytes(os.path.join(args.pack_dir, shard), _at, None).items():
+                at = others.setdefault(dev, {})
+                at["plain weights"] = at.get("plain weights", 0) + n
+        if expert_groups:
+            from qv_band.run.start_plan import check_experts
+            check_experts(os.path.basename(os.path.normpath(args.pack_dir)), expert_groups, model_dtype)
+        if planned:
+            _, bindings = check_linears(os.path.basename(os.path.normpath(args.pack_dir)), planned, model_dtype,
+                                        others=others)
+
         # Routed MoE expert stacks (Qwen3_5MoeExperts-shaped modules) are not
         # 1 tensor <-> 1 module like every other manifest entry -- every
         # expert of ONE projection (gate_up_proj or down_proj) packs
@@ -622,11 +691,11 @@ def _load_qv_model_impl(args):
             if not _held(block_path):
                 continue
             try:
-                owner_block = _resolve(model, block_path)
+                owner_block = resolve_module(model, block_path)
             except AttributeError:
                 if not block_path.startswith("model."):
                     try:
-                        owner_block = _resolve(model, "model." + block_path)
+                        owner_block = resolve_module(model, "model." + block_path)
                         block_path = "model." + block_path
                     except AttributeError:
                         print(f"[qv] skipping experts at '{block_path}': "
@@ -690,7 +759,7 @@ def _load_qv_model_impl(args):
         def _is_linear(mod_name):
             for cand in (mod_name, "model." + mod_name):
                 try:
-                    return isinstance(_resolve(model, cand), nn.Linear)
+                    return isinstance(resolve_module(model, cand), nn.Linear)
                 except AttributeError:
                     continue
             return False
@@ -712,7 +781,7 @@ def _load_qv_model_impl(args):
             packfile = os.path.join(args.pack_dir, info["pack"])
             _blob = _prefetcher.get(packfile) if packfile in _prefetch_set else None   # linears: the parallel loader
             try:
-                owner = _resolve(model, module)
+                owner = resolve_module(model, module)
             except AttributeError:
                 # Some checkpoints' tensor keys omit the leading 'model.'
                 # the skeleton's own module tree uses (confirmed on real
@@ -732,7 +801,7 @@ def _load_qv_model_impl(args):
                 if module.startswith("model."):
                     continue
                 try:
-                    owner = _resolve(model, "model." + module)
+                    owner = resolve_module(model, "model." + module)
                     module = "model." + module
                 except AttributeError:
                     # genuinely not in the text-only skeleton (e.g. vision
@@ -903,9 +972,12 @@ def _load_qv_model_impl(args):
         def _build_linear(job):
             _m, _tk, pf, bias, dev, cls = job
             try:
-                kw = {"tau": tau_used} if cls is QVBandLinearV8 else {}
+                kw = {"tau": tau_used, "binding": bindings.get(_m)} if cls is QVBandLinearV8 else {}
                 with _on_card(dev):
-                    return cls.from_packfile(pf, bias=bias, device=dev, **kw)
+                    built = cls.from_packfile(pf, bias=bias, device=dev, **kw)
+                if _m in bindings and cls is not QVBandLinearV8:
+                    built.plan(bindings[_m])
+                return built
             except UncertifiableTensor as e:
                 return e
         for (module, tkey, pf, bias, dev, cls), repl in zip(_lin_jobs, load_parallel(_build_linear, _lin_jobs)):
@@ -982,7 +1054,7 @@ def _load_qv_model_impl(args):
                 if (pl is not None and _HOST_EMBED_ENABLED
                         and tgt.endswith(".weight")):
                     try:
-                        emb = _resolve(model, tgt[:-len(".weight")])
+                        emb = resolve_module(model, tgt[:-len(".weight")])
                     except AttributeError:
                         emb = None
                     if (type(emb) is nn.Embedding
@@ -1036,7 +1108,7 @@ def _load_qv_model_impl(args):
     for name, buf in list(model.named_buffers()):
         if buf.is_meta and _held(name):
             parent_path, _, leaf = name.rpartition(".")
-            owner = _resolve(model, parent_path) if parent_path else model
+            owner = resolve_module(model, parent_path) if parent_path else model
             if hasattr(owner, "rope_init_fn") and leaf == "inv_freq":
                 inv_freq, _ = owner.rope_init_fn(owner.config, device)
                 set_module_tensor_to_device(model, name, device, value=inv_freq)
@@ -1051,13 +1123,13 @@ def _load_qv_model_impl(args):
     def _want(name: str) -> torch.device:
         return torch.device(_place(name))       # _place always names an index
     for name, buf in list(model.named_buffers()):
-        if getattr(_resolve(model, name.rpartition(".")[0]), "_qv_host", False):
+        if getattr(resolve_module(model, name.rpartition(".")[0]), "_qv_host", False):
             continue                       # deliberately host-resident
         want = _want(name)
         if not buf.is_meta and buf.device != want:
             set_module_tensor_to_device(model, name, want, value=to_device(buf, want))
     for name, p in list(model.named_parameters()):
-        if isinstance(_resolve(model, name.rpartition(".")[0]), _HostEmbedding):
+        if isinstance(resolve_module(model, name.rpartition(".")[0]), _HostEmbedding):
             continue                       # deliberately host-resident
         want = _want(name)
         if not p.is_meta and p.device != want:
@@ -1069,9 +1141,23 @@ def _load_qv_model_impl(args):
     model._qv_adapter = adapter
     if adapter is not None:                  # BEFORE the pipeline hooks: an adapter may rebuild the layer list (SenseNova's unrolled loop)
         adapter.install(model, model_dir=args.model, config=config, tok=tok)
+        from qv_band.layers.bind import bind
+        bind(os.path.basename(os.path.normpath(args.pack_dir or args.model)), adapter.layer_ops(model), model_dtype,
+             place=_place)
+    check_loaded(model, _held)
+    from qv_band.run.start_plan import loaded
+    loaded(os.path.basename(os.path.normpath(args.pack_dir or args.model)), model)   # bind_loaded() prints its plan
     if pl is not None:
         _install_pipeline_hooks(model, _place, pl)
     model._qv_placement = pl
+    from qv_band.backends import prepare
+    print(f">>> {qdev.HW}: {prepare(model)} packed linears prepared", flush=True)
+    from qv_band.kv import fused_attn
+    from qv_band.layers.bind import kernels
+    fused_attn.load_kernels(pl.devices if pl is not None else [main_device])
+    kernels("hybrid layers", ["hybrid.gdn_prefill"], model_dtype).gdn_prefill(text_cfg, model_dtype)
+    if qdev.KIND == "cuda" and getattr(text_cfg, "num_attention_heads", None):
+        print(fused_attn.plan_line(main_device, text_cfg), flush=True)
 
     gc.collect()
     backend.empty_cache()

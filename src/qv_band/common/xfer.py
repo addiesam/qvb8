@@ -11,6 +11,7 @@ so staging them through host memory costs microseconds and never touches the
 peer path.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import torch
 
@@ -58,8 +59,8 @@ class _PinRing:
             src.copy_(t)
             dev = torch.device(device)
             out = src.to(dev, non_blocking=True)
-            ev = torch.cuda.Event()
-            ev.record(torch.cuda.current_stream(dev))
+            ev = qdev.Event()
+            ev.record(qdev.current_stream(dev))
             self.ev[s] = ev
         return out
 

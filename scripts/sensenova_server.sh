@@ -14,7 +14,7 @@ launch() {
   : "${DRAFT:?set DRAFT to the SenseNova-Loop-9B DFlash2 drafter dir}"
   export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   export QV_ATTN_IMPL="${ATTN:-flash_attention_2}"
-  exec "${PYTHON:-python}" -m ai_engine.cli.serve "$MODEL" \
+  exec "${PYTHON:-python}" -m ai_engine.cli.serve llm "$MODEL" \
     --host 0.0.0.0 --port "$PORT" --device auto --max-memory-gb "${MAX_MEM:-24}" \
     --kv-cache qvb8 --kv-tau-threshold 0.2 --kv-residual 256 --kv-shadow 512MB --prefix-state qvb8 \
     --prefill-chunk 8192 --prefill-linear qvb8 \

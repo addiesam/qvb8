@@ -1,9 +1,9 @@
 """THE layer placement of every model (LLM decoder layers, DiT / text-encoder blocks, ...): which contiguous layers go
 on which card, and which stream. Model independent: it sees per-layer bytes and per-card capacities, nothing else.
 
-  plan_layers(sizes, caps, stream=True) -> (counts per card, first streamed layer)
+  plan_layers(sizes, caps) -> (counts per card, first streamed layer)
     everything fits the cards together: a contiguous split balanced by capacity (capacity_split), nothing streams;
-    else, with stream=True: the cards are filled front to back (stream_caps) and the rest streams; stream=False raises.
+    else the cards are filled front to back (stream_caps) and the rest streams.
 Callers: run/placement.py (LLM pipeline over cards), ai_engine pipelines/common/block_pipeline.py (block stacks)."""
 from __future__ import annotations
 
@@ -31,20 +31,43 @@ def balanced_split(per_layer: list[int], n_cards: int, main_extra: int) -> list[
     return bounds
 
 
+class DoesNotFit(RuntimeError):
+    """The weights look too large for the cards. It is an estimate, so a model that cannot stream is tried anyway.
+    bounds: the split to try."""
+
+    def __init__(self, text: str, bounds: list[int]):
+        super().__init__(text)
+        self.bounds = bounds
+
+
 def capacity_split(per_layer: list[int], caps: list[int], main_extra: int) -> list[int]:
     """balanced_split with a capacity per card (bytes it can take): each card's target is its SHARE of what is left,
-    cap_c / sum(caps of the cards still open). Equal caps give exactly balanced_split. Raises when the weights do not
-    fit the capacities in total, naming both (github issue #1: the balanced split put 1/3 of a 65B on a 10 GB card
-    next to a 24 GB one and ran out of memory)."""
+    cap_c / sum(caps of the cards still open). Equal caps give exactly balanced_split. When the weights look too large
+    for the cards, DoesNotFit has the numbers and the split that follows the capacities best (github issue #1: the
+    balanced split put 1/3 of a 65B on a 10 GB card next to a 24 GB one and ran out of memory)."""
     L, n = len(per_layer), len(caps)
     if n > L:
         raise RuntimeError(f"{n} cards for {L} layers: at most one card per layer")
     need = sum(per_layer) + main_extra
     if need > sum(caps):
-        raise RuntimeError(f"pipeline: the weights need {need / 2**30:.1f} GiB, the cards have "
-                           f"{' + '.join(f'{c / 2**30:.1f}' for c in caps)} GiB free for them (after the per-card "
-                           f"reserve): free memory on the cards, add a card, or lower --pipeline-reserve-mb")
-    bounds, i, left = [], 0, need
+        total = sum(caps)
+        grown = [c * need / total for c in caps] if total else [need / n] * n
+        raise DoesNotFit(f"pipeline: the weights need {need / 2**30:.1f} GiB, the cards have "
+                         f"{' + '.join(f'{c / 2**30:.1f}' for c in caps)} GiB free for them (after the per-card "
+                         f"reserve)", _split(per_layer, grown, main_extra)[0])
+    bounds, ld = _split(per_layer, caps, main_extra)
+    if any(x > c for x, c in zip(ld, caps)):
+        raise DoesNotFit("pipeline: no split of contiguous layers fits the cards: loads "
+                         + ", ".join(f"{x / 2**30:.1f}" for x in ld) + " GiB against "
+                         + ", ".join(f"{c / 2**30:.1f}" for c in caps) + " GiB free (after the per-card reserve; the "
+                         "last card also holds embedding / lm_head / drafter)", bounds)
+    return bounds
+
+
+def _split(per_layer, caps, main_extra) -> tuple[list[int], list[int]]:
+    """(first layer of cards 2..N, the bytes of every card): as close to the capacities as whole layers allow."""
+    L, n = len(per_layer), len(caps)
+    bounds, i, left = [], 0, sum(per_layer) + main_extra
     for card in range(n - 1):
         target = left * caps[card] / sum(caps[card:])
         acc = per_layer[i]
@@ -76,18 +99,10 @@ def capacity_split(per_layer: list[int], caps: list[int], main_extra: int) -> li
                 break
         if not moved:
             break
-    ld = loads(bounds)
-    if any(ld[c] > caps[c] for c in range(n)):
-        raise RuntimeError("pipeline: no split of contiguous layers fits the cards: loads "
-                           + ", ".join(f"{x / 2**30:.1f}" for x in ld) + " GiB against "
-                           + ", ".join(f"{c / 2**30:.1f}" for c in caps) + " GiB free (after the per-card reserve; the "
-                           "last card also holds embedding / lm_head / drafter). Free memory on the cards, change "
-                           "their order, add a card, or set --pipeline-split by hand")
-    return bounds
+    return bounds, loads(bounds)
 
 
-def plan_layers(sizes: list[int], caps: list[int], stream: bool = True, stream_caps: list[int] | None = None,
-                main_extra: int = 0):
+def plan_layers(sizes: list[int], caps: list[int], stream_caps: list[int] | None = None, main_extra: int = 0):
     """(counts per card, first streamed layer). `caps`: bytes each card takes when nothing streams; `stream_caps`: the
     same with the stream window kept free (default: caps). The last card also holds `main_extra` (capacity_split)."""
     L, n = len(sizes), len(caps)
@@ -101,10 +116,8 @@ def plan_layers(sizes: list[int], caps: list[int], stream: bool = True, stream_c
             bounds = capacity_split(sizes, caps, main_extra)
             edges = [0] + bounds + [L]
             return [b - a for a, b in zip(edges, edges[1:])], L
-        except RuntimeError:
+        except DoesNotFit:
             pass                                       # no contiguous split fits: fill and stream below
-    if not stream:
-        capacity_split(sizes, caps, main_extra)        # raises with the reason
     counts, i = [], 0
     for c in (stream_caps or caps):
         acc, k = 0, 0

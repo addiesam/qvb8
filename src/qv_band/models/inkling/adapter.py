@@ -1,7 +1,7 @@
 """Inkling-2 (model_type inkling2_loop) adapter: the model runs its own forward (model.py), no HF skeleton.
 
   forward    models/inkling/model.py (24 layers, layers 6-17 looped 3x, block / message residuals)
-  attention  models/inkling/attention.py (relative bias + sinks + sliding window; O(L) memory)
+  attention  backends/cuda/inkling_attention.py (relative bias + sinks + sliding window; O(L) memory)
   weights    qvb8 linears (QVBandLinearV8), routed experts in the "qvbq" format (NVFP4 / MXFP8 bit-exact)
   serving    engine/target_engine.TargetBatchEngine (continuous batching, prompt-prefix reuse) via build_target
   chat       models/inkling/chat_format.py (channel tokens -> reasoning / answer / tool calls)
@@ -19,6 +19,8 @@ Cards (env, set by the launchers):
                      Tensor Parallel over threads or processes (card 0 drafts, every card verifies).
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
+from qv_band.backends import caps_for
 
 import json
 import os
@@ -35,9 +37,13 @@ class InklingTarget(torch.nn.Module):
     def __init__(self, model_dir, device="cuda", kv_cache="bf16", kv_tau=0.1, dtype=None, tp=None,
                  experts="resident", expert_cache_gb=8.0):
         super().__init__()
-        from qv_band.formats.qvb8.module import QVBandLinearV8
+        from qv_band.formats.qvb8.module import QVBandLinearV8, enable_bf16_gemm
         from qv_band.models.inkling.model import InklingModel
-        with torch.cuda.device(torch.device(device)):
+        from qv_band.backends import start
+        from qv_band.run.start_plan import loaded, note_planned
+        start(device)
+        before = qdev.allocated(device)
+        with qdev.device_ctx(torch.device(device)):
             self.m = InklingModel(model_dir, device=device, kv_cache=kv_cache, kv_tau=kv_tau, dtype=dtype, tp=tp,
                                   experts=experts, expert_cache_gb=expert_cache_gb)
         lins = []
@@ -46,6 +52,15 @@ class InklingTarget(torch.nn.Module):
         if isinstance(self.m.lm_head, QVBandLinearV8):
             lins.append(self.m.lm_head)
         self.linears = torch.nn.ModuleList(lins)
+        # Here, because every rank of a TP service builds its own target: the server's loader reaches only rank 0's, and
+        # with bf16 the ranks then used different kernels for the shares of one layer.
+        enable_bf16_gemm(self.linears)
+        pack, rank = os.path.basename(os.path.normpath(model_dir)), tp.rank if tp is not None else 0
+        name = pack + (f", rank {rank}" if tp is not None else "")
+        loaded(name, self.linears)                       # bound when the settings are final (gen_core, serve_follower)
+        held = qdev.allocated(device) - before           # as loaded: experts in the cache and the KV come on top
+        dev = str(next(iter(self.linears.buffers())).device)
+        note_planned(name, {dev: held}, {dev: held}, instead_of=f"{pack} (rank {rank})")
         cfg = json.load(open(os.path.join(model_dir, "config.json")))
         tc = cfg["text_config"]
         from types import SimpleNamespace
@@ -108,7 +123,10 @@ class InklingTarget(torch.nn.Module):
         """engine/spec.py protocol on this card: verify (+ the checkpoint's own drafter when drafter_pack is given)."""
         m = self.m
         if drafter_pack is not None:
+            from qv_band.run.start_plan import loaded
             m.enable_dspark(drafter_pack, max_draft)
+            self.drafter = [torch.nn.ModuleList(m.dspark.linears())]      # not a sub-module: its settings stay its own
+            loaded(os.path.basename(os.path.normpath(drafter_pack)) + ", drafter", self.drafter[0])
             self.spec_propose, self.spec_max_draft = m.spec_propose, m.spec_max_draft
         else:
             m.enable_spec(width)
@@ -137,8 +155,8 @@ class InklingAdapter(ModelAdapter):
         devs = [d.strip() for d in os.environ.get("QV_TP_DEVICES", "").split(",") if d.strip()] or [device]
         experts = os.environ.get("QV_EXPERTS", "resident")
         cache_gb = float(os.environ.get("QV_EXPERT_CACHE_GB", "8"))
-        if dt == torch.bfloat16 and any(torch.cuda.get_device_capability(torch.device(d))[0] < 8 for d in devs):
-            raise ValueError("Inkling: --dtype bf16 needs sm >= 80; use --dtype fp16 on this card")
+        if dt == torch.bfloat16 and any(not caps_for(torch.device(d)).bf16 for d in devs):
+            raise ValueError("Inkling: --dtype bf16 is not fast on this device (e.g. V100); use --dtype fp16")
         from qv_band.models.inkling.chat_format import STOP_TOKENS, InklingChatFormat, InklingTokenizer
         try:                                             # the tokenizer class itself: no model config is read
             from transformers import TokenizersBackend as _Tok
@@ -177,8 +195,10 @@ class InklingAdapter(ModelAdapter):
             if dspark:                                   # --drafter dspark: the checkpoint's own drafter
                 t.enable_spec(width, model_dir, k)
         else:                                            # Tensor Parallel: one share per card, run as one target
+            from qv_band.backends import start
             from qv_band.engine.tp_target import TPTarget
-            from qv_band.run.tp_dit import Hub, ThreadTP
+            start(devs)                              # every card, before any weight reaches host memory
+            from qv_band.parallel.threads import Hub, ThreadTP
             hub = Hub(devs)
             ranks = [InklingTarget(model_dir, device=d, kv_cache=kv_cache, kv_tau=kv_tau, dtype=dt,
                                    tp=ThreadTP(hub, r), experts=experts, expert_cache_gb=cache_gb)

@@ -1,130 +1,33 @@
-"""Serve the LLM with the CUDA kernels this GPU can actually EXECUTE.
+"""The one way to start a server:
 
-Why this exists: a compiled CUDA extension imports fine on any box and only
-fails when it is CALLED. `causal_conv1d`'s wheel here was built for sm_120
-(Blackwell); on a V100 (sm_70, Volta) `import causal_conv1d` succeeds and
-`causal_conv1d_fn(...)` then raises
+    python -m ai_engine.cli.serve KIND [that server's options]        (KIND --help lists them)
+    torchrun --nproc-per-node 2 -m ai_engine.cli.serve llm PACK --tp ...
 
-    AcceleratorError: CUDA error: no kernel image is available
-    for execution on the device
-
-transformers' Qwen3.5/3.8 Gated-DeltaNet layers bind their fast-path kernels
-at CONSTRUCTION time based only on "is the package importable" -- there is no
-per-call capability check -- so an unpatched load binds a kernel that cannot
-run and dies on the first forward, minutes after a successful-looking load.
-qv_band's CPU loader already does this exact patch (run_inference_cpu.py:101);
-the GPU path did not, which is the gap closed here.
-
-flash-attn needs the opposite treatment and is handled by an env var, not a
-patch: it is only reachable through `_attn_implementation`, so QV_ATTN_IMPL=sdpa
-(the torch-native path, valid on every capability) is enough.
-
-Run exactly like the server it wraps:
-
-    python -m ai_engine.cli.serve PACK --host ... --port ...   (several cards: add --pipeline cuda:0,cuda:1)
-"""
+The launcher (.sh) gives the kind, the pack and the layout over cards and machines. Only the chosen server is imported,
+so each one can have its own Python environment."""
 from __future__ import annotations
 
+import importlib
 import sys
 
-from ai_engine.cli import kv_offload, pipeline_flags
-kv_offload.apply_from_argv()
-pipeline_flags.apply_from_argv()      # --kv-offload ...: must precede the first qv_band.kv import
-
-
-def _can_execute_causal_conv1d() -> bool:
-    """True iff causal_conv1d's kernel can actually launch on this GPU."""
-    try:
-        import torch
-        from causal_conv1d import causal_conv1d_fn
-    except Exception:
-        return False
-    if not torch.cuda.is_available():
-        return False
-    try:
-        x = torch.zeros(1, 8, 16, device="cuda", dtype=torch.bfloat16)
-        w = torch.zeros(8, 3, device="cuda", dtype=torch.bfloat16)
-        causal_conv1d_fn(x, w)
-        torch.cuda.synchronize()
-        return True
-    except Exception as e:                    # no sm_XX kernel for this card
-        print(f"[serve] causal_conv1d cannot run here: {type(e).__name__}: "
-              f"{str(e)[:120]}", file=sys.stderr, flush=True)
-        return False
-
-
-def disable_unusable_kernels(verbose: bool = True) -> None:
-    """Null out fast-path kernels that import but cannot execute on this GPU.
-
-    Only touches what is actually broken: `fla` is Triton (JIT-compiled per
-    device) and runs fine on sm_70, so it is deliberately left alone.
-    """
-    import importlib
-    mods = []
-    # every transformers modeling file that binds the kernels (dense Qwen3.5 AND its MoE twin, Qwen3-Next ...): each keeps its OWN
-    # copy of the name, so patching one leaves the others calling the broken kernel (the 35B-A3B MoE died on a V100 this way)
-    for mod in ("qwen3_5.modeling_qwen3_5", "qwen3_5_moe.modeling_qwen3_5_moe", "qwen3_next.modeling_qwen3_next"):
-        try:
-            mods.append(importlib.import_module("transformers.models." + mod))
-        except Exception:
-            pass
-    if not mods:
-        return                                # not this architecture; nothing to do
-
-    if _can_execute_causal_conv1d():
-        return
-
-    # Only the causal-conv pair. `fla`'s scan is Triton (JIT-compiled per device) and verified running on sm_70.
-    for q35 in mods:
-        for name in ("causal_conv1d_fn", "causal_conv1d_update"):
-            fn = getattr(q35, name, None)
-            if fn is None and not hasattr(q35, name):
-                continue
-            # Newer transformers call these unconditionally (the decorated function carries its pure-torch body in
-            # __wrapped__); older ones test them for None. Use the torch body when there is one, else None.
-            setattr(q35, name, getattr(fn, "__wrapped__", None))
-    if verbose:
-        print("[serve] disabled causal_conv1d kernels -> pure-torch "
-              "Gated-DeltaNet conv (this GPU has no matching cubin); "
-              "fla's Triton scan stays enabled", flush=True)
-
-
-def tolerate_autotune_launch_oom() -> None:
-    """Let Triton's autotuner skip a config whose LAUNCH runs out of memory.
-
-    Triton already skips configs that fail with OutOfResources, but a config
-    whose spilled registers need more local memory than the card has left
-    fails at launch with a plain RuntimeError ("Triton Error [CUDA]: out of
-    memory") -- and that took the whole request down. On a 16 GB V100 with a
-    27B loaded this is exactly what fla's fp16 Gated-DeltaNet kernels hit on
-    their first autotune. A launch OOM is not sticky, so the config is simply
-    scored as unusable, like OutOfResources.
-    """
-    try:
-        from triton.runtime.autotuner import Autotuner
-    except Exception:
-        return
-    if getattr(Autotuner._bench, "_qv_oom_tolerant", False):
-        return
-    orig = Autotuner._bench
-
-    def _bench(self, *args, config, **meta):
-        try:
-            return orig(self, *args, config=config, **meta)
-        except RuntimeError as e:
-            if "out of memory" not in str(e):
-                raise
-            return [float("inf"), float("inf"), float("inf")]
-
-    _bench._qv_oom_tolerant = True
-    Autotuner._bench = _bench
+KINDS = {
+    "llm": ("ai_engine.cli.llm", "a language model: one card, several (--pipeline), or several processes (torchrun, --tp)"),
+    "llm-stage": ("ai_engine.cli.stage_worker", "layers of a language model for a main server on another machine"),
+    "router": ("ai_engine.servers.router", "one address for several servers"),
+}
 
 
 def main() -> None:
-    disable_unusable_kernels()
-    tolerate_autotune_launch_oom()
-    from ai_engine.servers.llm_server import main as server_main
-    server_main()
+    kind = sys.argv[1] if len(sys.argv) > 1 else ""
+    if kind not in KINDS:
+        rows = "\n".join(f"  {k:12s} {text}" for k, (_, text) in KINDS.items())
+        unknown = f"unknown kind {kind!r}\n" if kind and not kind.startswith("-") else ""
+        print(f"{unknown}usage: python -m ai_engine.cli.serve KIND [options]\n\nKIND:\n{rows}",
+              file=sys.stderr if unknown else sys.stdout)
+        raise SystemExit(0 if kind in ("-h", "--help") else 2)
+    del sys.argv[1]                        # before the import: some servers read their options while they are imported
+    mod = importlib.import_module(KINDS[kind][0])
+    mod.main()
 
 
 if __name__ == "__main__":

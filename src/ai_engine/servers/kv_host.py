@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 try:
-    from qv_band.kv import remote_cold as rc
+    from qv_band.api import remote_cold as rc
 except ImportError:                                  # the DRAM PC: remote_cold.py next to this file
     import remote_cold as rc
 
@@ -186,7 +186,7 @@ def main(argv=None):
           + (f", blocks {'resident on the card (fp16)' if a.blocks == 'gpu' else 'in host RAM (decoded per step)'}"
              if a.device else "") + (f", matmul {a.matmul}" if a.device else ""), flush=True)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
-    from qv_band.common import tls as _tls
+    from qv_band.api import tls as _tls
     _tls.wrap_server(srv)                 # TLS when the deployment sets QV_TLS_* (qv_band/common/tls.py)
     srv.daemon_threads = True                    # an idle keep-alive client must not block shutdown
     srv.serve_forever()

@@ -12,6 +12,18 @@ class QwenAdapter(ModelAdapter):
         mt = getattr(config, "model_type", "") or ""
         return mt.startswith("qwen")
 
+    def layer_ops(self, model):
+        from qv_band.models.qwen.ops import module_ops
+        return module_ops(model)
+
+    def tp_plan(self):
+        from qv_band.models.qwen.tp import QwenPlan
+        return QwenPlan
+
+    def tp_longctx(self, model, device):
+        from qv_band.models.qwen.longctx import Qwen35Adapter
+        return Qwen35Adapter(model, device)
+
     def default_draft_dir(self, pack_dir):
         from qv_band.decode.dflash_draft import find_dflash_draft
         return find_dflash_draft(pack_dir)

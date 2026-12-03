@@ -6,6 +6,7 @@ M <= 16, bit-identical there (each row's sum is computed the same way).
 
 The loader calls fuse_same_input(model) once after swapping (the format's `finalize` hook in the registry)."""
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import numpy as np
 import torch
@@ -106,14 +107,14 @@ def fuse_same_input(model: nn.Module) -> int:
         del first
         for a in names:                                    # drop the separate modules BEFORE the fused one exists
             setattr(owner, a, None)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if qdev.is_available():
+            qdev.empty_cache()
         g = FusedGroup(ds, dev)
         del ds
         owner._qvb8r_fused = g                             # registered once, under the shared owner
         for i, (a, (pin, pout, bias)) in enumerate(zip(names, meta)):
             setattr(owner, a, FusedMember(g, i, pin, pout, bias))
         n += 1
-    if n and torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if n and qdev.is_available():
+        qdev.empty_cache()
     return n

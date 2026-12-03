@@ -13,6 +13,7 @@ row-interleaved checkpoints when the scale is row-wise, a bit-exact permutation)
 """
 from __future__ import annotations
 
+from qv_band.backends import device as qdev
 import inspect
 
 import os
@@ -20,8 +21,7 @@ import torch
 import torch.nn as nn
 from safetensors import safe_open
 
-from .kernel import (CODE_E2M1, CODE_E4M3, CODE_E5M2, SCALE_E4M3, SCALE_E8M0,
-                     SCALE_F32, moe_align, qvbq_matmul)
+from .codes import CODE_E2M1, CODE_E4M3, CODE_E5M2, SCALE_E4M3, SCALE_E8M0, SCALE_F32
 
 CODES = {"e2m1": CODE_E2M1, "e4m3": CODE_E4M3, "e5m2": CODE_E5M2}
 SCALES = {"e4m3": SCALE_E4M3, "e8m0": SCALE_E8M0, "f32": SCALE_F32}
@@ -110,7 +110,7 @@ class QVBQWeight:
 
 
 class QVBQLinear(nn.Module):
-    """nn.Linear replacement; the E=1 case of the QVBQ kernel."""
+    """nn.Linear replacement. Its forward is fixed when it is built, or by the execution plan (plan())."""
 
     def __init__(self, w: QVBQWeight, bias=None):
         super().__init__()
@@ -119,21 +119,34 @@ class QVBQLinear(nn.Module):
         self.in_features, self.out_features = w.K, w.N
         self.bias = None if bias is None else nn.Parameter(bias, requires_grad=False)
         self.weight = torch.empty(0, dtype=torch.bfloat16, device=w.q.device)   # dtype probe only
+        self._bind()
+
+    def _bind(self):
+        binding = self.__dict__.get("_binding")
+        self.__dict__["_fwd"] = qdev.HW.bind_qvbq_linear(self) if binding is None else \
+            qdev.HW.use_qvbq_plan(self, binding)
+
+    def plan(self, binding):
+        """Use the functions that the execution plan chose (core.Binding)."""
+        if binding.hardware != qdev.HW.caps.name:
+            raise RuntimeError(f"qvbq linear: the execution plan is for {binding.hardware}, this is {qdev.HW.caps.name}")
+        self.__dict__["_binding"] = binding
+        self._bind()
+        return self
+
+    def __getstate__(self):
+        return {k: v for k, v in self.__dict__.items() if k not in ("_fwd", "_plan", "_binding")}
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self._bind()
 
     @classmethod
     def from_packfile(cls, path: str, bias=None, device="cuda", **_):
         return cls(QVBQWeight.from_file(path, device), bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        shp = x.shape
-        x2 = x.reshape(-1, shp[-1]).to(torch.float16 if x.dtype == torch.float16 else torch.bfloat16).contiguous()
-        M = x2.shape[0]
-        ids = torch.zeros(M, 1, dtype=torch.long, device=x.device)
-        si, be = moe_align(ids, 1, 16)
-        y = qvbq_matmul(x2, self.w, si, be, M, 1, out_dtype=x2.dtype)
-        if self.bias is not None:
-            y = y + self.bias.to(y.dtype)
-        return y.reshape(*shp[:-1], self.out_features).to(x.dtype)
+        return self._fwd(self, x)
 
 
 def _glu(act_fn):
@@ -150,6 +163,9 @@ def _glu(act_fn):
     return act_fn if n >= 2 else (lambda g, u: act_fn(g) * u)
 
 
+SMALL_PAIRS = int(os.environ.get("QV_QVBQ_SMALL_PAIRS", "64"))     # up to this many token-expert pairs: the per-pair kernel
+
+
 class QVBQExperts(nn.Module):
     """MoE expert stack; forward(hidden, top_k_index, top_k_weights) like QVBandExpertsV8."""
 
@@ -162,8 +178,18 @@ class QVBQExperts(nn.Module):
         self.e0, self.E = e0, gate_up.E                  # this module's experts: [e0, e0 + E) (expert parallel)
         self.gu, self.dn = gate_up, down
         self.act_fn = act_fn
-        self._glu = _glu(act_fn)
+        self._k = qdev.HW.qvbq_kernels()
+        self._glu, self._mm = _glu(act_fn), self._k.matmul_kernel()
         self.dtype = dtype                               # matmul input dtype: bf16, or fp16 on sm_70
+        self.out_dtype = torch.float32 if dtype == torch.float16 else dtype       # fp16: matmul outputs kept fp32
+        # (plain functions, not bound methods: a module that refers to itself keeps its VRAM until the next gc)
+        # many pairs (prefill): fixed here by the card and by which experts this module holds
+        if not qdev.HW.qvbq_tensor_core:
+            self._many = type(self)._forward_dense
+        elif self.e0 == 0 and self.E == num_experts:
+            self._many = type(self)._forward_all
+        else:
+            self._many = type(self)._forward_range
 
     @staticmethod
     def stack_paths(gate_up_packfiles: dict, down_packfiles: dict, num_experts: int):
@@ -185,37 +211,32 @@ class QVBQExperts(nn.Module):
         return cls(QVBQWeight.from_file(gp, device, experts), QVBQWeight.from_file(dp, device, experts),
                    num_experts=num_experts, act_fn=act_fn, e0=e0, dtype=dtype)
 
-    def _out_dtype(self):
-        return torch.float32 if self.dtype == torch.float16 else self.dtype   # fp16: matmul outputs kept fp32
-
     def _pairs(self, xs, e, w, gu, dn, E):
         """Rows xs [n, H] (one per token-expert pair), local expert e [n], route weight w [n] -> [n, H] fp32."""
         n = xs.shape[0]
-        si, be = moe_align(e.view(-1, 1), E, 16)
-        h = qvbq_matmul(xs, gu, si, be, n, 1, out_dtype=self._out_dtype())
+        si, be = self._k.moe_align(e.view(-1, 1), E, 16)
+        h = self._mm(xs, gu, si, be, n, 1, out_dtype=self.out_dtype)
         g, u = h.chunk(2, dim=-1)
         a = self._glu(g, u).to(self.dtype).contiguous()
-        return qvbq_matmul(a, dn, si, be, n, 1, weights=w.float().contiguous(), x_is_pairs=True,
+        return self._mm(a, dn, si, be, n, 1, weights=w.float().contiguous(), x_is_pairs=True,
                            out_dtype=torch.float32)
 
     def _forward_small(self, x, top_k_index, top_k_weights):
         """sm < 80, few pairs (decode): the expert of each pair straight into kernel_v100 (no moe_align: no sort, no bincount)."""
-        from .kernel_v100 import small_matmul
         T, H = x.shape
         k = top_k_index.shape[1]
         e = top_k_index.reshape(-1).to(torch.int32) - self.e0
         pe = torch.where((e >= 0) & (e < self.E), e, torch.full_like(e, -1)).contiguous()
-        h = small_matmul(x, self.gu, pe, T * k, k, out_dtype=torch.float32)
+        h = self._k.small_matmul(x, self.gu, pe, T * k, k, out_dtype=torch.float32)
         g, u = h.chunk(2, dim=-1)
         a = self._glu(g, u).to(self.dtype).contiguous()
-        o = small_matmul(a, self.dn, pe, T * k, k, weights=top_k_weights.reshape(-1).float().contiguous(),
+        o = self._k.small_matmul(a, self.dn, pe, T * k, k, weights=top_k_weights.reshape(-1).float().contiguous(),
                          x_is_pairs=True, out_dtype=torch.float32)
         return o.view(T, k, H).sum(1)
 
     def _forward_dense(self, x, top_k_index, top_k_weights):
         """sm < 80, many pairs (prefill): per touched expert decode to dense fp16 (kernel_v100.dequant_expert), then the
         tensor-core mm for that expert's rows. Sums in fp32."""
-        from .kernel_v100 import dequant_expert
         T, H = x.shape
         k = top_k_index.shape[1]
         e = top_k_index.reshape(-1) - self.e0
@@ -234,11 +255,11 @@ class QVBQExperts(nn.Module):
             rows = order[start:start + c]
             start += c
             tok = rows // k
-            dequant_expert(self.gu, ex, bg)
+            self._k.dequant_expert(self.gu, ex, bg)
             h = x[tok] @ bg.t()
             g, u = h.float().chunk(2, dim=-1)
             a = self._glu(g, u).to(x.dtype)
-            dequant_expert(self.dn, ex, bd)
+            self._k.dequant_expert(self.dn, ex, bd)
             o = (a @ bd.t()).float() * wts[rows][:, None]
             out.index_add_(0, tok, o)
         return out
@@ -247,30 +268,35 @@ class QVBQExperts(nn.Module):
         T, H = hidden_states.shape
         k = top_k_index.shape[1]
         x = hidden_states.to(self.dtype).contiguous()
-        if x.is_cuda and T * k <= int(os.environ.get("QV_QVBQ_SMALL_PAIRS", "64")):
-            return self._forward_small(x, top_k_index, top_k_weights).to(hidden_states.dtype)
-        if x.is_cuda and torch.cuda.get_device_capability(x.device) < (8, 0):
-            return self._forward_dense(x, top_k_index, top_k_weights).to(hidden_states.dtype)
-        if self.e0 == 0 and self.E == self.num_experts:  # every expert here: all pairs in one pass
-            E = self.num_experts
-            ids = top_k_index.clamp(min=0, max=E - 1)
-            wts = torch.where((top_k_index >= 0) & (top_k_index < E), top_k_weights,
-                              torch.zeros_like(top_k_weights))
-            si, be = moe_align(ids, E, 16)
-            h = qvbq_matmul(x, self.gu, si, be, T * k, k, out_dtype=self._out_dtype())
-            g, u = h.chunk(2, dim=-1)
-            a = self._glu(g, u).to(self.dtype).contiguous()
-            o = qvbq_matmul(a, self.dn, si, be, T * k, k, weights=wts.reshape(-1).float().contiguous(),
-                            x_is_pairs=True, out_dtype=self._out_dtype())
-            return o.view(T, k, H).float().sum(1).to(hidden_states.dtype)
-        # a range of the experts (expert parallel): only the pairs routed here; the others' share is 0 on this card
+        run = QVBQExperts._forward_small if T * k <= SMALL_PAIRS or qdev.capturing() else self._many
+        return run(self, x, top_k_index, top_k_weights).to(hidden_states.dtype)
+
+    def _forward_all(self, x, top_k_index, top_k_weights):
+        """Every expert is here: all pairs in one pass."""
+        T, H = x.shape
+        k, E = top_k_index.shape[1], self.num_experts
+        ids = top_k_index.clamp(min=0, max=E - 1)
+        wts = torch.where((top_k_index >= 0) & (top_k_index < E), top_k_weights,
+                          torch.zeros_like(top_k_weights))
+        si, be = self._k.moe_align(ids, E, 16)
+        h = self._mm(x, self.gu, si, be, T * k, k, out_dtype=self.out_dtype)
+        g, u = h.chunk(2, dim=-1)
+        a = self._glu(g, u).to(self.dtype).contiguous()
+        o = self._mm(a, self.dn, si, be, T * k, k, weights=wts.reshape(-1).float().contiguous(),
+                        x_is_pairs=True, out_dtype=self.out_dtype)
+        return o.view(T, k, H).float().sum(1)
+
+    def _forward_range(self, x, top_k_index, top_k_weights):
+        """A range of the experts (expert parallel): only the pairs routed here; the others' share is 0 on this card."""
+        T, H = x.shape
+        k = top_k_index.shape[1]
         e = top_k_index.reshape(-1) - self.e0
         sel = ((e >= 0) & (e < self.E)).nonzero().squeeze(1)
         out = torch.zeros(T, H, dtype=torch.float32, device=x.device)
         if sel.numel():
             t = sel // k
             out.index_add_(0, t, self._pairs(x[t], e[sel], top_k_weights.reshape(-1)[sel], self.gu, self.dn, self.E))
-        return out.to(hidden_states.dtype)
+        return out
 
 
 class QVBQHostExperts(QVBQExperts):

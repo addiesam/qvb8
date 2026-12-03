@@ -15,13 +15,14 @@ launch() {
   : "${MODEL:?set MODEL to the target pack dir (qvb8 or qvb8r)}"
   export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
   local a=()
-  if [ -n "${USERS:-}" ]; then a=(--batch "$USERS")
+  if [ -n "${USERS:-}" ]; then a=(--tp-slots "$USERS" --drafter n-gram --draft 0)
   else export QV_STATE_TAU="${QV_STATE_TAU:-1e-5}" QV_DRAFT_GRAPH=1
-       a=(--kv-window "${KV_WINDOW:-8192}")
-       [ -z "${DRAFT:-}" ] || a+=(--draft "$DRAFT" --draft-split); fi
+       a=(--kv-window "${KV_WINDOW:-8192}" --vision-tower cpu)          # the picture tower on the host: the cards are full
+       if [ -n "${DRAFT:-}" ]; then a+=(--drafter dflash --draft-model "$DRAFT" --draft-split)
+       else a+=(--drafter n-gram --draft 0); fi; fi
   [ -z "${TP_WEIGHTS:-}" ] || a+=(--tp-weights "$TP_WEIGHTS")
-  [ -z "${CTX:-}" ] || a+=(--max-len "$CTX")
-  exec "${TORCHRUN:-torchrun}" --nproc-per-node "${CARDS:-2}" -m ai_engine.servers.tp_server "$MODEL" \
+  [ -z "${CTX:-}" ] || a+=(--ctx-size "$CTX")
+  exec "${TORCHRUN:-torchrun}" --nproc-per-node "${CARDS:-2}" -m ai_engine.cli.serve llm "$MODEL" --tp --dtype fp16 --kv-cache qvb8 \
     --host 0.0.0.0 --port "$PORT" "${a[@]}" "${EXTRA[@]}"
 }
 . "$(dirname "${BASH_SOURCE[0]}")/lib/serve.sh"

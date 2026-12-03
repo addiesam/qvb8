@@ -1,0 +1,93 @@
+{
+ "kernel_name": "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+ "triton_version": "3.8.0",
+ "autotune_entries": {
+  "61cd1591e01ac1606176b7625c4094ae": {
+   "autotune_key": [
+    32,
+    32,
+    128,
+    128,
+    64,
+    false,
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.float32",
+    "torch.bfloat16",
+    "torch.float32"
+   ],
+   "config": {
+    "kwargs": {
+     "BV": 32
+    },
+    "num_warps": 2,
+    "num_stages": 1,
+    "num_ctas": 1,
+    "maxnreg": null
+   }
+  },
+  "147614051ef0609e0682b8ee49d4183c": {
+   "autotune_key": [
+    32,
+    32,
+    128,
+    128,
+    64,
+    false,
+    "torch.float16",
+    "torch.float16",
+    "torch.float16",
+    "torch.float16",
+    "torch.float32",
+    "torch.float16",
+    "torch.float32"
+   ],
+   "config": {
+    "kwargs": {
+     "BV": 32
+    },
+    "num_warps": 2,
+    "num_stages": 1,
+    "num_ctas": 1,
+    "maxnreg": null
+   }
+  },
+  "c1c3aa353c6ffa3ba4d1b06d0c152d31": {
+   "autotune_key": [
+    48,
+    48,
+    128,
+    128,
+    64,
+    false,
+    "torch.float16",
+    "torch.float16",
+    "torch.float16",
+    "torch.float16",
+    "torch.float32",
+    "torch.float16",
+    "torch.float32"
+   ],
+   "config": {
+    "kwargs": {
+     "BV": 32
+    },
+    "num_warps": 2,
+    "num_stages": 1,
+    "num_ctas": 1,
+    "maxnreg": null
+   }
+  }
+ },
+ "default_config": {
+  "kwargs": {
+   "BV": 32
+  },
+  "maxnreg": null,
+  "num_ctas": 1,
+  "num_stages": 1,
+  "num_warps": 2
+ }
+}

@@ -50,7 +50,7 @@ class MHCRouter(nn.Module):
         return super()._apply(keep_fp32, recurse=recurse)
 
     def forward(self, residual):
-        from qv_band.layers.fused_sinkhorn import mhc_route
+        mhc_route = self._route
         with torch.autocast(device_type=residual.device.type, enabled=False):
             flat = residual.flatten(-2).float()
             normalized = flat * torch.rsqrt(flat.square().mean(-1, keepdim=True) + 1e-6)
@@ -159,6 +159,14 @@ class SenseNovaLoopAdapter(ModelAdapter):
     def matches(self, config) -> bool:
         return getattr(config, "model_type", None) == "sensenova_loop"
 
+    def layer_ops(self, model):
+        from qv_band.models.qwen.ops import module_ops
+        return module_ops(model)
+
+    def tp_plan(self):
+        from qv_band.models.sensenova.tp import SenseNovaPlan
+        return SenseNovaPlan
+
     def execution_layer_types(self, raw_config):
         tc = raw_config.get("text_config") or raw_config
         types = tc["layer_types"]
@@ -201,10 +209,12 @@ class SenseNovaLoopAdapter(ModelAdapter):
             bounds = (0, int(loop["start"]), int(loop["end"]), n)          # the reference's phase rule
             if not any(lo <= int(st["start"]) < int(st["end"]) <= hi for lo, hi in zip(bounds, bounds[1:])):
                 raise RuntimeError("sensenova: an mHC range that crosses a loop boundary is not supported")
-            from qv_band.layers.fused_sinkhorn import STREAMS
+            from qv_band.layers.bind import kernels
+            route = kernels("SenseNova mHC", ["sensenova.mhc_route"], torch.float32).mhc_route    # the router works in fp32
+            STREAMS = route.streams
             if int(st["streams"]) != STREAMS or st.get("fixed_identity"):
                 raise RuntimeError(f"sensenova: mHC {st}: only {STREAMS} streams with a learned mix are supported "
-                                   f"(layers/fused_sinkhorn)")
+                                   f"(backends/cuda/fused_sinkhorn)")
             cls = _make_mhc_class()
             for i in range(int(st["start"]), int(st["end"])):
                 L = layers[i]
@@ -216,6 +226,7 @@ class SenseNovaLoopAdapter(ModelAdapter):
                         raise RuntimeError(f"sensenova: {pre}{i}.{r} not found in {model_dir}")
                     ldev = next((q.device for q in L.parameters() if q.device.type != "meta"), dev)
                     L._modules[r] = MHCRouter(w.to(ldev), b.to(ldev), st)
+                    L._modules[r]._route = route            # chosen once above
                     n_fp32 += 2
                 n_mhc += 1
         # 3) unroll the plan: one module per execution slot (repeats share every weight)

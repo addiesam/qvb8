@@ -40,6 +40,7 @@ kv_band.py's FixedTauDirection, vs. int8's elementwise multiply), which
 is the trade this class exists to expose.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import os
 from collections import OrderedDict
@@ -199,17 +200,13 @@ _SM_VIEW_CAP_BYTES = int(os.environ.get(
 # Set by fused_attn.install(): a layer may then skip the dense reconstruction.
 FUSED_ENABLED = False
 _FUSED_MIN_BANDED = 1024     # below this the dense path is as cheap
-_FUSED_MAX_Q_CACHE: dict = {}
 
 
 def _fused_max_q(device) -> int | None:
     """Longest query the fused attention takes on this GPU (None = any length). Before sm_80 the dense path
-    runs emulated bf16 and the WMMA kernel (kv/cuda_attn) tiles any query, so prefill chunks go fused too;
+    runs emulated bf16 and the WMMA kernel (backends/cuda/cuda_attn) tiles any query, so prefill chunks go fused too;
     from sm_80 on, prefill keeps the dense / flash path and only verify-sized queries (<= 16) go fused."""
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    if idx not in _FUSED_MAX_Q_CACHE:
-        _FUSED_MAX_Q_CACHE[idx] = None if torch.cuda.get_device_capability(idx)[0] < 8 else 16
-    return _FUSED_MAX_Q_CACHE[idx]
+    return qdev.HW.fused_max_query
 
 _GLOBAL_UNBAND_BYTES = 0
 _GLOBAL_DENSE_FALLBACK_BYTES = 0
@@ -312,8 +309,8 @@ class PackedHostTier:
             dst.copy_(bk.packed, non_blocking=True)
             self.moves.append((bk, dst))
             off += nb
-        self.ev = torch.cuda.Event()
-        self.ev.record(torch.cuda.current_stream(dev))
+        self.ev = qdev.Event()
+        self.ev.record(qdev.current_stream(dev))
 
 
 class BandedKVLayer(DynamicLayer):
@@ -553,7 +550,7 @@ class BandedKVLayer(DynamicLayer):
         # Band from fp32 (exact for bf16/fp16 inputs); the codec certifies the
         # error after casting back to orig_dtype. _decode_banded casts to the
         # model dtype on the way out, so nothing downstream sees fp32.
-        src = t.float() if t.dtype in (torch.float16, torch.bfloat16) else t
+        src = t.float()
         orig_dtype = t.dtype
 
         # Per-channel certified codec (kv_codec.py): runs where the data is
@@ -884,7 +881,7 @@ class BandedKVLayer(DynamicLayer):
         # Fused decode attention (fused_attn.py): the attention wrapper reads the
         # banded ids + dense residual itself, so no O(context) tensor is built
         # here. Single slot, a verify-width query, and a banded history worth it.
-        _mq = _fused_max_q(key_states.device) if FUSED_ENABLED and key_states.is_cuda else 0
+        _mq = _fused_max_q(key_states.device) if FUSED_ENABLED else 0
         if (FUSED_ENABLED and b == 1 and 1 <= key_states.shape[-2] and (_mq is None or key_states.shape[-2] <= _mq)
                 and self._banded_len[0] >= _FUSED_MIN_BANDED):
             from . import fused_attn

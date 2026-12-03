@@ -24,8 +24,10 @@ import torch.nn.functional as F
 
 from qv_band.engine.static_decode import StaticQKV
 
-from qv_band.run.tp_gdn_fused import gdn_fused
+from qv_band.layers.bind import kernels
 from qv_band.engine.spec import SpecPlanner
+from qv_band.backends import device as qdev
+from qv_band.run.tp_batch import BatchService
 from qv_band.run.tp_graph import tap_features
 
 PACK_TAU = float(os.environ.get("QV_STATE_TAU", "0") or 0) or None
@@ -41,22 +43,8 @@ class SpecBatchDecoder:
         self.layers = list(model.model.layers)
         if any(getattr(l, "_mhc_settings", None) for l in self.layers):
             raise ValueError("mHC layers (SenseNova): the batched TP decoder does not run them (USERS=1 / tp_graph only)")
-        self.state = []
-        for layer in self.layers:
-            g = getattr(layer, "linear_attn", None)
-            if g is not None:
-                n = g.conv_kernel_size
-                conv = torch.zeros(B, g.conv_dim, n, dtype=dt, device=device)
-                hn = torch.zeros(B, g.conv_dim, n + T, dtype=dt, device=device)           # window history
-                rec = torch.zeros(B, g.num_v_heads, g.head_k_dim, g.head_v_dim, dtype=torch.float32, device=device)
-                hist = torch.zeros(T, B * g.num_v_heads, g.head_k_dim, g.head_v_dim, dtype=torch.float32,
-                                   device=device)                                         # state after each token
-                self.state.append(("gdn", conv, rec, hn, hist))
-            else:
-                a = layer.self_attn
-                nkv = a.k_proj.out_features // a.head_dim
-                # qvb8 KV for every slot (engine/static_decode.StaticQKV)
-                self.state.append(("attn", StaticQKV(B, nkv, max_len, a.head_dim, dt, device, extra=T)))
+        from qv_band.run.tp_batch import layer_state
+        self.state = layer_state(self.layers, B, max_len, T, dt, device)
         H = tcfg.hidden_size
         self.h_in = torch.zeros(B, T, H, dtype=dt, device=device)
         self.pos = torch.zeros(B, dtype=torch.long, device=device)
@@ -68,9 +56,10 @@ class SpecBatchDecoder:
         self.bidx = torch.arange(B, device=device)
         self.tar = torch.arange(T, device=device)
         self.graphs, self.commit_graph = {}, None
-        if os.environ.get("QV_ROW_DETERMINISTIC", "1") == "1":       # bit-identical rows at any batch / T
-            from qv_band.run.tp_rownorm import install
-            install(model)
+        row_det = os.environ.get("QV_ROW_DETERMINISTIC", "1") == "1"       # bit-identical rows at any batch / T
+        self._k = kernels("TP decode", ["tp.gdn_fused"] + (["tp.row_deterministic_norms"] if row_det else []), dt)
+        if row_det:
+            self._k.row_deterministic_norms(model)
 
     # ------------------------------------------------------------------ T tokens for every slot
     def _gdn(self, m, x, T, conv, rec, hn, hist):
@@ -94,7 +83,7 @@ class SpecBatchDecoder:
             q, k = q.repeat_interleave(r, dim=2), k.repeat_interleave(r, dim=2)
         Hv = v.shape[2]
         tb = lambda t: t.float().transpose(0, 1).reshape(T, B * Hv, *t.shape[3:]).contiguous()   # [T, B*Hv, ...]
-        o = gdn_fused(tb(q), tb(k), tb(v), g.float().transpose(0, 1).reshape(T, B * Hv).contiguous(),
+        o = self._k.gdn_fused(tb(q), tb(k), tb(v), g.float().transpose(0, 1).reshape(T, B * Hv).contiguous(),
                       beta.float().transpose(0, 1).reshape(T, B * Hv).contiguous(),
                       rec.view(B * Hv, m.head_k_dim, m.head_v_dim), hist[:T], PACK_TAU)       # [T, B*Hv, dv]
         o = o.to(x.dtype).view(T, B, Hv, m.head_v_dim).transpose(0, 1)                         # [B, T, Hv, dv]
@@ -119,14 +108,11 @@ class SpecBatchDecoder:
         posT = (self.pos[:, None] + self.tar[None, :T]).clamp(max=self.L - 1)        # [B, T]
         cos, sin = self.model.model.rotary_emb(h, posT.view(1, B, T).expand(3, B, T))
         caps = {}
+        from qv_band.run.tp_common import layer_step
+        gdn = lambda m, x, st: self._gdn(m, x, T, *st[1:])
+        attn = lambda m, x, st: self._attn(m, x, T, st[1], cos, sin)
         for i, (layer, st) in enumerate(zip(self.layers, self.state)):
-            x = layer.input_layernorm(h)
-            if st[0] == "gdn":
-                o = self._gdn(layer.linear_attn, x, T, *st[1:])
-            else:
-                o = self._attn(layer.self_attn, x, T, st[1], cos, sin)
-            h = h + o
-            h = h + layer.mlp(layer.post_attention_layernorm(h))
+            h = layer_step(layer, st, h, gdn, attn)
             if i in self.caps:
                 caps[i] = h
         hn = self.model.model.norm(h)
@@ -158,27 +144,8 @@ class SpecBatchDecoder:
 
     @torch.no_grad()
     def capture(self, warm=2):
-        s = torch.cuda.Stream(self.dev)
-        s.wait_stream(torch.cuda.current_stream(self.dev))
-        pool = None
-        for T in sorted({1, self.T}):
-            with torch.cuda.stream(s):
-                for _ in range(warm):
-                    self._step(T)
-            s.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, stream=s, pool=pool):
-                self._step(T)
-            pool = g.pool()
-            self.graphs[T] = g
-        with torch.cuda.stream(s):
-            self._commit()
-        s.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, stream=s, pool=pool):
-            self._commit()
-        self.commit_graph = g
-        torch.cuda.synchronize(self.dev)
+        from qv_band.run.tp_common import capture_steps
+        self.graphs, self.commit_graph = capture_steps(self.dev, self._step, {1, self.T}, warm, commit=self._commit)
         self.pos.zero_()
 
     @torch.no_grad()
@@ -221,13 +188,8 @@ class SpecBatchDecoder:
         lg = self.model.lm_head(last)[0, -1]
         self.first_logits[b] = lg.float()
         tok = int(lg.argmax())
-        for li, st in enumerate(self.state):
-            L = cache.layers[li]
-            if st[0] == "gdn":
-                st[1][b].copy_(L.conv_states[0][0])
-                st[2][b].copy_(L.recurrent_states[0][0].float())
-            else:
-                st[1].load(b, L.keys[:, :, :n], L.values[:, :, :n])
+        from qv_band.run.tp_common import load_slot_state
+        load_slot_state(self.state, cache, b, n)
         del cache
         self.pos[b] = n
         if drafter is not None:
@@ -257,7 +219,7 @@ def _spec_step(bd, drafters, slots, active, draft_mask, tp, device, sp=None):
             buf[b, 0] = len(drafts[b])
             if drafts[b]:
                 buf[b, 1:] = torch.tensor(drafts[b], device=device)
-        torch.distributed.broadcast(buf, 0, group=tp.group)
+        tp.broadcast(buf)
         drafts = [buf[b, 1:1 + int(buf[b, 0])].tolist() for b in range(B)]
     Tr = T if any(drafts) else 1
     toks = [[last[b]] + (drafts[b] if Tr > 1 and drafts[b] else [last[b]] * (Tr - 1)) for b in range(B)]
@@ -273,7 +235,7 @@ def _spec_step(bd, drafters, slots, active, draft_mask, tp, device, sp=None):
         keep[b] = n_acc + 1
     if tp.world > 1:                                                  # card 0's decision on every card
         dec_ = torch.tensor(keep + nxt, dtype=torch.long, device=device)
-        torch.distributed.broadcast(dec_, 0, group=tp.group)
+        tp.broadcast(dec_)
         d_ = dec_.tolist()
         keep, nxt = d_[:B], d_[B:]
     for b in range(B):
@@ -288,116 +250,55 @@ def _spec_step(bd, drafters, slots, active, draft_mask, tp, device, sp=None):
     return res
 
 
-def serve_rank0(bd, drafters, jobs, eos, tp, device, state):
-    """Card 0: admit queued jobs into free slots (prefill), then one shared draft+verify step for all slots.
-    job: {"ids", "max_new", "out": queue} -- tokens are put on job["out"] as lists, None at the end."""
-    import queue as _q
-    B = bd.B
-    slots = [None] * B
-    plan = SpecPlanner()                                  # card 0 decides who drafts (engine/spec.py); the others follow
-    hdr = torch.zeros(3, dtype=torch.long, device=device)
+def forget(drafter) -> None:
+    """After a failed request, on every card: an empty drafter (the cards stopped at different places)."""
+    if drafter is not None:
+        drafter._reset_state()
 
-    def bcast(cmd, a=0, b=0, payload=None):
-        if tp.world > 1:
-            hdr.copy_(torch.tensor([cmd, a, b]))
-            torch.distributed.broadcast(hdr, 0, group=tp.group)
-            if payload is not None:
-                torch.distributed.broadcast(payload, 0, group=tp.group)
 
-    def _load():                                          # the router's load view: what is still to decode
-        live = [s_ for s_ in slots if s_ is not None]
-        state["busy"] = bool(live)
-        state["running_decode"] = sum(max(0, s_["job"]["max_new"] - s_["n"]) for s_ in live)
+class SpecBatchService(BatchService):
+    """BatchService where every slot has its own drafter. Rank 0 decides who drafts (engine/spec.SpecPlanner)."""
 
-    def finish(i):
-        slots[i]["job"]["out"].put(None)
-        state["served"] += 1
-        slots[i] = None
+    def __init__(self, dec, drafters, eos, tp, device):
+        super().__init__(dec, eos, tp, device)
+        self.drafters, self.plan = drafters, SpecPlanner()
+        self.sampling, self.t0 = None, 0.0                    # rank 0: of the step that runs
 
-    while True:
-        for i in range(B):
-            if slots[i] is not None:
-                continue
-            try:
-                job = jobs.get(block=not any(slots))
-            except _q.Empty:
-                break
-            state["queue"] -= 1
-            state["queued_prompt"] = state.get("queued_prompt", 0) - job.get("q_prompt", len(job["ids"]))
-            state["queued_decode"] = state.get("queued_decode", 0) - job.get("q_decode", job["max_new"])
-            if job.get("cancel"):                             # the client left while it waited
-                job["out"].put(None)
-                continue
-            ids = job["ids"]
-            bcast(2, i, len(ids), torch.tensor(ids, dtype=torch.long, device=device))
-            tok = bd.prefill_slot(i, ids, drafters[i])
-            if job.get("temperature", 0) > 0:                 # sampled: card 0 picks (the next step carries it)
-                from qv_band.engine.spec import sample_token
-                tok = sample_token(bd.first_logits[i], job["temperature"], job.get("top_k", 0), job.get("top_p", 1.0))
-            plan.forget(i)
-            job["out"].put([tok])
-            slots[i] = {"job": job, "n": 1, "last": tok}
-            if tok in eos or job["max_new"] <= 1:
-                finish(i)
-        for i in range(B):                                    # the client left: free the slot (the mask says so)
-            if slots[i] is not None and slots[i]["job"].get("cancel"):
-                finish(i)
-        active = [slots[i] is not None for i in range(B)]
-        if not any(active):
-            _load()                                       # idle now: no stale load
-            continue
-        cand = [b for b in range(B) if active[b] and drafters[b] is not None]
-        ks = dict(zip(cand, plan.plan_k([(b, bd.T - 1) for b in cand], whole=True)))   # the graphs: all drafts or none
-        mask = [ks.get(b, 0) > 0 for b in range(B)]
-        last = {"last": [slots[b]["last"] if slots[b] is not None else 0 for b in range(B)]}
-        bcast(3, 0, 0, torch.tensor(mask + active + last["last"], dtype=torch.long, device=device))
-        torch.cuda.synchronize(device)
-        t0 = time.perf_counter()
-        sp = [(slots[b]["job"]["temperature"], slots[b]["job"].get("top_k", 0), slots[b]["job"].get("top_p", 1.0))
-              if slots[b] is not None and slots[b]["job"].get("temperature", 0) > 0 else None for b in range(B)]
-        res = _spec_step(bd, drafters, last, active, mask, tp, device, sp)
-        drafted = any(res[b][2] for b in range(B) if active[b])
-        plan.observe(plan.vcost, B * (bd.T if drafted else 1), time.perf_counter() - t0)
-        for b in range(B):
-            if not active[b]:
-                continue
-            new, n_acc, n_prop = res[b]
+    size = property(lambda self: 3 * self.dec.B)
+
+    def prefill(self, i, ids):
+        return self.dec.prefill_slot(i, ids, self.drafters[i])
+
+    def step(self, msg):
+        B = self.dec.B
+        mask, active, last = [bool(x) for x in msg[:B]], [bool(x) for x in msg[B:2 * B]], msg[2 * B:]
+        return _spec_step(self.dec, self.drafters, {"last": last}, active, mask, self.tp, self.dev, self.sampling)
+
+    def forget(self, slots) -> None:
+        for i in slots:
+            forget(self.drafters[i])
+
+    def admitted(self, i) -> None:
+        self.plan.forget(i)
+
+    def message(self) -> list:
+        B = self.dec.B
+        active = [s is not None for s in self.slots]
+        cand = [b for b in range(B) if active[b] and self.drafters[b] is not None]
+        ks = dict(zip(cand, self.plan.plan_k([(b, self.dec.T - 1) for b in cand], whole=True)))   # the graphs: all drafts or none
+        self.sampling = [s["job"].sampling if s is not None and s["job"].sampling[0] > 0 else None for s in self.slots]
+        qdev.synchronize(self.dev)
+        self.t0 = time.perf_counter()
+        return [ks.get(b, 0) > 0 for b in range(B)] + active + [s["last"] if s is not None else 0 for s in self.slots]
+
+    def results(self, out) -> dict:
+        live = [b for b, s in enumerate(self.slots) if s is not None]
+        drafted = any(out[b][2] for b in live)
+        self.plan.observe(self.plan.vcost, self.dec.B * (self.dec.T if drafted else 1), time.perf_counter() - self.t0)
+        for b in live:
+            _, n_acc, n_prop = out[b]
             if n_prop:
-                plan.feedback(b, n_acc, n_prop)
-            s = slots[b]
-            cut = next((j for j, t in enumerate(new) if t in eos), None)
-            if cut is not None:
-                new = new[:cut + 1]
-            new = new[:max(0, s["job"]["max_new"] - s["n"])]
-            state["tokens"] += len(new)
-            if new:
-                s["job"]["out"].put(new)
-                s["n"] += len(new)
-                s["last"] = new[-1]
-            if (new and new[-1] in eos) or s["n"] >= s["job"]["max_new"]:
-                finish(b)
-        _load()
-
-
-def serve_follower(bd, drafters, tp, device):
-    B = bd.B
-    hdr = torch.zeros(3, dtype=torch.long, device=device)
-    last = [0] * B
-    while True:
-        torch.distributed.broadcast(hdr, 0, group=tp.group)
-        cmd, a, b = hdr.tolist()
-        if cmd == 0:
-            return
-        if cmd == 2:
-            ids = torch.empty(b, dtype=torch.long, device=device)
-            torch.distributed.broadcast(ids, 0, group=tp.group)
-            last[a] = bd.prefill_slot(a, ids.tolist(), drafters[a])
-        elif cmd == 3:
-            m = torch.empty(3 * B, dtype=torch.long, device=device)
-            torch.distributed.broadcast(m, 0, group=tp.group)
-            m = m.tolist()
-            mask, active, last = [bool(x) for x in m[:B]], [bool(x) for x in m[B:2 * B]], m[2 * B:]
-            res = _spec_step(bd, drafters, {"last": last}, active, mask, tp, device)
-            for i in range(B):
-                if active[i]:
-                    last[i] = res[i][0][-1]
+                self.plan.feedback(b, n_acc, n_prop)
+                st = self.slots[b]["job"].stats
+                st.accepted, st.proposed = st.accepted + n_acc, st.proposed + n_prop
+        return {b: out[b][0] for b in live}

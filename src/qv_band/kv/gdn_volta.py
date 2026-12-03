@@ -1,56 +1,54 @@
 """Gated DeltaNet prefill kernels for sm_70 (V100).
 
-fla's chunk_gated_delta_rule_fwd_h / chunk_fwd_o are Triton kernels whose
-tl.dot has no tensor-core path on Volta (and spill heavily): measured 48% of
-a 7k-token prefill on 2x V100. cuda_attn/qvattn_cuda.cu holds WMMA versions
-with the same math and stored dtypes; install() patches them into fla's
-gated_delta_rule forward for the shapes they cover (K = V = 128, chunk 64,
-scalar gate, no varlen / gk / state_v_first) and leaves every other call on
-fla. QV_GDN_CUDA=0 disables.
+fla's chunk_gated_delta_rule_fwd_h / chunk_fwd_o are Triton kernels whose tl.dot has no tensor-core path on Volta (and
+spill heavily): measured 48% of a 7k-token prefill on 2x V100. backends/cuda/cuda_attn/qvattn_cuda.cu holds WMMA versions with the
+same math and stored dtypes. install() chooses them once, when the model is loaded, from its config and run dtype, and
+prints the choice. QV_GDN_CUDA=0 keeps fla's kernels; 1 uses ours on any CUDA card.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
+import importlib.util
 import os
 
 import torch
 
+_WANT = os.environ.get("QV_GDN_CUDA", "")
 _DONE = False
 
 
 def _ext():
     from .fused_attn import _cuda_ext
-    return _cuda_ext(torch.cuda.current_device())
+    return _cuda_ext(qdev.current_device())
 
 
-def install() -> bool:
+def install(config, dtype: torch.dtype) -> bool:
+    """config: the model's text config. True: the WMMA kernels are used from now on (by the whole process)."""
     global _DONE
-    if _DONE or os.environ.get("QV_GDN_CUDA", "1") == "0" or not torch.cuda.is_available():
+    dims = getattr(config, "linear_key_head_dim", None), getattr(config, "linear_value_head_dim", None)
+    if _DONE or dims == (None, None):
         return _DONE
-    if torch.cuda.get_device_capability()[0] >= 8 and os.environ.get("QV_GDN_CUDA") != "1":
+    if importlib.util.find_spec("fla") is None:
+        print("[gdn] Gated DeltaNet prefill: fla is not installed, transformers' own torch code is used", flush=True)
         return False
-    try:
-        import fla.ops.gated_delta_rule.chunk as C
-    except ImportError:
+    if _WANT == "0" or qdev.KIND != "cuda" or not (qdev.HW.wmma_kernels or _WANT == "1"):
+        print("[gdn] Gated DeltaNet prefill: fla's kernels" + (" (QV_GDN_CUDA=0)" if _WANT == "0" else ""), flush=True)
         return False
+    if dims != (128, 128) or dtype not in (torch.float16, torch.bfloat16):
+        print(f"[gdn] Gated DeltaNet prefill: fla's kernels (ours take 128 x 128 per head in fp16 or bf16, this model is "
+              f"{dims[0]} x {dims[1]} in {dtype})", flush=True)
+        return False
+    import fla.ops.gated_delta_rule.chunk as C            # installed: a failed import stops the start
     ext = _ext()
-    if ext is None or not hasattr(ext, "gdn_h"):
-        return False
-    orig_h, orig_o = C.chunk_gated_delta_rule_fwd_h, C.chunk_fwd_o
+    if ext is None:
+        raise RuntimeError("[gdn] the WMMA kernels were not loaded; QV_GDN_CUDA=0 keeps fla's kernels")
+    ext.gdn_h, ext.gdn_o                                  # a library without them stops the start
 
     def fwd_h(k, w, u, g=None, gk=None, initial_state=None, output_final_state=False,
               chunk_size=64, save_new_value=True, state_v_first=False, cu_seqlens=None,
               cu_seqlens_cpu=None, chunk_indices=None):
-        ok = (g is not None and gk is None and cu_seqlens is None and not state_v_first
-              and save_new_value and chunk_size == 64 and k.shape[-1] == 128
-              and u.shape[-1] == 128 and k.dtype in (torch.float16, torch.bfloat16)
-              and w.dtype == k.dtype and u.dtype == k.dtype and g.dtype == torch.float32
-              and (initial_state is None or initial_state.dtype == torch.float32))
-        if not ok:
-            return orig_h(k, w, u, g=g, gk=gk, initial_state=initial_state,
-                          output_final_state=output_final_state, chunk_size=chunk_size,
-                          save_new_value=save_new_value, state_v_first=state_v_first,
-                          cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu,
-                          chunk_indices=chunk_indices)
+        assert (g is not None and gk is None and cu_seqlens is None and not state_v_first and save_new_value
+                and chunk_size == 64), "the Gated DeltaNet kernels take one sequence length, a scalar gate and chunk 64"
         B, T, H, K = k.shape
         HV, V = u.shape[2], u.shape[3]
         NT = (T + 63) // 64
@@ -64,14 +62,8 @@ def install() -> bool:
 
     def fwd_o(q, k, v, h, g=None, g_gamma=None, scale=None, state_v_first=False,
               cu_seqlens=None, chunk_size=64, chunk_indices=None):
-        ok = (g is not None and g_gamma is None and cu_seqlens is None and not state_v_first
-              and chunk_size == 64 and q.shape[-1] == 128 and v.shape[-1] == 128
-              and q.dtype in (torch.float16, torch.bfloat16) and k.dtype == q.dtype
-              and v.dtype == q.dtype and h.dtype == q.dtype and g.dtype == torch.float32)
-        if not ok:
-            return orig_o(q, k, v, h, g=g, g_gamma=g_gamma, scale=scale,
-                          state_v_first=state_v_first, cu_seqlens=cu_seqlens,
-                          chunk_size=chunk_size, chunk_indices=chunk_indices)
+        assert (g is not None and g_gamma is None and cu_seqlens is None and not state_v_first
+                and chunk_size == 64), "the Gated DeltaNet kernels take one sequence length, a scalar gate and chunk 64"
         if scale is None:
             scale = k.shape[-1] ** -0.5
         o = torch.empty_like(v)
@@ -79,9 +71,9 @@ def install() -> bool:
                      g.contiguous(), o, float(scale))
         return o
 
+    C._qv_orig = (C.chunk_gated_delta_rule_fwd_h, C.chunk_fwd_o)
     C.chunk_gated_delta_rule_fwd_h = fwd_h
     C.chunk_fwd_o = fwd_o
-    C._qv_orig = (orig_h, orig_o)
     _DONE = True
-    print("[gdn] Gated DeltaNet prefill: WMMA kernels for sm_70 installed", flush=True)
+    print("[gdn] Gated DeltaNet prefill: WMMA kernels for sm_70", flush=True)
     return True

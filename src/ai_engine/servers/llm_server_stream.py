@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import traceback
+from qv_band.api import check_devices, free_memory
 
 
 class _LLMServer:
@@ -397,7 +398,7 @@ class _GatedSplit:
     With one, the splitter starts in reasoning only when the gate says the reply opens with reasoning."""
 
     def __init__(self, fmt, think: bool):
-        self.gate = fmt.new_stream_gate() if fmt is not None else None
+        self.gate = fmt.new_stream_gate()
         self.split = None if self.gate is not None else _ThinkSplitter(think)
         self._held = ""
 
@@ -435,7 +436,7 @@ class StreamMixin:
         at once, tokens stream as they are sampled (reasoning_content before
         </think>, content after), and a client that goes away stops the run."""
         from ai_engine.generation import vision as _vision
-        from qv_band.decode.spec_decode import _IncStreamer
+        from qv_band.api import IncStreamer
         bundle = S.STATE["bundle"]
         has_tools = bool(body.get("tools"))
         stops = S._stop_list(body)
@@ -478,7 +479,7 @@ class StreamMixin:
             with S.STATE["lock"], S._batch_paused():
                 ad = _vision.adapter(bundle, S.STATE.get("drafter_obj"))            # first image request loads the tower
                 out.ping()
-                streamer = _IncStreamer(bundle.tok)
+                streamer = IncStreamer(bundle.tok)
 
                 def on_token(tid: int) -> None:
                     st["n"] += 1
@@ -535,6 +536,8 @@ class StreamMixin:
                   file=sys.__stdout__, flush=True)
             traceback.print_exc()
             out.error(e, "vision: ")
+            free_memory(e)                       # the picture's tensors: the next request needs the room
+            check_devices()
 
     def _stream(self, text: str, max_tokens: int, draft: int, route: str,
                has_tools: bool = False, think: bool = False,
@@ -636,11 +639,11 @@ class StreamMixin:
 
         # The generated text, piece by piece, goes to ss.write: from run_generate(on_text=) on the single-request
         # path, from the scheduler's token queue on the batched one.
-        # A model whose output OPENS its own <think> (Ripple) decides reasoning vs content from its first
-        # characters instead of assuming the prompt opened the block (Qwen). None = Qwen behaviour, unchanged.
+        # The model's chat format: a gate when the reply writes its own channels (Ripple, Inkling), None when the
+        # prompt opened the reasoning block (the default format).
         _fmt = S._chat_format()
         ss = _StreamState(think=think, has_tools=has_tools, stops=stops, emit=emit, wire=sse_out, chat=chat,
-                          gate=_fmt.new_stream_gate() if (_fmt is not None and think) else None)
+                          gate=_fmt.new_stream_gate() if think else None)
 
         drafter = S.STATE["drafter_obj"] if draft > 0 else None
 
@@ -674,9 +677,8 @@ class StreamMixin:
                 ids_dev, rp.max_output_tokens, rp.temperature or 0.0,
                 rp.top_k or 0, rp.top_p or 1.0, req_id)
             _shim = ss
-            from qv_band.decode.spec_decode import (
-                _IncStreamer, HEARTBEAT_INTERVAL_S as _HEARTBEAT_S)
-            _streamer = _IncStreamer(S.STATE["tok"])
+            from qv_band.api import IncStreamer, HEARTBEAT_INTERVAL_S as _HEARTBEAT_S
+            _streamer = IncStreamer(S.STATE["tok"])
             st = None
             n_recv = 0
             t0 = time.time()
@@ -767,7 +769,7 @@ class StreamMixin:
             t0 = time.time()
             prefix_cache_in = S.STATE["prefix_cache"]
             # BUG FIX: spec_decode.py's [prefill] lines read this via
-            # _REQ_ID.get() (a contextvar) to tag their log output with
+            # REQ_ID.get() (a contextvar) to tag their log output with
             # the request they belong to -- added alongside this line,
             # but the .set() call to actually populate it was missing,
             # so every [prefill] line printed "req #0" regardless of the
@@ -777,8 +779,8 @@ class StreamMixin:
             # so it matches "which request is the model working on RIGHT
             # NOW" for a reader correlating [prefill] lines against
             # [serve] req #N arrived timestamps.
-            from qv_band.decode.spec_decode import _REQ_ID
-            _REQ_ID.set(req_id)
+            from qv_band.api import REQ_ID
+            REQ_ID.set(req_id)
             # The generated text reaches ss.write through run_generate(on_text=...). (It used to be captured by
             # swapping the process-wide sys.stdout for a shim: fragile -- a swap read outside this lock once left
             # a dead request's shim as everyone's stdout, and any print() during a generation was taken for

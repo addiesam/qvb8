@@ -46,7 +46,7 @@ _g_start() {
   local t0; t0=$(date +%s)
   _g_startup_log() {          # $1 = outcome: the command, then the server output so far
     { echo "# $(date '+%F %T')  $SELF start ${EXTRA[*]}  (port $PORT, pid $pid) -- $1 after $(( $(date +%s) - t0 ))s"
-      echo "# env: MODEL=${MODEL:-} DRAFT=${DRAFT:-}"
+      echo "# env: MODEL=${MODEL:-} DRAFTER=${DRAFTER:-} DRAFT=${DRAFT:-}"
       cat "$LOGF"; } > "$STARTF"
   }
   for _ in $(seq 360); do                               # up to 30 min (a 65B pack loads in a few minutes)

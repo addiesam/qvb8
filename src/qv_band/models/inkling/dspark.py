@@ -23,8 +23,8 @@ import torch
 import torch.nn.functional as F
 
 from qv_band.engine.spec import sampling_probs
-from qv_band.layers.fold_logits import fold_logits
-from qv_band.layers.fused_rownorm import rms
+from qv_band.layers.bind import kernels
+from qv_band.models.inkling import model as _model
 
 from .model import Weights, _lin
 
@@ -44,6 +44,7 @@ class InklingDSpark:
         cfg = json.load(open(os.path.join(pack, "config.json")))
         mc = cfg["text_config"].get("mtp_config") or cfg["mtp_config"]
         self.t, self.c = target, mc
+        self._fold = kernels("Inkling DSpark", ["dspark.fold_logits"], target.dt).fold_logits
         dev, dt = target.device, target.dt
         self.dt = dt
         W = Weights(pack, dev, dt)
@@ -86,6 +87,11 @@ class InklingDSpark:
         self.fold_w, self.fold_b = fw, fb
         self.cap = target.cfg["logit_cap"]
 
+    def linears(self) -> list:
+        """The packed ones (dense weights are plain functions or tensors)."""
+        parts = [*self.layers, {"rnn_proj": self.rnn_proj}]
+        return [x for part in parts for x in part.values() if isinstance(x, torch.nn.Module)]
+
     # --- per request ------------------------------------------------------------------------------------------
     def new_state(self):
         return {"k": [None] * self.L, "v": [None] * self.L, "n": 0, "f_rnn": None}
@@ -95,7 +101,7 @@ class InklingDSpark:
 
     def _mix(self, taps, i, w):
         """taps [T, n, H] -> rms(sum alpha[i] * tap) * w, [T, H] in the matmul dtype."""
-        return rms((taps.float() * self.alpha[i][None, :, None]).sum(1), w, self.eps, self.dt)
+        return _model.rms((taps.float() * self.alpha[i][None, :, None]).sum(1), w, self.eps, self.dt)
 
     @torch.no_grad()
     def extend(self, st, taps):
@@ -104,7 +110,7 @@ class InklingDSpark:
         pos = torch.arange(st["n"], st["n"] + T, device=taps.device)
         for i, Lw in enumerate(self.layers):
             ctx = self._mix(taps, i, Lw["dflare_norm"])
-            k = rms(_lin(Lw["k_proj_ctx"], ctx).view(T, self.nk, self.D), Lw["k_norm_ctx"], self.eps)
+            k = _model.rms(_lin(Lw["k_proj_ctx"], ctx).view(T, self.nk, self.D), Lw["k_norm_ctx"], self.eps)
             k = _rope(k, pos, self.theta, self.D)
             v = _lin(Lw["v_proj_ctx"], ctx).view(T, self.nk, self.D)
             k = k if st["k"][i] is None else torch.cat([st["k"][i], k])
@@ -127,9 +133,9 @@ class InklingDSpark:
         x[0] = self.t.embed[anchor].to(x.dtype)
         x = x.float()
         for i, Lw in enumerate(self.layers):
-            hn = rms(x, Lw["input_layernorm"], self.eps, self.dt)
-            q = _rope(rms(_lin(Lw["q_proj"], hn).view(B, self.nh, self.D), Lw["q_norm"], self.eps), pos, self.theta, self.D)
-            k = _rope(rms(_lin(Lw["k_proj"], hn).view(B, self.nk, self.D), Lw["k_norm"], self.eps), pos, self.theta, self.D)
+            hn = _model.rms(x, Lw["input_layernorm"], self.eps, self.dt)
+            q = _rope(_model.rms(_lin(Lw["q_proj"], hn).view(B, self.nh, self.D), Lw["q_norm"], self.eps), pos, self.theta, self.D)
+            k = _rope(_model.rms(_lin(Lw["k_proj"], hn).view(B, self.nk, self.D), Lw["k_norm"], self.eps), pos, self.theta, self.D)
             v = _lin(Lw["v_proj"], hn).view(B, self.nk, self.D)
             kc, vc = st["k"][i], st["v"][i]
             if i in self.local and kc is not None and kc.shape[0] > self.W - 1:   # window anchored at the block start
@@ -139,9 +145,9 @@ class InklingDSpark:
             o = F.scaled_dot_product_attention(q.transpose(0, 1), kk.transpose(0, 1), vv.transpose(0, 1),
                                                enable_gqa=True)                  # non-causal block
             x = x + _lin(Lw["o_proj"], o.transpose(0, 1).reshape(B, -1)).float()
-            h2 = rms(x, Lw["post_attention_layernorm"], self.eps, self.dt)
+            h2 = _model.rms(x, Lw["post_attention_layernorm"], self.eps, self.dt)
             x = x + _lin(Lw["down_proj"], F.silu(_lin(Lw["gate_proj"], h2)) * _lin(Lw["up_proj"], h2)).float()
-        hid = rms(x[1:], self.norm, self.eps, self.dt)                              # [7, H]
+        hid = _model.rms(x[1:], self.norm, self.eps, self.dt)                              # [7, H]
         V = self.t.cfg["vocab"]
         base = _lin(self.t.lm_head, hid)[:, :V].float()
         state = torch.zeros(1, self.R, device=dev, dtype=self.dt)
@@ -156,7 +162,7 @@ class InklingDSpark:
             g = torch.sigmoid(g)
             state = (g * state.float() + (1 - g) * torch.tanh(cand)).to(self.dt)
             lat = torch.tanh(o)
-            lg = fold_logits(lat.to(self.dt), self.fold_w, self.fold_b, base[j:j + 1], self.cap)[0]
+            lg = self._fold(lat.to(self.dt), self.fold_w, self.fold_b, base[j:j + 1], self.cap)[0]
             if sampled:
                 q = sampling_probs(lg, *sp)
                 prev = int(torch.multinomial(q, 1))
@@ -223,11 +229,11 @@ class InklingDSpark:
         x = x.view(R, H).float()
         rel = torch.zeros(R, self.nh, 1, 1, dtype=self.dt, device=dev)
         sinks = torch.full((R, self.nh, 1), float("-inf"), dtype=self.dt, device=dev)
-        from .attention import inkling_attention
+        inkling_attention = _model.inkling_attention
         for i, Lw in enumerate(self.layers):
-            hn = rms(x, Lw["input_layernorm"], self.eps, self.dt)
-            q = _rope(rms(_lin(Lw["q_proj"], hn).view(R, self.nh, self.D), Lw["q_norm"], self.eps), pos_r, self.theta, self.D)
-            k = _rope(rms(_lin(Lw["k_proj"], hn).view(R, self.nk, self.D), Lw["k_norm"], self.eps), pos_r, self.theta, self.D)
+            hn = _model.rms(x, Lw["input_layernorm"], self.eps, self.dt)
+            q = _rope(_model.rms(_lin(Lw["q_proj"], hn).view(R, self.nh, self.D), Lw["q_norm"], self.eps), pos_r, self.theta, self.D)
+            k = _rope(_model.rms(_lin(Lw["k_proj"], hn).view(R, self.nk, self.D), Lw["k_norm"], self.eps), pos_r, self.theta, self.D)
             v = _lin(Lw["v_proj"], hn).view(R, self.nk, self.D)
             kv = self.skv[i]
             kv.write_rows(k, v, slot_r, j_r, allr, act, B + 1)          # the block after the context (not counted)
@@ -235,9 +241,9 @@ class InklingDSpark:
             o = inkling_attention(q.unsqueeze(2), kv.k, kv.v, rel, sinks, d0, self.D ** -0.5,
                                   self.W + B - 1 if i in self.local else None, lk=d0 + 1, slot=slot_r)
             x = x + _lin(Lw["o_proj"], o.reshape(R, -1)).float()          # (window anchored at the block start)
-            h2 = rms(x, Lw["post_attention_layernorm"], self.eps, self.dt)
+            h2 = _model.rms(x, Lw["post_attention_layernorm"], self.eps, self.dt)
             x = x + _lin(Lw["down_proj"], F.silu(_lin(Lw["gate_proj"], h2)) * _lin(Lw["up_proj"], h2)).float()
-        hid = rms(x, self.norm, self.eps, self.dt).view(n, B, H)[:, 1:]  # [n, 7, H]
+        hid = _model.rms(x, self.norm, self.eps, self.dt).view(n, B, H)[:, 1:]  # [n, 7, H]
         V = self.t.cfg["vocab"]
         base = _lin(self.t.lm_head, hid.reshape(-1, H))[:, :V].float().view(n, B - 1, V)
         state = torch.zeros(n, self.R, device=dev, dtype=self.dt)
@@ -247,7 +253,7 @@ class InklingDSpark:
             g, cand, o = (_lin(self.rnn_proj, inp).float() + self.rnn_bias).chunk(3, -1)
             g = torch.sigmoid(g)
             state = (g * state.float() + (1 - g) * torch.tanh(cand)).to(self.dt)
-            lg = fold_logits(torch.tanh(o).to(self.dt), self.fold_w, self.fold_b, base[:, j], self.cap)
+            lg = self._fold(torch.tanh(o).to(self.dt), self.fold_w, self.fold_b, base[:, j], self.cap)
             pj, prev = torch.softmax(lg, -1).max(-1)
             if sp is not None:
                 prev = prev.clone()
@@ -266,7 +272,7 @@ class InklingDSpark:
         for i, (Lw, kv) in enumerate(zip(self.layers, self.skv)):
             ctx = self._mix(taps, i, Lw["dflare_norm"])
             R = ctx.shape[0]
-            k = rms(_lin(Lw["k_proj_ctx"], ctx).view(R, self.nk, self.D), Lw["k_norm_ctx"], self.eps)
+            k = _model.rms(_lin(Lw["k_proj_ctx"], ctx).view(R, self.nk, self.D), Lw["k_norm_ctx"], self.eps)
             k = _rope(k, pos[slot_r] + j_r, self.theta, self.D)
             v = _lin(Lw["v_proj_ctx"], ctx).view(R, self.nk, self.D)
             kv.write_rows(k, v, slot_r, j_r, keep_r, act, self.block + 1)

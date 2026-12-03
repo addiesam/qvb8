@@ -229,7 +229,7 @@ class Store:
 
 def _conn(base: str, timeout: float = 120.0) -> http.client.HTTPConnection:
     u = urlsplit(base)
-    from qv_band.common import tls
+    from qv_band.api import tls
     return tls.http_connection(u.hostname, u.port or 80, timeout)
 
 
@@ -361,7 +361,7 @@ def main(argv=None):
     for base in a.mirror:                      # one thread per source
         threading.Thread(target=store.mirror_loop, args=(base, a.poll), daemon=True, name=f"mirror-{base}").start()
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
-    from qv_band.common import tls as _tls
+    from qv_band.api import tls as _tls
     _tls.wrap_server(srv)                 # TLS when the deployment sets QV_TLS_* (qv_band/common/tls.py)
     print(f"[store] prefix store on {a.host}:{a.port}, budget {a.budget_gb:g} GiB, mirroring {a.mirror or 'nothing'}",
           flush=True)

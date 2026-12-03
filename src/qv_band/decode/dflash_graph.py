@@ -29,16 +29,22 @@ import os
 import torch
 import torch.nn.functional as F
 
+from qv_band.backends import device as qdev
+
 _POOL = None
 
 
 def graph_enabled(d) -> bool:
     """Greedy DFlash v2 on CUDA: replay the draft block as one graph, opt-in with QV_DRAFT_GRAPH=1 (one graph per drafter:
     a server that forks a drafter per slot would hold one each; scripts/v100/tp_up.sh turns it on). Any card, with or
-    without tensor parallelism (the split drafter's all-reduces are captured with it); a failed capture falls back to
-    the eager path. Measured on the V100 pair, 27B TP: draft 43.8 -> 22.0 ms per block, 23.3 -> 27.5 tok/s, same output.
-    Needs PYTORCH_CUDA_ALLOC_CONF without expandable_segments (with it the capture fails and the eager path runs)."""
-    return os.environ.get("QV_DRAFT_GRAPH", "0") == "1" and d.version == 2 and d.device.type == "cuda"
+    without tensor parallelism (the split drafter's all-reduces are captured with it). Measured on the V100 pair, 27B
+    TP: draft 43.8 -> 22.0 ms per block, 23.3 -> 27.5 tok/s, same output. It cannot be captured with
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, so the two together stop the start."""
+    if os.environ.get("QV_DRAFT_GRAPH", "0") != "1" or d.version != 2 or d.device.type != "cuda":
+        return False
+    if "expandable_segments:True" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""):
+        raise RuntimeError("QV_DRAFT_GRAPH=1 needs PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False")
+    return True
 
 
 class DraftGraph:
@@ -156,21 +162,16 @@ class DraftGraph:
         key = (d._kb[0].data_ptr(), d._kb[0].shape[2], d._vb[-1].data_ptr())
         if key != self.key:
             self.graph = self.out = None
-            s = torch.cuda.Stream(device=d.device)
-            s.wait_stream(torch.cuda.current_stream(d.device))
-            with torch.cuda.stream(s):
+            s = qdev.Stream(device=d.device)
+            s.wait_stream(qdev.current_stream(d.device))
+            with qdev.stream(s):
                 self._body()                                  # warm-up: lazy inits / workspaces outside capture
-            torch.cuda.current_stream(d.device).wait_stream(s)
+            qdev.current_stream(d.device).wait_stream(s)
             if _POOL is None:
-                _POOL = torch.cuda.graph_pool_handle()
-            g = torch.cuda.CUDAGraph()
-            try:
-                with torch.cuda.graph(g, pool=_POOL):
-                    out = self._body()
-            except Exception as ex:                           # an uncapturable op: stay eager from now on
-                print(f"DFlash2 graph: capture failed ({type(ex).__name__}: {ex}); eager drafting", flush=True)
-                d._graph = False
-                return None
+                _POOL = qdev.pool_handle()
+            g = qdev.get(d.device).graph()                                     # a split drafter holds all-reduces
+            with g.capture(stream=s, pool=_POOL):             # a failure ends the request; the next one tries again
+                out = self._body()
             self.graph, self.out, self.key = g, out, key
         self.graph.replay()
         return self.out.tolist()

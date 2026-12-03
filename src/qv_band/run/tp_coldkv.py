@@ -13,6 +13,7 @@ merges their attention exactly by log-sum-exp with the hot window.
 Nothing is ever written to disk: the cold KV lives in host RAM only (disk is read-only, for weights).
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import os
 
@@ -46,7 +47,7 @@ class ColdStore:
     def __init__(self, layers, device, seg=8192, tau=COLD_TAU, bits=COLD_BITS):
         self.layers, self.dev, self.seg, self.tau, self.bits = list(layers), device, seg, tau, bits
         self.segs = {li: [] for li in self.layers}
-        self.stream = torch.cuda.Stream(device)
+        self.stream = qdev.Stream(device)
         self._stage = None
 
     # -------------------------------------------------------------- size
@@ -113,9 +114,9 @@ class ColdStore:
 
     # -------------------------------------------------------------- read
     def _dequant(self, parts, n, hd, out):
-        from qv_band.kv.codec_kernels import dequant
+        from qv_band.backends import device as qdev
         for h, (pk, bits, mn, ts) in enumerate(parts):
-            out[0, h, :n].copy_(dequant(pk, bits, n * hd, mn, ts, hd, torch.float16).view(n, hd))
+            out[0, h, :n].copy_(qdev.HW.kv_dequant(pk, bits, n * hd, mn, ts, hd, torch.float16).view(n, hd))
 
     def _to_gpu(self, s):
         if s.raw:
@@ -144,7 +145,7 @@ class ColdStore:
         L = self.segs[li]
         if not L:
             return
-        cur, cs = torch.cuda.current_stream(self.dev), self.stream
+        cur, cs = qdev.current_stream(self.dev), self.stream
         cs.wait_stream(cur)                      # staging buffers may still be read by the previous layer
         if self._stage is None:
             self._stage = [dict(), dict()]
@@ -154,7 +155,7 @@ class ColdStore:
         def issue(j):
             s, b = L[j], j % 2
             st = self._stage[b]
-            with torch.cuda.stream(cs):
+            with qdev.stream(cs):
                 if ev_use[b] is not None:
                     cs.wait_event(ev_use[b])
                 if s.raw:
@@ -182,7 +183,7 @@ class ColdStore:
                             hp.append((buf[:p.numel()], bits, mn, ts))
                         parts.append(hp)
                     staged[b] = ("pack", parts)
-                ev_copy[b] = torch.cuda.Event()
+                ev_copy[b] = qdev.Event()
                 ev_copy[b].record(cs)
 
         issue(0)
@@ -208,5 +209,5 @@ class ColdStore:
                 self._dequant(parts[1], s.n, hd, dq[1])
                 k, v = dq
             yield k, v
-            ev_use[b] = torch.cuda.Event()
+            ev_use[b] = qdev.Event()
             ev_use[b].record(cur)

@@ -6,54 +6,30 @@ Replicated: fc + hidden_norm (they make the context feature every layer reads), 
 (they act on the full hidden vector), the candidate selector. The context K/V buffers keep only this card's KV
 heads. The hidden vector after each all-reduce is the same on every card, so every card drafts the same block.
 
-Packed linears must be QVB8 (QVBandLinearV8: cut from the packed bits); dense tensors are sliced directly.
+parallel/share.py cuts the linears (qvb8, qvb8r or dense).
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
-from qv_band.formats.qvb8.module import QVBandLinearV8
-from qv_band.formats.qvb8.tp import (ColumnParallelLinear, RowParallelLinear, TPGroup, split_weighted)
+from qv_band.parallel.group import TPGroup, split_weighted
+from qv_band.parallel.share import column, row
 
 
-class _DenseRowParallel(nn.Module):
-    """A dense weight's input columns; the partial products are summed over the cards."""
-
-    def __init__(self, w: torch.Tensor, tp: TPGroup):
-        super().__init__()
-        self.w, self.tp = w, tp
-
-    def forward(self, x):
-        return self.tp.all_reduce(F.linear(x, self.w))
+def _device(w):
+    return w.device if isinstance(w, torch.Tensor) else w.min_s.device
 
 
 def _col(w, rows, tp):
-    """Output rows (a list of (a, b) ranges) of a linear: packed -> its own module, dense -> a sliced tensor."""
-    if isinstance(w, QVBandLinearV8):
-        return ColumnParallelLinear.from_linear(w, tp, rows=rows, device=w.ids.device)
+    """Output rows. A dense weight stays a tensor: the drafter multiplies with it itself."""
     if isinstance(w, torch.Tensor):
         return torch.cat([w[a:b] for a, b in rows], 0).contiguous()
-    if type(w).__name__ == "QVBandLinearV8R":       # the common loader: cut in place from the rANS stream
-        from qv_band.run.weight_load import load_weight
-        dev = w.min_s.device
-        return ColumnParallelLinear(load_weight(w.path, rows=rows, device=str(dev)), tp, w.out_features)
-    raise TypeError(f"cannot split a {type(w).__name__} drafter linear (needs QVB8, QVB8R or dense)")
+    return column(w, rows, tp, str(_device(w)))
 
 
 def _row(w, cols, tp):
-    c0, c1 = cols
-    if isinstance(w, QVBandLinearV8):
-        return RowParallelLinear.from_linear(w, tp, cols=(c0, c1), device=w.ids.device)
-    if isinstance(w, torch.Tensor):
-        return _DenseRowParallel(w[:, c0:c1].contiguous(), tp)
-    if type(w).__name__ == "QVBandLinearV8R":
-        from qv_band.run.weight_load import load_weight
-        dev = w.min_s.device
-        bias = None if w.bias is None else w.bias.detach().to(dev)
-        return RowParallelLinear(load_weight(w.path, cols=(c0, c1), device=str(dev)), tp, w.in_features, bias)
-    raise TypeError(f"cannot split a {type(w).__name__} drafter linear (needs QVB8, QVB8R or dense)")
+    return row(w, cols, tp, str(_device(w)))
 
 
 def split_drafter(d, tp: TPGroup, weights=None, intermediate_size: int | None = None):
@@ -77,7 +53,7 @@ def split_drafter(d, tp: TPGroup, weights=None, intermediate_size: int | None = 
         L["mlp.down_proj"] = _row(L["mlp.down_proj"], (m0, m1), tp)
     d.n_heads, d.n_kv = q1 - q0, k1 - k0
     d._reset_state()                                   # context K/V buffers with this card's KV heads only
-    torch.cuda.empty_cache()
+    qdev.empty_cache()
     return d
 
 

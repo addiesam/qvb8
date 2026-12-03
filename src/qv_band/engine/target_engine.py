@@ -25,6 +25,7 @@ to the router by /v1/pool/state. The target turns its state into the pool's plai
 A restore copies the entry onto the card, so its pool leases are released at once.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import os
 import time
@@ -52,6 +53,11 @@ class _Slot:
 
 
 class TargetBatchEngine:
+    half_added = False                                   # add_request() adds the slot last, when nothing can fail
+
+    def connected(self) -> bool:                         # no remote stages
+        return True
+
     def __init__(self, target, tok, *, prefill_chunk: int = 2048, prefix_budget_gb: float | None = None,
                  block: int = 1024, **_):
         self.t = target
@@ -81,7 +87,11 @@ class TargetBatchEngine:
         self.static = None
         self._static_ok = ((hasattr(target, "static_init") or hasattr(target, "static_stepper"))
                            and os.environ.get("QV_STATIC_DECODE", "1") != "0")
-        if self._static_ok:                              # sized NOW, on the idle card, graphs included, so that a prompt
+        old = getattr(target, "_qv_static_stepper", None)
+        if self._static_ok and old is not None:          # rebuilt after a failed step: the same slots and graphs, all
+            self.static = old                            # of them free again (the failed requests held some)
+            old.release_all()
+        elif self._static_ok:                            # sized NOW, on the idle card, graphs included, so that a prompt
             from qv_band.engine.static_decode import size_stepper     # still fits (lazily, a long first prompt left
             try:
                 self.static = size_stepper(target, self.prefill_chunk)
@@ -265,7 +275,7 @@ class TargetBatchEngine:
         if self._prefix_store:                           # no new prefixes are stored while _pressure holds
             n, nb = len(self._prefix_store), sum(e["bytes"] for e in self._prefix_store)
             self._prefix_store = []
-            torch.cuda.empty_cache()
+            qdev.empty_cache()
             print(f"[target] VRAM ceiling reached: dropped {n} stored prefixes ({nb / 2**30:.2f} GiB)", flush=True)
             if not chk():
                 return
@@ -277,7 +287,7 @@ class TargetBatchEngine:
         print(f"[target] VRAM ceiling reached: request {s.req_id} stopped after {len(s.out_ids)} generated tokens; "
               f"{len(live) - 1} request(s) keep running", flush=True)
         self._finish(s)
-        torch.cuda.empty_cache()
+        qdev.empty_cache()
 
     def _reindex(self):
         for i, s in enumerate(self.slots):

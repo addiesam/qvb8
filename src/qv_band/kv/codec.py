@@ -31,6 +31,7 @@ backup/kv_channel_20261002/removed/): one min per segment/head, bits set by the 
 span, an escape channel for out-of-range values. Defaults: tau 0.1, 6-bit floor.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import math
 import os
@@ -48,9 +49,11 @@ KV_BITS_FLOOR = int(os.environ.get("QV_BAND_KV_BITS", "6"))
 def _pack_dev(ids: torch.Tensor, bits: int) -> torch.Tensor:
     """LSB-first bit-contiguous pack of flat int ids (< 2**bits) -> uint8 (same
     layout as kv_band._pack_bits). Fields never overlap, so index_add == OR."""
-    if ids.is_cuda and 1 <= bits <= 16:
-        from . import codec_kernels
-        return codec_kernels.pack(ids, bits)
+    # host copies (--kv-host) are unpacked / packed with torch: where the data is, not which hardware this is
+    return (qdev.HW.kv_pack if ids.device.type == qdev.KIND else pack_torch)(ids, bits)
+
+
+def pack_torch(ids: torch.Tensor, bits: int) -> torch.Tensor:
     n = ids.numel()
     pos = torch.arange(n, device=ids.device, dtype=torch.int64) * bits
     byi, sh = pos >> 3, pos & 7
@@ -63,15 +66,16 @@ def _pack_dev(ids: torch.Tensor, bits: int) -> torch.Tensor:
 
 
 def _unpack_dev(packed: torch.Tensor, bits: int, n: int) -> torch.Tensor:
-    if packed.is_cuda and 1 <= bits <= 16:
-        from . import codec_kernels
-        return codec_kernels.unpack(packed, bits, n).to(torch.int64)
+    return (qdev.HW.kv_unpack if packed.device.type == qdev.KIND else unpack_torch)(packed, bits, n)
+
+
+def unpack_torch(packed: torch.Tensor, bits: int, n: int) -> torch.Tensor:
     pad = torch.cat([packed, packed.new_zeros(4)])
     pos = torch.arange(n, device=packed.device, dtype=torch.int64) * bits
     byi, sh = pos >> 3, pos & 7
-    acc = pad[byi].to(torch.int64)
+    acc = pad.take(byi).to(torch.int64)          # take, not pad[byi]: indexing crashes torch on an Intel iGPU
     for j in range(1, (bits + 7) // 8 + 1):
-        acc |= pad[byi + j].to(torch.int64) << (8 * j)
+        acc |= pad.take(byi + j).to(torch.int64) << (8 * j)
     return (acc >> sh) & ((1 << bits) - 1)
 
 
@@ -116,16 +120,14 @@ class BandedKV:
         seq, hd = self.orig_shape
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:          # "cuda" = the current card (pipeline: the layer's)
-            dev = torch.device("cuda", torch.cuda.current_device())
+            dev = torch.device("cuda", qdev.current_device())
         # a segment in host RAM (--kv-host) is read through a temporary device copy: it STAYS on the host
         packed, min_s, tau_s = self.packed, self.min_s, self.tau_s
         if packed.device != dev:
             packed = packed.to(dev, non_blocking=packed.is_pinned())
             min_s, tau_s = min_s.to(dev), tau_s.to(dev)
         if dev.type == "cuda" and 1 <= self.bits <= 16:
-            from . import codec_kernels
-            return codec_kernels.dequant(packed, self.bits, seq * hd, min_s, tau_s,
-                                         hd, dtype).reshape(seq, hd)
+            return qdev.HW.kv_dequant(packed, self.bits, seq * hd, min_s, tau_s, hd, dtype).reshape(seq, hd)
         ids = _unpack_dev(packed, self.bits, seq * hd).reshape(seq, hd)
         return (min_s + ids.to(torch.float32) * tau_s).to(dtype)
 

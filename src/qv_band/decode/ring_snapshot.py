@@ -306,7 +306,7 @@ def build_ring(past, n_seq_tok: int) -> bool:
     instead," not as an error. promote_ring (below) is itself defensive
     per-layer regardless of this return value.
     """
-    from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
+    from qv_band.decode.gdn_recurrent import fused_recurrent_gated_delta_rule
 
     mod = _modern_layers(past)
     if mod is not None:
@@ -404,7 +404,7 @@ def promote_ring(past, n_acc: int) -> bool:
     layers = getattr(past, "layers", []) or []
     mod = _modern_layers(past)
     if mod is not None:
-        from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
+        from qv_band.decode.gdn_recurrent import fused_recurrent_gated_delta_rule
         for layer, ((q, k, v, g, beta, init), win, n_tok) in mod:
             if idx > n_tok:
                 return False

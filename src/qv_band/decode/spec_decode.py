@@ -27,6 +27,7 @@ but never changes the output distribution.
     python -m qv_band.decode.spec_decode "..." --draft 8 --compare
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import argparse
 import contextvars
@@ -35,11 +36,14 @@ import types
 import sys
 import threading
 import time
+from typing import Callable, NamedTuple
 
 import torch
 from transformers import DynamicCache
 
 from qv_band.engine.spec import sample_token, verify_row
+
+FLASH = os.environ.get("QV_ATTN_FLASH", "1") != "0"
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -59,7 +63,7 @@ LLM_PACK_DIR = os.environ.get("QV_BAND_PACK_DIR") or None
 # caller's .set() is only visible within its own call stack, never
 # clobbered by a different thread's concurrent request. Default 0 means
 # "no id set" (a caller outside serve.py, e.g. the CLI __main__ below).
-_REQ_ID: contextvars.ContextVar[int] = contextvars.ContextVar("_REQ_ID", default=0)
+REQ_ID: contextvars.ContextVar[int] = contextvars.ContextVar("_REQ_ID", default=0)
 
 # Chunked prefill (llama.cpp's --ubatch-size / SGLang's chunked_prefill_size):
 # a long prompt is fed through the model PREFILL_CHUNK tokens at a time
@@ -95,7 +99,7 @@ INTERLEAVE_CHUNK = int(os.environ.get("QV_BAND_INTERLEAVE_CHUNK", "1024"))
 HEARTBEAT_INTERVAL_S = float(os.environ.get("QV_BAND_HEARTBEAT_INTERVAL_S", "10.0"))
 
 
-class _IncStreamer:
+class IncStreamer:
     """Incremental detokeniser for stream=True. The naive approach does
     `tok.decode(out_ids)` EVERY step and prints the new suffix -- O(seq)
     tokenizer work per token, O(seq^2) over a generation, which is why a
@@ -269,10 +273,10 @@ class PrefixCache:
 def _mem_breakdown(past, drafter) -> str:
     """Allocated per GPU and what the long-context state holds (QV_MEM_DEBUG)."""
     GB = 1e9
-    out = [f"cuda:{i} alloc {torch.cuda.memory_allocated(i)/GB:.2f}GB peak {torch.cuda.max_memory_allocated(i)/GB:.2f}GB"
-           for i in range(torch.cuda.device_count())]
-    for i in range(torch.cuda.device_count()):
-        torch.cuda.reset_peak_memory_stats(i)          # peak = since the previous breakdown (one chunk)
+    out = [f"cuda:{i} alloc {qdev.allocated(i)/GB:.2f}GB peak {qdev.peak(i)/GB:.2f}GB"
+           for i in range(qdev.device_count())]
+    for i in range(qdev.device_count()):
+        qdev.reset_peak(i)          # peak = since the previous breakdown (one chunk)
     packed = packed_gpu = meta_gpu = fused = resid = 0
     for L in getattr(past, "layers", None) or []:
         for segs in (getattr(L, "_banded_k", None) or []) + (getattr(L, "_banded_v", None) or []):
@@ -296,14 +300,14 @@ def _mem_breakdown(past, drafter) -> str:
     out.append(f"kv packed {packed/GB:.2f}GB (gpu {packed_gpu/GB:.2f} meta-gpu {meta_gpu/GB:.3f}) fused-ids {fused/GB:.2f}GB resid {resid/GB:.2f}GB "
                f"draft-kv {draft/GB:.2f}GB")
     if os.environ.get("QV_MEM_DEBUG") in ("2", "3"):  # largest live tensor groups on the main card
-        out.append(_mem_groups())
+        out.append(mem_groups())
     return "  ".join(out)
 
 
 _MEM_SEEN: set | None = None
 
 
-def _mem_groups() -> str:
+def mem_groups() -> str:
     """QV_MEM_DEBUG=2: the largest live CUDA tensor groups. =3: only storages new since the previous call
     (the first call, made when the server is ready, sets the baseline)."""
     global _MEM_SEEN
@@ -838,25 +842,21 @@ def _pipe_prefill(model, past):
     if os.environ.get("QV_PIPE_PREFILL", "1") == "0":
         return None
     pl = getattr(model, "_qv_placement", None)
-    # the overlapped prefill has two stages: exactly two distinct cards (N-stage: unified_scheduler.md 4.3)
-    if pl is None or len(pl.devices) != 2 or pl.devices[0] == pl.devices[1] or past is None:
+    if pl is None or len(pl.devices) < 2 or len(set(pl.devices)) != len(pl.devices) or past is None:
         return None
-    split = pl.bounds[0]
     from qv_band.kv import banded_cache
     from qv_band.kv.fused_attn import _cuda_ext
     if not banded_cache.FUSED_ENABLED or not isinstance(past, banded_cache.BandedKVCache):
         return None
-    if _cuda_ext(torch.cuda.current_device()) is None:
+    if _cuda_ext(qdev.current_device()) is None:
         return None
     key = id(model)
     if key not in _PIPE:
         from qv_band.decode.pipe_prefill import PipePrefill
-        try:
-            _PIPE[key] = PipePrefill(model, split)
-            print(f"[pipe-prefill] two-card overlapped prefill, split at layer {split}", flush=True)
-        except Exception as e:                         # noqa: BLE001
-            print(f"[pipe-prefill] off: {e!r}", flush=True)
-            _PIPE[key] = None
+        # an error ends the request; it never becomes a slower prefill
+        _PIPE[key] = PipePrefill(model, pl.devices, pl.bounds)
+        print(f"[pipe-prefill] overlapped prefill on {len(pl.devices)} cards, split at layer "
+              + ", ".join(map(str, pl.bounds)), flush=True)
     return _PIPE[key]
 
 
@@ -1017,6 +1017,30 @@ def _restore_recurrent_state(past, snaps) -> None:
         for i, t in rs_snap.items():
             if t is not None and rs is not None and rs.get(i) is not None:
                 rs[i].copy_(t)
+
+
+_LIVE_TLS = threading.local()                  # a slot group forward's rows (_live)
+SLOT_GROUPS = int(os.environ["QV_SLOT_GROUPS"]) if os.environ.get("QV_SLOT_GROUPS") else None
+
+
+def _merge_groups(outs, groups, n_rows):
+    """One result from the results of slot groups: each row from its own group, right-aligned (the real tokens are the
+    last positions of a row; the padding in front is never read)."""
+    def merge(parts):
+        ref = next((t for t in parts if t is not None), None)
+        if ref is None:
+            return None
+        width = max(t.shape[1] for t in parts if t is not None)
+        out = ref.new_zeros((n_rows, width) + tuple(ref.shape[2:]))
+        for t, rows in zip(parts, groups):
+            if t is not None and rows:
+                idx = torch.tensor(rows, device=t.device)
+                out[idx, width - t.shape[1]:] = t[idx]
+        return out
+    first = next(o for o in outs if o is not None)
+    return _ResultWithHidden(merge([o.logits for o in outs]), first.past_key_values,
+                             merge([o.last_hidden_state for o in outs]),
+                             merge([getattr(o, "layer_features", None) for o in outs]))
 
 
 class _ResultWithHidden:
@@ -1243,29 +1267,29 @@ def _install_decode_graphs(model, layer_graphs: bool) -> None:
     """Dense models, opt-in QVB8_MLP_GRAPH=1 (the V100 launchers): replay each MLP as a CUDA graph at decode
     (moe_graph.install_mlp_graphs) and each linear-attention layer's input projections as one graph (proj_graph).
     layer_graphs: also each whole linear-attention decoder layer as ONE graph at verify (layer_graph) -- the
-    one-request path only; the scheduler's packed steps re-split a row per slot inside that layer. Once per model
-    (the layer graphs once more when a later caller asks for them); an optimisation only."""
+    one-request path only; the scheduler's packed steps re-split a row per slot inside that layer. Each kind once per
+    model. A step counts only when it worked: one that fails ends the request, and the next request tries it again.
+    The installers skip what they have already wrapped."""
     done = model.__dict__.setdefault("_qv_decode_graphs", set())
-    try:
-        if "mlp" not in done:
-            done.add("mlp")
-            from qv_band.formats.qvb8.moe_graph import install_mlp_graphs
-            _n = install_mlp_graphs(model)
-            if _n:
-                print(f"[mlp-graph] {_n} MLPs replay as CUDA graphs at decode", flush=True)
-                from qv_band.decode.proj_graph import install as _install_proj
-                _np = _install_proj(model)
-                if _np:
-                    print(f"[proj-graph] {_np} projection groups replay as CUDA graphs at decode", flush=True)
-                done.add("on")
-        if layer_graphs and "on" in done and "layer" not in done:
-            done.add("layer")
-            from qv_band.decode.layer_graph import install as _install_layers
-            _nl = _install_layers(model)
-            if _nl:
-                print(f"[layer-graph] {_nl} linear-attention layers replay as CUDA graphs at verify", flush=True)
-    except Exception as _e:                       # noqa: BLE001 - optional accelerator
-        print(f"[mlp-graph] not installed: {_e!r}", flush=True)
+    if "mlp" not in done:
+        from qv_band.formats.qvb8.moe_graph import install_mlp_graphs
+        n = install_mlp_graphs(model)
+        if n:
+            print(f"[mlp-graph] {n} MLPs replay as CUDA graphs at decode", flush=True)
+            done.add("on")
+        done.add("mlp")
+    if "on" in done and "proj" not in done:
+        from qv_band.decode.proj_graph import install as install_proj
+        n = install_proj(model)
+        if n:
+            print(f"[proj-graph] {n} projection groups replay as CUDA graphs at decode", flush=True)
+        done.add("proj")
+    if layer_graphs and "on" in done and "layer" not in done:
+        from qv_band.decode.layer_graph import install as install_layers
+        n = install_layers(model)
+        if n:
+            print(f"[layer-graph] {n} linear-attention layers replay as CUDA graphs at verify", flush=True)
+        done.add("layer")
 
 @torch.no_grad()
 def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
@@ -1511,17 +1535,8 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
         # Fused qvb8 decode attention (kv/fused_attn.py): attends the packed ids
         # directly instead of rebuilding the whole history every layer and step.
         # QV_FUSED_ATTN=0 keeps the dense reconstruction instead.
-        try:
-            from qv_band.kv.fused_attn import install as _install_fused
-            _install_fused(model)
-        except Exception as _e:                       # noqa: BLE001 - optional accelerator
-            print(f"[fused-attn] not installed: {_e!r}", flush=True)
-
-    try:                                  # sm_70: WMMA Gated DeltaNet prefill kernels
-        from qv_band.kv.gdn_volta import install as _install_gdn
-        _install_gdn()
-    except Exception as _e:                       # noqa: BLE001 - optional accelerator
-        print(f"[gdn] not installed: {_e!r}", flush=True)
+        from qv_band.kv.fused_attn import install as _install_fused
+        _install_fused(model)
 
     _install_decode_graphs(model, layer_graphs=True)
 
@@ -1585,8 +1600,8 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
             _last_print = _chunk_t0
             _prof = os.environ.get("QV_PROFILE_PREFILL") == "1"
             if _prof:
-                torch.cuda.synchronize()
-                torch.cuda.profiler.start()
+                qdev.synchronize()
+                qdev.profiler_start()
             _bounds = list(range(0, n_prefill, _prefill_chunk))
             if _anchor_at is not None and _anchor_at not in _bounds:
                 _bounds = sorted(_bounds + [_anchor_at])
@@ -1612,7 +1627,7 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
                     # stream generation swap sys.stdout for a shim that treats
                     # every write() as generated model text.
                     _chunk_done = _done - _reused_len   # this prefill's own progress
-                    print(f"[prefill] req #{_REQ_ID.get()} "
+                    print(f"[prefill] req #{REQ_ID.get()} "
                           f"(thread={threading.current_thread().name}) "
                           f"{_chunk_done}/{n_prefill} tok "
                           f"({100*_chunk_done/n_prefill:.0f}%) in "
@@ -1631,7 +1646,7 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
                 c0, c1 = _chunks[ci]
                 is_last = c1 >= n_prefill
                 if _pp is not None and not is_last and _fused_ready(past):
-                    # Two-card overlapped run (pipe_prefill.py): every chunk up to
+                    # Overlapped run on the cards (pipe_prefill.py): every chunk up to
                     # the last one or the prompt anchor, whichever comes first.
                     run, j = [], ci
                     while j < len(_chunks) and _chunks[j][1] < n_prefill:
@@ -1651,7 +1666,7 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
                 _pq = None
                 if _PROFILE_PREFILL[0] > 0 and ci % 4 == 0:      # QV_BAND_PROFILE_PREFILL=N: every 4th chunk, N times
                     _PROFILE_PREFILL[0] -= 1
-                    torch.cuda.synchronize()
+                    qdev.synchronize()
                     _pq = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                                              torch.profiler.ProfilerActivity.CUDA],
                                                  record_shapes=True)
@@ -1667,7 +1682,7 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
                         _pq.__exit__(None, None, None)
                     raise
                 if _pq is not None:
-                    torch.cuda.synchronize()
+                    qdev.synchronize()
                     _pq.__exit__(None, None, None)
                     print(f"[profile-prefill] chunk {c1 - c0} tok at {c0}: "
                           f"{(time.perf_counter() - _pq_t) * 1e3:.0f} ms\n"
@@ -1681,8 +1696,8 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
                     _prefill_aborted = True
                     break
             if _prof:
-                torch.cuda.synchronize()
-                torch.cuda.profiler.stop()
+                qdev.synchronize()
+                qdev.profiler_stop()
             if not _prefill_aborted:
                 # The last chunk deliberately skips the throttled print
                 # above (is_last is always excluded there, since decode
@@ -1694,7 +1709,7 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
                 # loop is done removes that ambiguity for free.
                 _now = time.time()
                 _chunk_done = _done - _reused_len
-                print(f"[prefill] req #{_REQ_ID.get()} "
+                print(f"[prefill] req #{REQ_ID.get()} "
                       f"(thread={threading.current_thread().name}) "
                       f"{_chunk_done}/{n_prefill} tok (100%) in "
                       f"{_now - _chunk_t0:.1f}s "
@@ -1707,8 +1722,8 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
         # local memory. Only after a chunked prefill: a short prompt leaves
         # nothing worth returning, and an unconditional empty_cache per
         # request costs a device sync plus re-allocation every time.
-        if n_prefill > _prefill_chunk and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if n_prefill > _prefill_chunk and qdev.is_available():
+            qdev.empty_cache()
         if _prefill_aborted:
             # Stopped partway through a chunked prefill (disconnect / VRAM
             # ceiling) -- generation never started, so there is nothing to
@@ -1763,7 +1778,7 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
         # tok.decode(out_ids) that made a long reply slow down as it grew.
         # Created ONCE here (this block is the one-time prefill/first-token
         # path, not the decode loop below).
-        _streamer = _IncStreamer(tok) if stream else None
+        _streamer = IncStreamer(tok) if stream else None
         if _streamer is not None:
             piece = _streamer.feed([nxt])
             if piece:
@@ -1774,7 +1789,7 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
         _dp = None                    # QV_BAND_PROFILE_STEPS=N: profile N whole decode iterations of this loop
         while len(out_ids) < max_new and out_ids[-1] != eos:
             if _dp is not None:
-                torch.cuda.synchronize()
+                qdev.synchronize()
                 _dp.__exit__(None, None, None)
                 if os.environ.get("QV_BAND_PROFILE_TRACE"):
                     _dp.export_chrome_trace(os.environ["QV_BAND_PROFILE_TRACE"] + f".{st.steps}.json")
@@ -1785,7 +1800,7 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
                 _dp = None
             if _PROFILE_STEPS[0] > 0 and st.steps >= 3:
                 _PROFILE_STEPS[0] -= 1
-                torch.cuda.synchronize()
+                qdev.synchronize()
                 _dp = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                                          torch.profiler.ProfilerActivity.CUDA],
                                              with_stack=bool(os.environ.get("QV_BAND_PROFILE_TRACE")))
@@ -1793,9 +1808,9 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
                 _dp_t = time.perf_counter()
             if _pd:
                 if _pd_step == 5:
-                    torch.cuda.synchronize(); torch.cuda.profiler.start()
+                    qdev.synchronize(); qdev.profiler_start()
                 elif _pd_step == 5 + _pd:
-                    torch.cuda.synchronize(); torch.cuda.profiler.stop()
+                    qdev.synchronize(); qdev.profiler_stop()
                 _pd_step += 1
             st.steps += 1
 
@@ -2000,8 +2015,8 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
                     # the fragmentation.
                     spec_past = None
                     res = None
-                    if torch.cuda.is_available() and st.rebuilds % 64 == 0:
-                        torch.cuda.empty_cache()
+                    if qdev.is_available() and st.rebuilds % 64 == 0:
+                        qdev.empty_cache()
                     # Rebuild with the SAME cache class the run started with -- falling
                     # back to a plain DynamicCache here would silently drop the int8
                     # cache mid-generation and quietly give back the memory saving.
@@ -2227,7 +2242,7 @@ PREFIX_TAIL = 16           # tokens kept out of the checkpoint (see above)
 PREFIX_KEEP = 12           # saved prefixes, most recently used first: a conversation each, plus branch points and the chunk boundaries of long prompts (~150 MB of linear state each)
 
 
-def _bytes_of(obj, seen: set) -> int:
+def bytes_of(obj, seen: set) -> int:
     """Device bytes held by the tensors reachable from `obj` (lists, tuples, dicts and the attributes of
     transformers / qv_band objects), each storage once. Containers are visited once too, so objects
     that refer to each other (cache segments, layers) cannot recurse forever."""
@@ -2243,11 +2258,11 @@ def _bytes_of(obj, seen: set) -> int:
         return 0
     seen.add(("obj", id(obj)))
     if isinstance(obj, dict):
-        return sum(_bytes_of(v, seen) for v in obj.values())
+        return sum(bytes_of(v, seen) for v in obj.values())
     if isinstance(obj, (list, tuple)):
-        return sum(_bytes_of(v, seen) for v in obj)
+        return sum(bytes_of(v, seen) for v in obj)
     if type(obj).__module__.split(".")[0] in ("transformers", "qv_band") and hasattr(obj, "__dict__"):
-        return _bytes_of(list(vars(obj).values()), seen)       # a cache object and its layers
+        return bytes_of(list(vars(obj).values()), seen)       # a cache object and its layers
     return 0
 
 
@@ -2300,7 +2315,7 @@ class PackedState:
     def __init__(self, t, tau):
         import contextlib
         from qv_band.kv.codec import KV_BITS_FLOOR, MAX_BITS, KVCertificateError, band_kv_heads
-        with torch.cuda.device(t.device) if t.is_cuda else contextlib.nullcontext():   # Triton launches on the current card
+        with qdev.device_ctx(t.device) if t.is_cuda else contextlib.nullcontext():   # Triton launches on the current card
             x = t.detach().reshape(-1, t.shape[-2], t.shape[-1])        # (heads, d_k, d_v)
             span = (x.float().amax(1) - x.float().amin(1)).amax(1)      # widest column per head
             raw = set(torch.nonzero(span > 2.0 * tau * ((1 << MAX_BITS) - 1)).flatten().tolist())
@@ -2340,14 +2355,17 @@ class PackedState:
     def decode(self, dev):
         import contextlib
         dev = torch.device(dev)
-        with torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext():
+        with qdev.device_ctx(dev) if dev.type == "cuda" else contextlib.nullcontext():
             return torch.stack([b.to(dev, torch.float32) if torch.is_tensor(b) else b.decode_all_torch(dev, torch.float32)
                                 for b in self.heads]).reshape(self.shape).to(self.dtype)
 
 
+_HOST = torch.device("cpu")
+
+
 def _keep(t):
     """A copy of `t` for the prefix store: on the card, or in pinned host RAM with --prefix-store host."""
-    if PREFIX_STORE_HOST and t.is_cuda:
+    if PREFIX_STORE_HOST and t.device != _HOST:             # on any card (CUDA, XPU, NPU): to host memory
         h = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
         h.copy_(t)
         return h
@@ -2358,8 +2376,8 @@ def _release_cached_blocks() -> None:
     """Give the allocator's cached free blocks back to the card after a request leaves / a prefix is restored. Without
     expandable segments (the V100 launchers) the cache fragments: 27B on one V100, a prefill after a mid-prompt restore
     failed to get 68 MiB with 497 MiB cached but in pieces. Memory housekeeping only: outputs unchanged."""
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if qdev.is_available():
+        qdev.empty_cache()
 
 
 def _tensors_to(obj, where):
@@ -2597,11 +2615,19 @@ def _find_attn_impl_holder(model):
     return None
 
 
-_QV_VARLEN_REGISTERED = False
-
 # Append-in-place dense K/V views for the ragged attention path
 # (BandedKVLayer.ragged_kv_views). "0" restores the rebuild-per-step path.
 _QV_DENSE_VIEWS = os.environ.get("QV_BAND_DENSE_VIEWS", "1")
+
+
+def _take_rows(x, idx):
+    """x[idx], for an index of any shape. The plain form breaks the device on Intel GPUs; index_select works."""
+    return x.index_select(0, idx.reshape(-1)).reshape(*idx.shape, *x.shape[1:])
+
+
+def _put_rows(out, rows, start: int, x) -> None:
+    """out[rows, start:] = x (see _take_rows)."""
+    out[:, start:].index_copy_(0, rows, x.to(out.dtype))
 
 
 def _sdpa_segment(q, k, v, dropout, scaling, window: int | None = None):
@@ -2625,26 +2651,37 @@ def _sdpa_segment(q, k, v, dropout, scaling, window: int | None = None):
 
 
 # Fused qvb8 attention in packed steps (per slot): QV_FUSED_ATTN=0 turns it off here too.
-_QV_FUSED_PACKED = os.environ.get("QV_FUSED_ATTN", "1") != "0"
-_FLASH_OK: dict = {}
+_QV_FUSED_PACKED = os.environ.get("QV_FUSED_ATTN", "1") != "0" and qdev.KIND == "cuda"
 
 
-def _flash_ok(device) -> bool:
-    """flash-attn usable on `device`: a CUDA card of sm_80 or newer with the library installed (V100 = sm_70 has no
-    flash-attn kernels). QV_ATTN_FLASH=0 forces the no-flash path on any card (to test the sm_70 path elsewhere)."""
-    if os.environ.get("QV_ATTN_FLASH", "1") == "0":
-        return False
-    key = str(device)
-    if key not in _FLASH_OK:
-        ok = False
-        if torch.device(device).type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8:
-            try:
-                import flash_attn  # noqa: F401
-                ok = True
-            except ImportError:
-                pass
-        _FLASH_OK[key] = ok
-    return _FLASH_OK[key]
+class _Attention(NamedTuple):
+    """The attention of the engine's steps. _choose_attention() chooses it once."""
+    flash: bool                    # flash-attn, or torch's SDPA
+    segment: Callable              # one request's tokens: (q, k, v, dropout, scale, window=None), heads at dim 2
+    varlen: Callable | None        # several requests in one call (flash-attn only)
+    fused_rows: int | None         # longest query for the fused qvb8 kernel (None: any length)
+
+
+_ATTENTION: _Attention | None = None             # set when the engine's attention is registered
+
+
+def _choose_attention() -> _Attention:
+    """flash-attn, where it is installed and the hardware table lists the card (V100 = sm_70 has no kernels for it), else
+    SDPA. QV_ATTN_FLASH=0: SDPA on any card (to test the sm_70 path elsewhere). An installed flash-attn that cannot be
+    imported stops the start."""
+    import importlib.util
+    why = "QV_ATTN_FLASH=0" if not FLASH else "it has no kernels for this hardware" if not qdev.HW.flash_attention \
+        else "it is not installed" if importlib.util.find_spec("flash_attn") is None else None
+    if why is not None:
+        print(f"[attention] several requests together: torch's SDPA instead of flash-attn ({why})", flush=True)
+        return _Attention(False, _sdpa_segment, None, None)
+    from flash_attn import flash_attn_func, flash_attn_varlen_func
+
+    def segment(q, k, v, dropout, scale, window=None):
+        sliding = {} if window is None else {"window_size": (window - 1, window - 1)}
+        return flash_attn_func(q, k, v, dropout_p=dropout, softmax_scale=scale, causal=True, **sliding)
+    print("[attention] several requests together: flash-attn", flush=True)
+    return _Attention(True, segment, flash_attn_varlen_func, qdev.HW.fused_max_query)
 
 
 def _qv_packed_attention(layer, query, segs, dropout, scaling):
@@ -2662,23 +2699,18 @@ def _qv_packed_attention(layer, query, segs, dropout, scaling):
         same causal + window mask."""
     out = query.new_empty((1, query.shape[2], query.shape[1], query.shape[3]))
     scale = scaling if scaling is not None else query.shape[-1] ** -0.5
-    flash = _flash_ok(query.device)
+    attend = _ATTENTION.segment
     win = getattr(layer, "window", None)
     if win is not None:
         for bi, off, n in segs:
             q_i = query[:, :, off:off + n].transpose(1, 2)
             k_i, v_i = layer.window_kv_slot(bi, win - 1 + n, query.dtype, query.device)
-            if flash:
-                from flash_attn import flash_attn_func
-                o_i = flash_attn_func(q_i, k_i.transpose(1, 2), v_i.transpose(1, 2), dropout_p=dropout,
-                                      softmax_scale=scale, causal=True, window_size=(win - 1, win - 1))
-            else:
-                o_i = _sdpa_segment(q_i, k_i.transpose(1, 2), v_i.transpose(1, 2), dropout, scale, window=win)
+            o_i = attend(q_i, k_i.transpose(1, 2), v_i.transpose(1, 2), dropout, scale, window=win)
             out[:, off:off + n] = o_i.to(out.dtype)
         return out, None
-    if _QV_FUSED_PACKED and query.is_cuda:
+    if _QV_FUSED_PACKED:
         from qv_band.kv import banded_cache as _bc, fused_attn as _fa
-        mq = _bc._fused_max_q(query.device) if flash else None
+        mq = _ATTENTION.fused_rows
         rest = []
         for bi, off, n in segs:
             fk = None
@@ -2705,12 +2737,7 @@ def _qv_packed_attention(layer, query, segs, dropout, scaling):
             if per_k is None:
                 per_k, per_v = layer.reconstruct_per_slot(query.dtype)
             k_i, v_i = per_k[bi].transpose(1, 2), per_v[bi].transpose(1, 2)
-        if flash:
-            from flash_attn import flash_attn_func
-            o_i = flash_attn_func(q_i, k_i, v_i, dropout_p=dropout, softmax_scale=scale, causal=True)
-        else:
-            o_i = _sdpa_segment(q_i, k_i, v_i, dropout, scale)
-        out[:, off:off + n] = o_i.to(out.dtype)
+        out[:, off:off + n] = attend(q_i, k_i, v_i, dropout, scale).to(out.dtype)
     return out, None
 
 
@@ -2763,12 +2790,7 @@ def _qv_varlen_attention_forward(module, query, key, value, attention_mask,
         decoder layer's own reshape/o_proj downstream still expects that
         shape -- only the attention math itself is ragged.
     """
-    try:
-        from flash_attn import flash_attn_varlen_func
-    except ImportError:
-        flash_attn_varlen_func = None   # per-segment SDPA fallback below
-    if flash_attn_varlen_func is not None and query.is_cuda and torch.cuda.get_device_capability(query.device)[0] < 8:
-        flash_attn_varlen_func = None   # imports fine but "only supports Ampere or newer" (V100): SDPA per segment
+    attend, varlen = _ATTENTION.segment, _ATTENTION.varlen
     from qv_band.kv.banded_cache import BandedKVLayer
 
     # past_key_values is a named parameter of Qwen3_5Attention.forward,
@@ -2812,13 +2834,10 @@ def _qv_varlen_attention_forward(module, query, key, value, attention_mask,
         return _qv_packed_attention(layer, query, segs, dropout, scaling)
 
     # Sliding-window layer (BandedKVLayer.window, e.g. Ripple's local layers; Qwen has none): each slot attends
-    # only its last window keys, so decode just that tail (O(window), not O(context)) and let flash-attn apply
+    # only its last window keys, so decode just that tail (O(window), not O(context)) and let the kernel apply
     # the window with bottom-right causal alignment -- the same rule as the model's own window mask.
     win = getattr(layer, "window", None)
     if win is not None:
-        if flash_attn_varlen_func is None:
-            raise RuntimeError("qv_varlen: a sliding-window layer needs flash-attn (window_size)")
-        from flash_attn import flash_attn_func
         batch, num_heads, seq_max, head_dim = query.shape
         real = (_ctx.real_lens if _ctx is not None else None) or [seq_max] * batch
         out = query.new_zeros((batch, seq_max, num_heads, head_dim))
@@ -2828,8 +2847,7 @@ def _qv_varlen_attention_forward(module, query, key, value, attention_mask,
                 continue
             k_i, v_i = layer.window_kv_slot(bi, win - 1 + rl, query.dtype, query.device)
             q_i = query[bi:bi + 1, :, seq_max - rl:, :].transpose(1, 2)
-            o_i = flash_attn_func(q_i, k_i.transpose(1, 2), v_i.transpose(1, 2), dropout_p=dropout,
-                                  softmax_scale=scaling, causal=True, window_size=(win - 1, win - 1))
+            o_i = attend(q_i, k_i.transpose(1, 2), v_i.transpose(1, 2), dropout, scaling, window=win)
             out[bi:bi + 1, seq_max - rl:] = o_i.to(out.dtype)
         return out, None
 
@@ -2851,13 +2869,7 @@ def _qv_varlen_attention_forward(module, query, key, value, attention_mask,
                 # (1, rl_q, heads, head_dim): real content is the LAST rl_q
                 # columns (left-padding convention).
                 q_i = query[bi:bi + 1, :, seq_max - rl_q:, :].transpose(1, 2)
-                if flash_attn_varlen_func is not None:
-                    from flash_attn import flash_attn_func
-                    o_i = flash_attn_func(q_i, k_i, v_i, dropout_p=dropout,
-                                          softmax_scale=scaling, causal=True)
-                else:
-                    o_i = _sdpa_segment(q_i, k_i, v_i, dropout, scaling)
-                out[bi:bi + 1, seq_max - rl_q:] = o_i.to(out.dtype)
+                out[bi:bi + 1, seq_max - rl_q:] = attend(q_i, k_i, v_i, dropout, scaling).to(out.dtype)
             return out, None
 
     # Decode this layer's banded store to ragged per-slot K/V for THIS
@@ -2914,23 +2926,20 @@ def _qv_varlen_attention_forward(module, query, key, value, attention_mask,
     n_packed = len(packed_rows)
     max_seqlen_q = max(cu_q[i + 1] - cu_q[i] for i in range(n_packed))
     max_seqlen_k = max(cu_k[i + 1] - cu_k[i] for i in range(n_packed))
-    if flash_attn_varlen_func is not None:
-        attn_flat = flash_attn_varlen_func(
+    if varlen is not None:
+        attn_flat = varlen(
             q_flat, k_flat, v_flat, cu_seqlens_q, cu_seqlens_k,
             max_seqlen_q, max_seqlen_k,
             dropout_p=dropout, softmax_scale=scaling, causal=True)
     else:
-        # flash-attn not installed (e.g. aarch64/sm_121): run SDPA per
-        # segment. Causal mask is bottom-right aligned like flash-attn's:
-        # query i of an lq-long segment sees keys j <= lk - lq + i.
-        segs = []
-        for j in range(n_packed):
-            segs.append(_sdpa_segment(
-                q_flat[cu_q[j]:cu_q[j + 1]].unsqueeze(0),
-                k_flat[cu_k[j]:cu_k[j + 1]].unsqueeze(0),
-                v_flat[cu_k[j]:cu_k[j + 1]].unsqueeze(0),
-                dropout, scaling)[0])
-        attn_flat = torch.cat(segs, dim=0)
+        # One segment after another. The causal mask is bottom-right aligned
+        # like flash-attn's: query i of an lq-long segment sees keys
+        # j <= lk - lq + i.
+        attn_flat = torch.cat([attend(
+            q_flat[cu_q[j]:cu_q[j + 1]].unsqueeze(0),
+            k_flat[cu_k[j]:cu_k[j + 1]].unsqueeze(0),
+            v_flat[cu_k[j]:cu_k[j + 1]].unsqueeze(0),
+            dropout, scaling)[0] for j in range(n_packed)], dim=0)
     # `packed_rows[j]` is the batch row that packed segment j came from
     # -- rows left out above keep their all-zero output.
     for j, bi in enumerate(packed_rows):
@@ -2990,12 +2999,9 @@ def _install_ring_capture(model) -> bool:
     mod = sys.modules.get(type(lin).__module__)
     orig_chunk = getattr(mod, "torch_chunk_gated_delta_rule", None)
     orig_conv = getattr(mod, "causal_conv1d_fn", None)
-    if orig_chunk is None or orig_conv is None:
-        return False
-    try:
-        from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
-    except Exception:
-        return False
+    if orig_chunk is None or orig_conv is None or not qdev.HW.gdn_recurrence:
+        return False                              # without its kernel, the kept tokens are computed again
+    from qv_band.decode.gdn_recurrent import fused_recurrent_gated_delta_rule
 
     def chunk(query, key, value, g=None, beta=None, initial_state=None, **kw):
         ctx = _ring_ctx_get()
@@ -3122,8 +3128,8 @@ def _run_linear_attn_per_slot(module, hidden_states, cache_params, real_lens,
         idx = torch.tensor(rows, device=hidden_states.device)
         hs_i = hidden_states.index_select(0, idx)[:, seq_max - rl:, :]
         if layer is None:
-            out[idx, seq_max - rl:, :] = orig_forward(
-                hidden_states=hs_i, cache_params=None, attention_mask=None, **kwargs)
+            _put_rows(out, idx, seq_max - rl, orig_forward(
+                hidden_states=hs_i, cache_params=None, attention_mask=None, **kwargs))
             continue
         rows_l = rows
         # Swap this group's rows of conv/recurrent state in as a
@@ -3154,9 +3160,9 @@ def _run_linear_attn_per_slot(module, hidden_states, cache_params, real_lens,
         if isinstance(hps, dict) and cold is not None:
             hps[0] = not cold
         try:
-            out[idx, seq_max - rl:, :] = _ring_call(
+            _put_rows(out, idx, seq_max - rl, _ring_call(
                 orig_forward, module, cache_params, rows_l, rl,
-                hidden_states=hs_i, attention_mask=None, **kwargs)
+                hidden_states=hs_i, attention_mask=None, **kwargs))
         finally:
             if cs_full is not None:
                 cs_full.index_copy_(0, idx, layer.conv_states[0])
@@ -3218,8 +3224,8 @@ def _run_mamba_per_slot(module, hidden_states, cache_params, real_lens,
         idx = torch.tensor(rows, device=hidden_states.device)
         hs_i = hidden_states.index_select(0, idx)[:, seq_max - rl:, :]
         if layer is None:
-            out[idx, seq_max - rl:, :] = orig_forward(
-                hs_i, cache_params=None, attention_mask=None, **kwargs)
+            _put_rows(out, idx, seq_max - rl, orig_forward(
+                hs_i, cache_params=None, attention_mask=None, **kwargs))
             continue
         cs_full = layer.conv_states[0]
         rs_full = layer.recurrent_states[0]
@@ -3233,7 +3239,7 @@ def _run_mamba_per_slot(module, hidden_states, cache_params, real_lens,
             rs_full.index_copy_(0, idx, layer.recurrent_states[0])
             layer.conv_states[0] = cs_full
             layer.recurrent_states[0] = rs_full
-        out[idx, seq_max - rl:, :] = out_i
+        _put_rows(out, idx, seq_max - rl, out_i)
     return out
 
 
@@ -3346,12 +3352,14 @@ def _register_qv_varlen_attention() -> None:
     _qv_varlen_attention_forward's own docstring for why building any
     mask at all was the root of every earlier bug this session found.
     """
-    global _QV_VARLEN_REGISTERED
-    if _QV_VARLEN_REGISTERED:
+    global _ATTENTION
+    if _ATTENTION is not None:
         return
     from transformers.modeling_utils import AttentionInterface
+    _ATTENTION = _choose_attention()
     AttentionInterface.register("qv_varlen", _qv_varlen_attention_forward)
-    _QV_VARLEN_REGISTERED = True
+
+
 def _build_varlen_inputs(slots: list, seqs: list[list[int]], hist_lens: list[int],
                          device) -> tuple[torch.Tensor, torch.Tensor]:
     """input_ids + position_ids for one ragged step.
@@ -3404,7 +3412,7 @@ def _ring_plan(past, ring: dict, bi: int):
 
 def _ring_apply(plan, bi: int, t: int) -> None:
     """Rebuild slot `bi`'s state after `t` tokens of the step from a _ring_plan."""
-    from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
+    from qv_band.decode.gdn_recurrent import fused_recurrent_gated_delta_rule
     for layer, (e, r) in plan:
         q, k, v, g, beta, init = e["scan"]
         K = layer.conv_states[0].shape[-1]
@@ -3518,6 +3526,9 @@ class ContinuousBatchEngine:
             for _st in self._stages:
                 _st.reset(kv_tau or KV_DEFAULT_TAU, int8_residual_length)
         self.slots: list[_BatchSlot | None] = []
+        # True after add_request() failed half way: a part of the slot is in the cache (of some layers or stages), so
+        # the engine must be built again before its next step
+        self.half_added = False
         self._pending_prompts: dict[int, torch.Tensor] = {}   # bi -> prompt ids, this-step admits
         self._prefix_store: list[dict] = []        # saved prompt prefixes, most recently used first
         # set by the server: () -> set of req_ids whose client is gone; a chunked prefill stops between chunks for them
@@ -3553,13 +3564,10 @@ class ContinuousBatchEngine:
         _install_linear_attn_per_slot_hooks(model)
         # MoE models only (returns 0 and changes nothing for a dense model):
         # replay each MoE block as a CUDA graph at decode.
-        try:
-            from qv_band.formats.qvb8.moe_graph import install_moe_graphs, install_lean_norms
-            install_moe_graphs(model)
-            install_lean_norms(model)
-        except Exception as _exc:          # an optimisation only: serve without it, but say so
-            print(f"[engine] MoE CUDA-graph install skipped: {type(_exc).__name__}: {_exc}",
-                  flush=True)
+        from qv_band.formats.qvb8.moe_graph import install_moe_graphs, install_lean_norms
+        if n := install_moe_graphs(model):
+            print(f"[moe-graph] {n} expert blocks replay as CUDA graphs at decode", flush=True)
+        install_lean_norms(model)
         self._ring_ok = RING_ENABLED and _install_ring_capture(model)
         self._qv_text_config = _find_attn_impl_holder(model)
         self._qv_orig_attn_impl = getattr(self._qv_text_config, "_attn_implementation", None) \
@@ -3573,6 +3581,45 @@ class ContinuousBatchEngine:
         """
         self._forward_ragged(seqs, hist_lens, want_hidden=False,
                              _logits=False)
+    def _forward_grouped(self, seqs, hist_lens, want_hidden, keep=None, keep_hidden=None, capture_layers=None):
+        """A step's forward in slot groups (stage gate, decode/stage_gate.py): with S stages (local cards and machines
+        of a remote stage) and several rows that have tokens, the rows are cut into min(S, rows) groups; each group's
+        forward runs in its own thread holding a ticket, and every stage takes the groups strictly in order. Group 2
+        computes on stage 1 while group 1 is on stage 2, so every stage works instead of waiting. Each row's tokens,
+        KV and state are its own, so the result is that of one forward, up to the kernels that change with the number
+        of rows (the known batch effect). One stage, one row, or QV_SLOT_GROUPS unset: one forward, as before."""
+        gate = getattr(self.model, "_qv_stage_gate", None)
+        rows = [r for r, sq in enumerate(seqs) if sq]
+        n = min(gate.parallel if gate is not None else 1, len(rows), SLOT_GROUPS or 1)
+        if n < 2:
+            return self._forward_ragged(seqs, hist_lens, want_hidden, keep=keep, keep_hidden=keep_hidden,
+                                        capture_layers=capture_layers)
+        from concurrent.futures import ThreadPoolExecutor
+        from qv_band.decode import stage_gate as _sg
+        groups = [rows[k * len(rows) // n:(k + 1) * len(rows) // n] for k in range(n)]
+        base = gate.new_run(n)
+        failed = []
+
+        @torch.no_grad()
+        def run(k):
+            mine = set(groups[k])
+            part = [sq if r in mine else [] for r, sq in enumerate(seqs)]
+            with qdev.device_ctx(self._device), _sg.as_ticket(base + k):
+                if failed:
+                    gate.release(base + k)
+                    return None
+                try:
+                    return self._forward_ragged(part, hist_lens, want_hidden, keep=keep, keep_hidden=keep_hidden,
+                                                capture_layers=capture_layers)
+                except BaseException as e:
+                    failed.append(e)
+                    gate.release(base + k)
+                    raise
+        with ThreadPoolExecutor(max_workers=n, thread_name_prefix="slot-group") as pool:
+            futs = [pool.submit(run, k) for k in range(n)]
+            outs = [f.result() for f in futs]                 # re-raises a group's error
+        return _merge_groups(outs, groups, len(seqs))
+
     def _forward_ragged(self, seqs: list[list[int]], hist_lens: list[int],
                         want_hidden: bool, _logits: bool = True,
                         keep: int | None = None,
@@ -3702,8 +3749,8 @@ class ContinuousBatchEngine:
             self._packed = p = (self.past, ok)
             print(f"[engine] packed steps (no padding, prefill interleaved with decode): "
                   f"{'ON' if ok else 'off (MoE / Mamba / unwrapped linear attention)'}"
-                  f"{' -- attention: flash-attn + fused qvb8' if ok and _flash_ok(self._device) else ''}"
-                  f"{' -- attention: fused qvb8 for every length + SDPA (no flash-attn)' if ok and not _flash_ok(self._device) else ''}",
+                  f"{' -- attention: flash-attn + fused qvb8' if ok and _ATTENTION.flash else ''}"
+                  f"{' -- attention: fused qvb8 for every length + SDPA (no flash-attn)' if ok and not _ATTENTION.flash else ''}",
                   file=sys.__stdout__, flush=True)
         return p[1]
 
@@ -3750,15 +3797,15 @@ class ContinuousBatchEngine:
             idx[r_of[bi], width - n:] = torch.arange(off, off + n)
         idx = idx.to(dev)
         nk = width if keep is None else min(keep, width)
-        logits = self.model.lm_head(out.last_hidden_state[0][idx[:, -nk:]])
+        logits = self.model.lm_head(_take_rows(out.last_hidden_state[0], idx[:, -nk:]))
         hidden = None
         if want_hidden:
             hsrc = pre_norm[0] if pre_norm[0] is not None else out.last_hidden_state
             nh = width if keep is None else min(max(keep, keep_hidden or 0), width)
-            hidden = hsrc[0][idx[:, -nh:]]
+            hidden = _take_rows(hsrc[0], idx[:, -nh:])
         feats = None
         if capture_layers:
-            feats = torch.cat([layer_out[li] for li in capture_layers], dim=-1)[0][idx]
+            feats = _take_rows(torch.cat([layer_out[li] for li in capture_layers], dim=-1)[0], idx)
         return _ResultWithHidden(logits, self.past, hidden, feats)
 
     def _prefill_rounds_overlapped(self, gate, live, rows, work, heads, cuts, ch, done, totals, t0) -> bool:
@@ -3804,10 +3851,15 @@ class ContinuousBatchEngine:
             plan.append((seqs, hl, saves, dict(d), dict(hist), grid))
         L = len(self.past.layers)
         base = gate.new_run(len(plan))
-        snaps = {}
+        snaps, sids = {}, {}
+        remote_at = {st.a: st for st in self._stages}
 
         def snap(c, s, bis, grid):                   # inside gate.leave(s, base + c): this card's layers after round c
             lo, hi = gate.stage_layers[s]
+            st = remote_at.get(lo)
+            if st is not None:                       # a remote stage: its own export, sent before round c + 1 reaches it
+                for bi in bis:                       # queued: goes out with round c + 1, before its work
+                    sids[c][bi][st] = st.export_later(bi)
             for bi in set(bis) | grid:
                 packed = self._grid_round(bi, range(lo, hi)) if bi in grid else {}
                 if bi not in bis:
@@ -3819,6 +3871,7 @@ class ContinuousBatchEngine:
         for c, (_, _, saves, _, _, grid) in enumerate(plan):
             if saves or grid:
                 snaps[c] = {bi: [None] * L for bi in saves}
+                sids[c] = {bi: {} for bi in saves}
                 for s in range(gate.n):
                     gate.on_leave[(s, base + c)] = functools.partial(snap, c, s, saves, grid)
         failed = []
@@ -3826,7 +3879,7 @@ class ContinuousBatchEngine:
         @torch.no_grad()                             # grad mode is per thread
         def run(c):
             seqs, hl, _, _, _, _ = plan[c]
-            with torch.cuda.device(self._device), _sg.as_ticket(base + c):
+            with qdev.device_ctx(self._device), _sg.as_ticket(base + c):
                 if failed:
                     gate.release(base + c)
                     return None
@@ -3862,9 +3915,20 @@ class ContinuousBatchEngine:
                 for bi in saves:
                     state = snaps[c][bi]
                     if all(e is not None and e is not _UNSUPPORTED for e in state):
+                        if self._stages:             # as _export_state: the local layers and each stage's id
+                            from qv_band.decode.remote_stage import StagedState
+                            got = sids[c][bi]
+                            if any(got.get(st) is None for st in self._stages):
+                                for st, sid in got.items():          # a stage could not export: free the others' parts
+                                    if sid is not None:
+                                        st.queue("free", sid)
+                                continue
+                            state = StagedState(state)
+                            state.remote = tuple((st, got[st]) for st in self._stages)
                         slot[bi]._ckpt_at = hc[bi]
                         self._save_prefix(bi, slot[bi], branch=True, state=state, n=hc[bi])
                 snaps.pop(c, None)
+                sids.pop(c, None)
                 done.update(dc)
                 completed += 1
                 now = time.time()
@@ -4001,7 +4065,7 @@ class ContinuousBatchEngine:
                     _pp.__exit__(None, None, None)
                 raise
             if _pp is not None:
-                torch.cuda.synchronize()
+                qdev.synchronize()
                 _pp.__exit__(None, None, None)
                 print(f"[profile-prefill] chunk {sum(len(x) for x in seqs)} tok at hist {max(hist)}: "
                       f"{(time.perf_counter() - _pp_t) * 1e3:.0f} ms\n"
@@ -4114,7 +4178,7 @@ class ContinuousBatchEngine:
         try:
             from qv_band.kv import banded_cache as _bc
             gib = 2.0 ** 30
-            store = _bytes_of([e["state"] for e in self._prefix_store], set()) / gib
+            store = bytes_of([e["state"] for e in self._prefix_store], set()) / gib
             if self._shared is not None:
                 st = self._shared.stats()
                 store, self._prefix_store_n = st["used_bytes"] / gib, st["entries"]
@@ -4122,11 +4186,11 @@ class ContinuousBatchEngine:
             cards = sorted({torch.device(d).index for d in pl.devices}) if pl is not None else None
             if cards and len(cards) > 1:              # pipeline placement: every card, not just the current one
                 vram = ", vram " + " ".join(
-                    f"cuda:{c} {torch.cuda.memory_allocated(c) / gib:.1f}/{torch.cuda.memory_reserved(c) / gib:.1f}G"
+                    f"cuda:{c} {qdev.allocated(c) / gib:.1f}/{qdev.reserved(c) / gib:.1f}G"
                     for c in cards) + " alloc/reserved "
             else:
-                vram = (f", vram {torch.cuda.memory_allocated() / gib:.1f}G alloc "
-                        f"{torch.cuda.memory_reserved() / gib:.1f}G reserved ")
+                vram = (f", vram {qdev.allocated() / gib:.1f}G alloc "
+                        f"{qdev.reserved() / gib:.1f}G reserved ")
             mem = (vram +
                    f"(dense kv views {_bc._GLOBAL_SM_BYTES / gib:.2f}G joined {_bc._GLOBAL_JOINED_BYTES / gib:.2f}G "
                    f"prefix store {store:.2f}G x{getattr(self, '_prefix_store_n', None) or len(self._prefix_store)}"
@@ -4162,6 +4226,9 @@ class ContinuousBatchEngine:
     def _live(self) -> list[tuple[int, "_BatchSlot"]]:
         """(slot_index, slot) for every occupied slot, in slot order --
         the row order every ragged tensor in this class uses."""
+        snap = getattr(_LIVE_TLS, "live", None)       # a slot group's forward: the rows it was prepared with
+        if snap is not None:
+            return snap
         return [(i, s) for i, s in enumerate(self.slots) if s is not None]
     def _slot_len(self, bi: int) -> int:
         """Slot `bi`'s committed token count, read from the cache itself
@@ -4225,6 +4292,7 @@ class ContinuousBatchEngine:
         head_dim = getattr(cfg, "head_dim", None) or (cfg.hidden_size // cfg.num_attention_heads)
         key_like = torch.zeros(1, heads, 0, head_dim, dtype=self.model.dtype, device=device)
         val_like = key_like
+        self.half_added = True                 # until the slot is complete
         new_bi = self.past.add_slot(key_like, val_like)
         # Grow the linear-attention layers' batch axis to match -- but
         # ONLY once they actually hold state. Their tensors are created
@@ -4263,7 +4331,12 @@ class ContinuousBatchEngine:
         slot.admit_no = self._admit_seq
         self._pending_prompts[bi] = ids
         self._restore_prefix(bi, slot, ids)
+        self.half_added = False
         return bi
+
+    def connected(self) -> bool:
+        """Asked when a request comes and nothing runs. False: a stage was lost; a new engine connects to it again."""
+        return all([st.connected() for st in self._stages])      # a list: every stage is asked
 
     def _restore_prefix(self, bi: int, slot: "_BatchSlot", ids: torch.Tensor) -> None:
         """If a saved prefix is exactly the start of this prompt, load it into the slot and
@@ -4512,6 +4585,124 @@ class ContinuousBatchEngine:
 
     @torch.no_grad()
     def step(self) -> list[tuple[int, list[int]]]:
+        """One decode iteration (see _step_gen). With slot groups (QV_SLOT_GROUPS=N and several stages on different
+        hardware): one group's step per call, its forward left running while the next group prepares (_step_piped)."""
+        gate = getattr(self.model, "_qv_stage_gate", None)
+        if gate is not None and min(gate.parallel, self._groups(gate)) > 1:
+            return self._step_piped(gate)
+        return self._drive(self._step_gen(None))
+
+    def _drive(self, gen):
+        """Run a step generator to its end: its forward (if any) here, now."""
+        try:
+            args = next(gen)
+        except StopIteration as e:
+            return e.value
+        try:
+            res = self._forward_ragged(*args[0], **args[1])
+        except BaseException as e:
+            try:
+                gen.throw(e)
+            except StopIteration as st:
+                return st.value
+            raise
+        try:
+            gen.send(res)
+        except StopIteration as e:
+            return e.value
+        raise RuntimeError("a step generator yielded twice")
+
+    def _step_piped(self, gate) -> list[tuple[int, list[int]]]:
+        """Slot groups without a barrier between steps. The live slots are cut into G groups; each call prepares the
+        next group's step and starts its forward in a thread (holding the next ticket: every stage takes forwards in
+        issue order), then finishes the OLDEST forward in flight once G are in flight. So while group 1 is on the
+        remote machine, group 2 computes here, and so on. Only the forwards run at the same time; preparing and
+        finishing steps stay on this thread. Admissions, prefill and dropping finished slots change the rows: they
+        wait until nothing is in flight (the pipe is drained, and one ordinary step runs)."""
+        from concurrent.futures import ThreadPoolExecutor
+        from qv_band.decode import stage_gate as _sg
+        pipe = self.__dict__.setdefault("_pipe", [])
+        live = self._live()
+        bis = tuple(bi for bi, _ in live)
+        settled = (bis and not getattr(self, "_prefilling", ()) and not self._pending_prompts
+                   and not any(s.just_admitted or s.done for _, s in live) and not self.__dict__.get("_deferred"))
+        n = min(gate.parallel, self._groups(gate), len(bis))
+        if not settled or n < 2 or self.__dict__.get("_pipe_bis") != bis:
+            out = self._drain(pipe)
+            self._pipe_bis, self._pipe_next = bis, 0
+            return out + self._drive(self._step_gen(None))
+        if "_pipe_pool" not in self.__dict__:
+            self._pipe_pool = ThreadPoolExecutor(max_workers=max(2, gate.n), thread_name_prefix="slot-group")
+        groups = [bis[k * len(bis) // n:(k + 1) * len(bis) // n] for k in range(n)]
+        g = self._pipe_next % n
+        self._pipe_next += 1
+        gen = self._step_gen(set(groups[g]))
+        try:
+            args = next(gen)
+        except StopIteration as e:
+            return e.value
+        t = gate.issue()
+        snap = self._live_rows(args)
+
+        @torch.no_grad()
+        def run():
+            _LIVE_TLS.live = snap
+            try:
+                with qdev.device_ctx(self._device), _sg.as_ticket(t):
+                    try:
+                        return self._forward_ragged(*args[0], **args[1])
+                    except BaseException:
+                        gate.release(t)
+                        raise
+            finally:
+                _LIVE_TLS.live = None
+        pipe.append((gen, self._pipe_pool.submit(run)))
+        out = []
+        while len(pipe) >= n:
+            out += self._finish_piped(pipe.pop(0))
+        return out
+
+    @staticmethod
+    def _groups(gate) -> int:
+        """Most slot groups: QV_SLOT_GROUPS, else one per process with its own hardware (1 with local cards only)."""
+        return SLOT_GROUPS if SLOT_GROUPS is not None else getattr(gate, "machines", 1)
+
+    def _live_rows(self, args):
+        return self._live()
+
+    def _finish_piped(self, item):
+        gen, fut = item
+        self.__dict__["_piping"] = True                 # finished slots are dropped when nothing is in flight
+        try:
+            try:
+                res = fut.result()
+            except BaseException as e:
+                try:
+                    gen.throw(e)
+                except StopIteration as st:
+                    return st.value
+                raise
+            try:
+                gen.send(res)
+            except StopIteration as e:
+                return e.value
+            raise RuntimeError("a step generator yielded twice")
+        finally:
+            self.__dict__["_piping"] = False
+
+    def _drain(self, pipe) -> list:
+        """Finish every forward in flight, then drop the slots that finished meanwhile."""
+        out = []
+        while pipe:
+            out += self._finish_piped(pipe.pop(0))
+        for bi in sorted(self.__dict__.pop("_deferred", []), reverse=True):
+            self._drop(bi)
+        if self.past is not None and getattr(self.past, "_ring", None) is not None:
+            self.past._ring = None
+            self.past._ring_rows = None
+        return out
+
+    def _step_gen(self, only):
         """Run ONE decode iteration over every live slot.
         Slots admitted since the last call are prefilled as part of this
         same forward -- that is what makes admission cost one step's
@@ -4526,7 +4717,8 @@ class ContinuousBatchEngine:
         scan runs per-slot at each row's true length, and the KV cache
         commits only each row's real tokens. See _build_varlen_inputs.
         """
-        self._ceiling_stop()
+        if only is None:                # a slot group's step never drops a slot (rows may not change under a forward)
+            self._ceiling_stop()
         live = self._live()
         if not live:
             return []
@@ -4554,7 +4746,8 @@ class ContinuousBatchEngine:
         draft_logits: list[list | None] = []
         admit_rows: set[int] = set()
         # slots still mid-prefill (packed engines: one chunk per step) sit this step out
-        wait_rows = {row for row, (bi, _s) in enumerate(live) if bi in getattr(self, "_prefilling", ())}
+        wait_rows = {row for row, (bi, _s) in enumerate(live) if bi in getattr(self, "_prefilling", ())
+                     or (only is not None and bi not in only)}
         # draft lengths (engine/spec.SpecPlanner): each slot's measured acceptance per position against this engine's
         # measured step cost by rows -- the most tokens per second for the whole step; 0 = a plain step
         cand = [bi for row, (bi, s) in enumerate(live) if row not in wait_rows and not s.just_admitted
@@ -4616,8 +4809,13 @@ class ContinuousBatchEngine:
                     if row not in admit_rows] + [1])
         ring = None
         if self._ring_ok and any(drafts):
-            self.past._ring = ring = {}
-            self.past._ring_rows = {bi for (bi, _s), d in zip(live, drafts) if d}
+            mine = {bi for (bi, _s), d in zip(live, drafts) if d}
+            if only is not None and getattr(self.past, "_ring", None) is not None:
+                ring = self.past._ring                  # another group's forward is in flight: share, keyed by slot
+                self.past._ring_rows = set(self.past._ring_rows or ()) | mine
+            else:
+                self.past._ring = ring = {}
+                self.past._ring_rows = mine
         # A just-admitted row hands its last MTP_CTX_WINDOW prompt positions'
         # hidden states to a context-enabled draft head.
         ctx_rows = [row for row in admit_rows
@@ -4628,19 +4826,19 @@ class ContinuousBatchEngine:
             keep_hidden = min(keep_hidden, MTP_CTX_WINDOW)
         _t_c = time.perf_counter()
         try:
-            res = self._forward_ragged(seqs, hist_lens, self.want_hidden, keep=keep,
-                                       keep_hidden=keep_hidden,
-                                       capture_layers=self.capture)
+            res = yield ((seqs, hist_lens, self.want_hidden),
+                         dict(keep=keep, keep_hidden=keep_hidden, capture_layers=self.capture))
             if _prof is not None:
-                torch.cuda.synchronize()
+                qdev.synchronize()
         finally:
             if _prof is not None:
                 _prof.__exit__(None, None, None)
                 ka = _prof.key_averages()
                 print(ka.table(sort_by="cuda_time_total", row_limit=25), file=sys.__stdout__, flush=True)
                 print(ka.table(sort_by="cpu_time_total", row_limit=20), file=sys.__stdout__, flush=True)
-            self.past._ring = None
-            self.past._ring_rows = None
+            if only is None:
+                self.past._ring = None
+                self.past._ring_rows = None
         widths = [len(sq) for sq in seqs]
         pad_of = [res.logits.shape[1] - w for w in widths]
         # Greedy rows all need argmax over their verify positions; do it once
@@ -4650,7 +4848,7 @@ class ContinuousBatchEngine:
         # without this the GPU's tail of the forward showed up as 'verify' inside the post phase.
         # It costs nothing: _verify would block on the same work a moment later.
         if res.logits.is_cuda:
-            torch.cuda.synchronize()
+            qdev.synchronize()
         greedy_all = None
         if any(s.temperature <= 0 and row not in admit_rows and not s.done
                for row, (_bi, s) in enumerate(live)):
@@ -4786,12 +4984,12 @@ class ContinuousBatchEngine:
                 self._planner.observe(self._planner.pcost, n_prop, _t_b - _t_a)
             self._planner.observe(self._planner.vcost, sum(len(sq) for sq in seqs), time.perf_counter() - _t_b)
         self._tokens_since_progress += sum(len(t) for _, t in emitted)
-        if (admit_rows and torch.cuda.is_available()
-                and torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > 2 ** 30):
+        if (admit_rows and qdev.is_available()
+                and qdev.reserved() - qdev.allocated() > 2 ** 30):
             # A prefill's activations (several GB at --prefill-chunk 12288) stay reserved by the
             # allocator long after they are free; hand them back now that the prompt is in the cache.
             # Only when there is a lot to give back: a tiny prompt would just re-allocate next time.
-            torch.cuda.empty_cache()
+            qdev.empty_cache()
         if not admit_rows:
             ph = self._phase
             ph[0] += _t_b - _t_a; ph[1] += _t_c - _t_b; ph[2] += _t_d - _t_c
@@ -4800,8 +4998,11 @@ class ContinuousBatchEngine:
         self._heartbeat.tick()
         # Highest index first so the earlier ones stay valid as each
         # removal shifts later slots down.
-        for bi in sorted(finished, reverse=True):
-            self._drop(bi)
+        if self.__dict__.get("_piping"):
+            self.__dict__.setdefault("_deferred", []).extend(finished)   # rows may not change under a forward
+        else:
+            for bi in sorted(finished, reverse=True):
+                self._drop(bi)
         return emitted
     def _ceiling_stop(self) -> None:
         """The scheduler's form of the single path's abort-on-VRAM-ceiling. At the --max-memory-gb ceiling the
@@ -4958,7 +5159,8 @@ def main():
     ap.add_argument("--chat", action="store_true")
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--pack-dir")
-    ap.add_argument("--drafter", choices=["n-gram", "mtp", "dspark", "dflash", "none"],
+    from qv_band.decode import drafters as _drafters
+    ap.add_argument("--drafter", choices=[*_drafters.names(), "none"],
                     default="n-gram",
                     help="n-gram = prompt-lookup (no weights, works today); "
                          "mtp = the checkpoint's draft head, one pass per "
@@ -4984,8 +5186,6 @@ def main():
                     help="also run a non-speculative control and report the "
                          "speedup (streams match only at temperature 0)")
     args = ap.parse_args()
-    if args.drafter == "dflash" and not args.draft_model:
-        ap.error("--drafter dflash needs --draft-model")
     text = " ".join(args.prompt).strip()
     if not text:
         ap.error("give some text")
@@ -4994,21 +5194,14 @@ def main():
     bk = "cpu (torch)"
     print(f"backend: {bk}   pack: {pack}   drafter: {args.drafter}")
     model, tok = load_qv_model_cpu(args.model, pack)
-    if args.drafter == "mtp":
-        drafter = build_drafter(model, pack, args.model)
-    elif args.drafter == "dspark":
-        from qv_band.decode.dspark_draft import build_dspark_drafter
-        drafter = build_dspark_drafter(model, pack, args.model)
-    elif args.drafter == "dflash":
-        from qv_band.decode.dflash_draft import build_dflash_drafter
-        drafter = build_dflash_drafter(
-            model, args.draft_model, pack_dir=args.draft_pack,
-            device=str(next(model.parameters()).device))
-    elif args.drafter == "n-gram":
-        from qv_band.decode.ngram_draft import NGramDrafter
-        drafter = NGramDrafter(max_ctx=args.ctx)
-    else:
-        drafter = None
+    drafter = None
+    if args.drafter != "none":                      # the drafter table (qv_band.decode.drafters), as the servers use it
+        from types import SimpleNamespace
+        drafter = _drafters.build(args.drafter,
+                                  SimpleNamespace(model=model, pack=pack, tok=tok, use_cuda=False,
+                                                  device=str(next(model.parameters()).device)),
+                                  SimpleNamespace(draft_model=args.draft_model, max_ctx=args.ctx,
+                                                  draft_pack="pack" if args.draft_pack else "dense"))
     print(f"loaded, RSS {_rss_gb():.1f} GB")
     s = text
     if args.chat:

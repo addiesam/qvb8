@@ -16,6 +16,7 @@ forces algorithm selection and costs real throughput; a run that wants the
 same bytes back on a second run asks for it explicitly.
 """
 from __future__ import annotations
+from qv_band.api import device as qdev
 
 import random
 
@@ -36,8 +37,8 @@ def set_seed(seed: int, deterministic: bool = False) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    if qdev.is_available():
+        qdev.manual_seed_all(seed)
         if deterministic:
             torch.backends.cudnn.deterministic = True
             torch.backends.cudnn.benchmark = False

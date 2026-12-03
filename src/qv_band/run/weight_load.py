@@ -8,7 +8,7 @@ HOW it is loaded is always this:
   * .qvb8r file / QVBandLinearV8R with a file: cut IN PLACE from the rANS stream (formats/qvb8r/cut.py: decoder
     states at the cut, no re-encoding). Any output rows x any input-column range (column start a multiple of 64,
     width a multiple of 128: every kernel's P). Outside that: the re-encode fallback (formats/qvb8r/tp_slice.py).
-  * .qvband / .qvb8 file or QVBandLinearV8: fixed 8-bit ids, a plain slice (formats/qvb8/tp.py).
+  * .qvband / .qvb8 file or QVBandLinearV8: fixed 8-bit ids, a plain slice (formats/qvb8/cut.py).
   rows: [(r0, r1), ...] output rows (column-parallel: q/k/v, FFN up); cols: (c0, c1) input columns (row-parallel:
   o_proj / to_out, FFN down). The bias stays with the caller (a row-parallel bias is added after the all-reduce).
   None for a module type it does not know (the caller keeps its own path, e.g. dense nn.Linear).
@@ -23,6 +23,7 @@ load_parallel(fn, items) runs the loads on QV_LOAD_WORKERS threads (default: min
 cut's CPU walk (GIL released) and the card copies of different linears overlap; results come back in order, so
 the model is assembled exactly as a serial load would."""
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -106,7 +107,7 @@ def _load_weight(src, rows, cols, device, bias):
             raise RuntimeError(f"weight_load: cannot cut {getattr(src, 'path', '?')}: {why}")
         return local
     if hasattr(src, "ids") and hasattr(src, "nbits"):               # QVB8
-        from qv_band.formats.qvb8.tp import slice_cols, slice_rows
+        from qv_band.formats.qvb8.cut import slice_cols, slice_rows
         if cols is not None and rows is not None:
             raise ValueError("weight_load: QVB8 share is rows or columns, not both")
         if cols is not None:
@@ -124,12 +125,12 @@ _WARM = set()
 
 def warm(devices):
     """Build / load the kernel extensions once per card before threads use them (no compile race)."""
-    from qv_band.formats.qvb8r.module import _load_ext
+    ext = qdev.HW.qvb8r_kernels
     for d in devices:
         d = torch.device(d)
         if d.type == "cuda" and d not in _WARM:
-            with torch.cuda.device(d):
-                _load_ext()
+            with qdev.device_ctx(d):
+                ext()
             _WARM.add(d)
 
 
@@ -165,7 +166,7 @@ def on_card(device):
     on whatever card the worker thread had); a no-op for host / file targets."""
     import contextlib
     d = None if device in (None, "ref", "disk") else torch.device(device)
-    return torch.cuda.device(d) if d is not None and d.type == "cuda" else contextlib.nullcontext()
+    return qdev.device_ctx(d) if d is not None and d.type == "cuda" else contextlib.nullcontext()
 
 
 def load_parallel(fn, items, n=None):
@@ -174,12 +175,12 @@ def load_parallel(fn, items, n=None):
     n = n or workers()
     if n <= 1 or len(items) <= 1:
         return [fn(x) for x in items]
-    dev = torch.cuda.current_device() if torch.cuda.is_available() else None
+    dev = qdev.current_device() if qdev.is_available() else None
     grad = torch.is_grad_enabled()
 
     def call(x):
         if dev is not None:
-            torch.cuda.set_device(dev)
+            qdev.set_device(dev)
         with torch.set_grad_enabled(grad):
             return fn(x)
     with ThreadPoolExecutor(n) as ex:

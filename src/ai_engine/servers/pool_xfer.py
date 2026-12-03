@@ -53,7 +53,7 @@ def _authorized(handler) -> bool:
 
 
 def _store():
-    from qv_band.decode.shared_prefix import store_from_env
+    from qv_band.api import store_from_env
     return store_from_env()
 
 
@@ -227,7 +227,7 @@ class _KeepLeases:
 
 def _conn(base: str):
     u = urlsplit(base)
-    from qv_band.common import tls
+    from qv_band.api import tls
     return tls.http_connection(u.hostname, u.port or 80, 120)
 
 

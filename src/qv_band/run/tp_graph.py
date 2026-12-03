@@ -29,9 +29,9 @@ import torch.nn.functional as F
 
 from qv_band.engine.static_decode import StaticQKV
 
-from qv_band.formats.qvb8.tp import TPGroup
-from qv_band.run.tp_qwen35 import build
-import qv_band.formats.qvb8.wmma_sm70  # noqa: F401  (QVB8_WMMA=1: V100 tensor-core GEMM for 5..16 rows)
+from qv_band.backends import device as qdev
+from qv_band.parallel.group import TPGroup
+from qv_band.parallel.build import build
 
 
 STATE_STOCHASTIC = os.environ.get("QV_STATE_STOCHASTIC", "0") == "1"
@@ -123,7 +123,7 @@ class StaticDecoder:
         self.A = [i for i, st in enumerate(self.state) if st[0] == "attn"]
         if self.offload and any(getattr(l, "_mhc_settings", None) for l in self.layers):
             raise ValueError("mHC layers (SenseNova) run in _step / the HF prefill only, not in the KV-offload paths "
-                             "(_seg, prefill_off, layer-major prefill): --kv-window must be >= --max-len")
+                             "(_seg, prefill_off, layer-major prefill): --kv-window must be >= the context (--ctx-size)")
         if self.A:                                                          # a stage may hold no attention layer
             a0 = self.layers[self.A[0]].self_attn
             self.hq = a0.q_proj.out_features // (2 * a0.head_dim)
@@ -134,13 +134,15 @@ class StaticDecoder:
             self.lb = torch.zeros(1, self.hq, t_max, dtype=torch.float32, device=device)
         self.seg_graphs = {}
         self.cold_block = int(os.environ.get("QV_TP_COLD_BLOCK", "8192"))
-        self.copy_stream = torch.cuda.Stream(device)
+        self.copy_stream = qdev.Stream(device)
         self.kvb = None                                                     # 2 GPU staging buffers for cold blocks
         self.graphs, self.commit_graph = {}, None
         self.tar = torch.arange(t_max, device=device)
-        if os.environ.get("QV_ROW_DETERMINISTIC", "1") == "1":     # bit-identical rows at any T (spec == plain)
-            from qv_band.run.tp_rownorm import install
-            install(model)
+        row_det = os.environ.get("QV_ROW_DETERMINISTIC", "1") == "1"     # bit-identical rows at any T (spec == plain)
+        from qv_band.layers.bind import kernels
+        self._k = kernels("TP decode", (["tp.gdn_fused"] if GDN_FUSED else []) + (["tp.row_deterministic_norms"] if row_det else []), dt)
+        if row_det:
+            self._k.row_deterministic_norms(model)
         self.state_tau = PACK_TAU          # certified rounding of the DeltaNet state after every token (None: exact fp32)
         self.state_wide = torch.zeros(1, dtype=torch.long, device=device)   # columns that needed a step > 2 tau
         self.bits_log = None               # a list to collect state_bits() means (evaluation only, eager)
@@ -205,8 +207,7 @@ class StaticDecoder:
         else:
             S = rec[0]
         if GDN_FUSED and self.bits_log is None:
-            from qv_band.run.tp_gdn_fused import gdn_fused
-            o = gdn_fused(q[0].contiguous(), k[0].contiguous(), v[0].contiguous(), g[0].contiguous(),
+            o = self._k.gdn_fused(q[0].contiguous(), k[0].contiguous(), v[0].contiguous(), g[0].contiguous(),
                           beta[0].contiguous(), S.contiguous(), hist, self.state_tau).to(x.dtype)
             self._r("delta", o)
             o = m.norm(o.reshape(-1, m.head_v_dim), z.reshape(-1, m.head_v_dim)).reshape(1, T, -1)
@@ -370,7 +371,7 @@ class StaticDecoder:
         assert self.offload, f"context {p + T} exceeds the KV window {self.W} (no offload)"
         B = QKV_BLOCK
         s = -(-max(used - self.W // 2, used + T - self.W) // B) * B        # whole qvb8 blocks
-        assert self.base + s <= self.max_len - T, "context exceeds --max-len"
+        assert self.base + s <= self.max_len - T, "the context does not fit the buffers (--ctx-size)"
         cs = self.cold_store()
         for li in self.A:
             kv = self.state[li][1]
@@ -402,14 +403,9 @@ class StaticDecoder:
         self.state[li][1].load(0, k, v, keep)
 
     def _layer(self, i, h, T, cos, sin, mask, posT):
-        layer, st = self.layers[i], self.state[i]
-        x = layer.input_layernorm(h)
-        if st[0] == "gdn":
-            o = self._gdn(layer.linear_attn, x, T, *st[1:])
-        else:
-            o = self._attn(layer.self_attn, x, T, st[1], cos, sin)
-        h = h + o
-        return h + layer.mlp(layer.post_attention_layernorm(h))
+        from qv_band.run.tp_common import layer_step
+        return layer_step(self.layers[i], self.state[i], h, lambda m, x, st: self._gdn(m, x, T, *st[1:]),
+                          lambda m, x, st: self._attn(m, x, T, st[1], cos, sin))
 
     def _cap(self, i, h, T):
         if i in self.caps:
@@ -500,40 +496,23 @@ class StaticDecoder:
     # ---------------------------------------------------------------- capture / run
     @torch.no_grad()
     def capture(self, sizes=(1,), warm=2):
-        s = torch.cuda.Stream(self.dev)
-        s.wait_stream(torch.cuda.current_stream(self.dev))
-        pool = None
-        for T in sorted(set(sizes)):
-            with torch.cuda.stream(s):
-                for _ in range(warm):
-                    self._step(T)
-                    self._commit()
-            s.synchronize()
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, stream=s, pool=pool):
-                self._step(T)
-            pool = g.pool()
-            self.graphs[T] = g
-        if self.offload:
+        from qv_band.run.tp_common import capture_steps
+
+        def segments(s, pool):                       # the offload segments, on the same stream and pool
             for T in sorted(set(sizes)):
-                with torch.cuda.stream(s):
+                with qdev.stream(s):
                     for _ in range(warm):
                         for j in range(len(self.A) + 1):
                             self._seg(T, j)
                 s.synchronize()
                 for j in range(len(self.A) + 1):
-                    g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g, stream=s, pool=pool):
+                    g = qdev.get(self.dev).graph()
+                    with g.capture(stream=s, pool=pool):
                         self._seg(T, j)
                     self.seg_graphs[(T, j)] = g
-        with torch.cuda.stream(s):
-            self._commit()
-        s.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, stream=s, pool=pool):
-            self._commit()
-        self.commit_graph = g
-        torch.cuda.synchronize(self.dev)
+        graphs, self.commit_graph = capture_steps(self.dev, self._step, sizes, warm, commit=self._commit,
+                                                  commit_in_warm=True, between=segments if self.offload else None)
+        self.graphs.update(graphs)
         self.reset()
 
     def _embed(self, tokens):
@@ -655,7 +634,7 @@ class PrefixCache:
                         "draft": drafter.export_state() if drafter is not None else None}
         while len(self.ckpt) > self.max_ckpt:                 # drop the oldest grid points, keep the newest
             del self.ckpt[min(k for k in self.ckpt if k != max(self.ckpt))]
-        torch.cuda.synchronize()
+        qdev.synchronize()
 
     def best(self, ids) -> int:
         common = min(_lcp(ids, self.ids), len(ids) - 1)       # at least one token must be prefilled (logits)
@@ -764,7 +743,7 @@ def prefill_vis(dec, ids, emb, pos, delta, drafter=None, chunk=int(os.environ.ge
     if drafter is not None and hasattr(drafter, "_reset_state"):
         drafter._reset_state()
     dec.state_wide.zero_()
-    torch.cuda.empty_cache()                 # a full card (27B on one V100): the cached blocks back before the prompt
+    qdev.empty_cache()                 # a full card (27B on one V100): the cached blocks back before the prompt
     cache = DynamicCache(config=model.config)
     last, p = None, 0
     while p < n:
@@ -890,9 +869,25 @@ def _agree(tp, vals, dev):
     if tp is None or tp.world == 1:
         return vals
     buf = torch.tensor(vals, dtype=torch.long, device=dev)
-    src = torch.distributed.get_global_rank(tp.group, 0) if tp.group is not None else 0
-    torch.distributed.broadcast(buf, src, group=tp.group)
+    tp.broadcast(buf, _first_rank(tp))
     return buf.tolist()
+
+
+def _first_rank(tp) -> int:
+    return torch.distributed.get_global_rank(tp.group, 0) if tp.group is not None else 0
+
+
+def forget(dec, drafter=None) -> None:
+    """After a failed request (parallel/guard), on EVERY card: no saved prefix, an empty decoder and drafter. The cards
+    stopped at different places; this is one state they all share."""
+    pc = getattr(dec, "prefix", None)
+    if pc is not None:
+        pc.ckpt.clear()
+        pc.ids, pc.marks = [], set()
+    dec.reset()
+    dec.rope_delta.zero_()
+    if drafter is not None and hasattr(drafter, "_reset_state"):
+        drafter._reset_state()
 
 
 def generate(dec, ids, new, drafter=None, tp=None, eos=(), on_tokens=None, prefill="graph", vis=None,
@@ -912,8 +907,8 @@ def generate(dec, ids, new, drafter=None, tp=None, eos=(), on_tokens=None, prefi
     if vis is not None:                        # (emb [n, H], pos [3, n], delta): an image prompt
         tok = prefill_vis(dec, ids, *vis, drafter=drafter)
     elif prefill == "hf" and getattr(dec, "offload", False):
-        if os.environ.get("QV_TP_LAYER_MAJOR", "1") == "1":
-            from qv_band.run.tp_longctx import prefill_layer_major
+        from qv_band.run.tp_longctx import adapter_for, prefill_layer_major
+        if os.environ.get("QV_TP_LAYER_MAJOR", "1") == "1" and adapter_for(dec.model, dec.dev) is not None:
             tok = prefill_layer_major(dec, ids, drafter)
         else:
             tok = prefill_off(dec, ids, drafter)
@@ -922,7 +917,7 @@ def generate(dec, ids, new, drafter=None, tp=None, eos=(), on_tokens=None, prefi
     else:
         dec.reset()
         tok = dec.prefill(ids, drafter)
-    torch.cuda.synchronize(dec.dev)
+    qdev.synchronize(dec.dev)
     t_pre = time.time() - t_pre
     if sampled:
         tok = _agree(tp, [sample_token(dec.first_logits, temperature, top_k, top_p) if _group_first(tp) else 0],
@@ -946,14 +941,11 @@ def generate(dec, ids, new, drafter=None, tp=None, eos=(), on_tokens=None, prefi
     multi = tp is not None and tp.world > 1
     while len(out) < new and out[-1] not in eos:
         drafts, dl = [], None
-        torch.cuda.synchronize(dec.dev)
+        qdev.synchronize(dec.dev)
         t0 = time.time()
         drafting = drafter is not None and plan.plan_k([(0, k)], whole=True)[0] > 0
         want = bool(stop()) if (stop is not None and steps % 4 == 0 and _group_first(tp)) else False
         if multi:
-            # card 0's decisions on every card: stop (the client left) and draft-or-not. The planner times each card
-            # on its own clock, so the cards may disagree, and a split drafter's propose() is a collective: one card
-            # drafting alone hung both (seen 2026-11-28, V100 pair, 100% at 60 W).
             want, drafting = (bool(v) for v in _agree(tp, [int(want), int(drafting)], dec.dev))
         if want:
             break
@@ -966,13 +958,12 @@ def generate(dec, ids, new, drafter=None, tp=None, eos=(), on_tokens=None, prefi
                 buf[0] = len(drafts)
                 if drafts:
                     buf[1:1 + len(drafts)] = torch.tensor(drafts, device=dec.dev)
-                src = torch.distributed.get_global_rank(tp.group, 0) if tp.group is not None else 0
-                torch.distributed.broadcast(buf, src, group=tp.group)   # the group's first card
+                tp.broadcast(buf, _first_rank(tp))                      # the group's first card
                 n = int(buf[0])
                 drafts = buf[1:1 + n].tolist()
             if len(drafts) not in (0, k):                                   # graphs exist for 1 and k+1 tokens
                 drafts = []
-        torch.cuda.synchronize(dec.dev)
+        qdev.synchronize(dec.dev)
         t1 = time.time()
         t_draft += t1 - t0
         tgt = dec.run([out[-1]] + drafts)
@@ -987,7 +978,7 @@ def generate(dec, ids, new, drafter=None, tp=None, eos=(), on_tokens=None, prefi
         if drafter is not None:
             drafter.observe_features(drafter._ctx_end, dec.feats[:n_acc + 1])
             drafter.pos = drafter._ctx_end + 1
-        torch.cuda.synchronize(dec.dev)
+        qdev.synchronize(dec.dev)
         t_verify += time.time() - t1
         if drafts:
             plan.observe(plan.pcost, 1, t1 - t0)
@@ -1031,8 +1022,8 @@ def main():
 
     local = int(os.environ.get("LOCAL_RANK", "0"))
     device = f"cuda:{local}"
-    torch.cuda.set_device(device)
-    from qv_band.formats.qvb8.tp import init_distributed
+    qdev.set_device(device)
+    from qv_band.parallel.group import init_distributed
     tp = init_distributed(device)                     # one machine, or several (QV_TP_XNODE)
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.model, local_files_only=True)
@@ -1049,7 +1040,7 @@ def main():
     dec = StaticDecoder(model, tcfg, device, a.max_len, t_max=a.block,
                         capture_layers=drafter.capture_layers if drafter else (), kv_window=a.kv_window)
     t0 = time.time()
-    if not a.eager and tp.graphable:
+    if not a.eager:
         dec.capture(sizes=(1, a.block))
     t_cap = time.time() - t0
 
@@ -1063,10 +1054,10 @@ def main():
         generate(dec, ids, 12, drafter, tp, eos, prefill=a.prefill)
         dec.reset()
         drafter._reset_state()
-    torch.cuda.synchronize(device)
+    qdev.synchronize(device)
     t0 = time.time()
     out, st = generate(dec, ids, a.new, drafter, tp, eos, prefill=a.prefill)
-    torch.cuda.synchronize(device)
+    qdev.synchronize(device)
     dt = time.time() - t0
     if tp.rank == 0:
         acc = (f", accepted {st['accepted']}/{st['proposed']} drafts in {st['steps']} steps" if drafter else "")
@@ -1075,7 +1066,7 @@ def main():
         print(f"[tp-graph] prefill {a.prefill}: {st.get('t_prefill', 0):.2f}s for {len(ids)} tokens", flush=True)
         print(f"[tp-graph] world {tp.world}: capture {t_cap:.1f}s, {len(ids)} prompt + {len(out)} new tokens in "
               f"{dt:.2f}s = {len(out) / dt:.2f} tok/s{acc}, peak VRAM "
-              f"{torch.cuda.max_memory_allocated(device) / 1e9:.2f} GB", flush=True)
+              f"{qdev.peak(device) / 1e9:.2f} GB", flush=True)
         print("[tp-graph] text:", repr(tok.decode(out)), flush=True)
         if a.dump:
             torch.save({"tokens": out}, a.dump)
@@ -1083,7 +1074,7 @@ def main():
         # destroy_process_group() can deadlock while captured graphs still hold the NCCL communicator: every card
         # reaches the barrier, then the process ends without tearing NCCL down.
         torch.distributed.barrier()
-        torch.cuda.synchronize(device)
+        qdev.synchronize(device)
         import sys
         sys.stdout.flush()
         os._exit(0)

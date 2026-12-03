@@ -50,6 +50,7 @@ Caveats:
     for the same pool.
 """
 from __future__ import annotations
+from qv_band.api import device as qdev
 
 import os
 
@@ -140,7 +141,7 @@ def _apply_host_limit(max_gb: float, *, verbose: bool) -> bool:
 
 # Set by _apply_vram_limit so a generation loop's per-step abort_check
 # (see vram_abort_check) can enforce the SAME absolute ceiling by polling
-# torch.cuda.memory_allocated(). None means "no VRAM ceiling in force".
+# qdev.allocated(). None means "no VRAM ceiling in force".
 VRAM_CEILING_BYTES: int | None = None
 
 
@@ -168,13 +169,13 @@ def _apply_vram_limit(max_gb: float, *, verbose: bool) -> bool:
     global VRAM_CEILING_BYTES
     try:
         import torch
-        if not torch.cuda.is_available():
+        if not qdev.is_available():
             return False
         want_bytes = int(max_gb * 1e9)
         VRAM_CEILING_BYTES = want_bytes
 
         cards = _pipeline_cards() or [0]        # pipeline placement: the ceiling applies to EVERY card
-        total_bytes = min(torch.cuda.get_device_properties(c).total_memory for c in cards)
+        total_bytes = min(qdev.properties(c).total_memory for c in cards)
         # Guard 1 sits ABOVE the poll ceiling on purpose. Setting the
         # allocator fraction to exactly want_bytes made the two guards
         # coincide: the allocator raised OutOfMemoryError AT the ceiling, so
@@ -193,8 +194,7 @@ def _apply_vram_limit(max_gb: float, *, verbose: bool) -> bool:
         fraction_applied = fraction < 1.0
         if fraction_applied:
             for c in cards:
-                torch.cuda.set_per_process_memory_fraction(
-                    min(cap_bytes / torch.cuda.get_device_properties(c).total_memory, 1.0), device=c)
+                qdev.set_memory_fraction(min(cap_bytes / qdev.properties(c).total_memory, 1.0), c)
 
         if verbose:
             if fraction_applied:
@@ -227,7 +227,7 @@ def _apply_vram_limit(max_gb: float, *, verbose: bool) -> bool:
 
 def _pipeline_cards() -> list[int]:
     """The card indices of a pipeline placement (QV_PIPELINE, --pipeline), or [] for one card."""
-    from qv_band.run.placement import requested
+    from qv_band.api import requested
     devs = requested()                      # validated (cuda:N each, >= 2 cards), clear error otherwise
     return sorted({int(d.split(":")[1]) for d in devs}) if devs else []
 
@@ -250,7 +250,7 @@ def vram_abort_check(plan=None) -> bool:
     cards = _pipeline_cards()
     if cards:                                   # --max-memory-gb is per card: stop when ANY card reaches it
         import torch
-        return max(torch.cuda.memory_allocated(c) for c in cards) >= VRAM_CEILING_BYTES
+        return max(qdev.allocated(c) for c in cards) >= VRAM_CEILING_BYTES
     from ai_engine.runtime.device import resolve_device, vram_used_bytes
     plan = plan or resolve_device("auto")
     return vram_used_bytes(plan) >= VRAM_CEILING_BYTES
@@ -269,7 +269,9 @@ def apply_unified_memory_limit(max_gb: float | None, device: str = "auto",
     """
     if not max_gb or max_gb <= 0:
         if verbose:
-            print("[mem] no process memory limit (unbounded)", flush=True)
+            print("[mem] no process memory limit" + (". The GPU and the other programs share this machine's memory: a "
+                  "request that needs more than is free can stop them too. --max-memory-gb N sets a limit."
+                  if has_unified_memory() else ""), flush=True)
         return False
 
     try:

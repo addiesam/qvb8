@@ -18,135 +18,33 @@ keeps 2-byte ids (int16 holding the uint16 pattern); the kernels split each id
 into two exact bytes (hi * 256 + lo). The dense residual tail is attended separately and merged by LSE.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import math
 
 import torch
-import triton
-import triton.language as tl
+from qv_band.layers.bind import kernels
 
 BLOCK_N = 32
 
 
-@triton.jit
-def _fwd_split(Q, KI, VI, KC, VC, KMIN, KSTEP, VMIN, VSTEP,
-               T_START, T_LEN, T_SEG, HK, HV, T_HK, T_HV,
-               O, M_OUT, L_OUT,
-               q_pos0, n_tiles, tiles_per_split, scale, n_rows,
-               stride_ki_n, stride_ki_h, stride_qr, stride_qh,
-               G: tl.constexpr, BLOCK_M: tl.constexpr,
-               D: tl.constexpr, BLOCK_N: tl.constexpr, NHKV: tl.constexpr, WIDE: tl.constexpr,
-               HAS_HI: tl.constexpr):
-    # grid (kv head, split, query-row block). Query rows of one kv head are
-    # r = i * G + g (token i, group member g); a block holds BLOCK_M of them,
-    # so any query length works -- decode, verify AND prefill chunks. The
-    # per-segment affine is applied to q on the fly (no per-segment q copy).
-    h = tl.program_id(0)
-    sp = tl.program_id(1)
-    rb = tl.program_id(2)
-    rows = rb * BLOCK_M + tl.arange(0, BLOCK_M)
-    qi = rows // G
-    qg = rows % G
-    row_ok = rows < n_rows
-    d = tl.arange(0, D)
-    qpos = q_pos0 + qi
-    qmax = q_pos0 + (tl.minimum(rb * BLOCK_M + BLOCK_M, n_rows) - 1) // G
+def _wire16(q):
+    return q.clamp(-65504.0, 65504.0).to(torch.float16)
 
-    q = tl.load(Q + qi[:, None] * stride_qr + (h * G + qg)[:, None] * stride_qh + d[None, :],
-                mask=row_ok[:, None], other=0.0)                      # model dtype
 
-    qf = q.to(tl.float32)
-    m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
-    l_i = tl.zeros([BLOCK_M], tl.float32)
-    acc = tl.zeros([BLOCK_M, D], tl.float32)
-    prev = -1
-    vmin = tl.zeros([D], tl.float32)
-    vstep = tl.zeros([D], tl.float32)
-    vc = 0.0
-    qs_hi = tl.zeros([BLOCK_M, D], tl.float16)
-    qs_lo = tl.zeros([BLOCK_M, D], tl.float16)
-    qb = tl.zeros([BLOCK_M], tl.float32)
+_WIRE = {torch.float16: _wire16, torch.bfloat16: _wire16, torch.float32: torch.Tensor.float}    # queries sent to a KV host
 
-    t0 = sp * tiles_per_split
-    t1 = tl.minimum(t0 + tiles_per_split, n_tiles)
-    for t in range(t0, t1):
-        start = tl.load(T_START + t)
-        if start <= qmax:                                   # causal: tile visible at all
-            nlen = tl.load(T_LEN + t)
-            seg = tl.load(T_SEG + t)
-            if seg != prev:                              # new segment: rescale q once
-                pidx = (seg * NHKV + h) * D + d
-                kstep = tl.load(KSTEP + pidx)
-                kmid = tl.load(KMIN + pidx)
-                kc = tl.load(KC + seg * NHKV + h)
-                vmin = tl.load(VMIN + pidx)
-                vstep = tl.load(VSTEP + pidx)
-                vc = tl.load(VC + seg * NHKV + h)
-                # K = kmid + kstep * (id - kc): q.k = (q*kstep).id + q.kmid - kc*sum(q*kstep)
-                qs32 = qf * kstep[None, :]
-                qs_hi = qs32.to(tl.float16)
-                qs_lo = (qs32 - qs_hi.to(tl.float32)).to(tl.float16)   # hi + lo ~ fp32
-                qb = tl.sum(qf * kmid[None, :], axis=1) - kc * tl.sum(qs32, axis=1)
-                prev = seg
 
-            n = tl.arange(0, BLOCK_N)
-            n_ok = n < nlen
-            kp = KI + (start + n)[:, None] * stride_ki_n + h * stride_ki_h + d[None, :]
-            if WIDE:
-                # 9..16-bit ids (int16 holding the uint16 bit pattern): id = hi * 256 + lo, both bytes exact in fp16
-                kr = tl.load(kp, mask=n_ok[:, None], other=0).to(tl.int32) & 0xFFFF
-                klt = tl.trans((kr & 255).to(tl.float16))
-                kht = tl.trans((kr >> 8).to(tl.float16))
-                s = (tl.dot(qs_hi, klt, out_dtype=tl.float32) + tl.dot(qs_lo, klt, out_dtype=tl.float32)
-                     + 256.0 * (tl.dot(qs_hi, kht, out_dtype=tl.float32) + tl.dot(qs_lo, kht, out_dtype=tl.float32)))
-            else:
-                k = tl.load(kp, mask=n_ok[:, None], other=0).to(tl.float16)   # raw ids
-                kt = tl.trans(k)
-                s = tl.dot(qs_hi, kt, out_dtype=tl.float32) + tl.dot(qs_lo, kt, out_dtype=tl.float32)
-            if HAS_HI:
-                # high-byte pool: a (segment, head) with 9..16-bit ids keeps its low byte in KI and its high byte in
-                # HK rows (row of this tile's first key, -1 = none): id = hi * 256 + lo, both exact in fp16
-                hk_row = tl.load(T_HK + t * NHKV + h)
-                if hk_row >= 0:
-                    khi = tl.load(HK + (hk_row + n)[:, None] * D + d[None, :], mask=n_ok[:, None], other=0)
-                    khit = tl.trans(khi.to(tl.float16))
-                    s += 256.0 * (tl.dot(qs_hi, khit, out_dtype=tl.float32) + tl.dot(qs_lo, khit, out_dtype=tl.float32))
-            s = (s + qb[:, None]) * scale
-            kpos = start + n
-            ok = n_ok[None, :] & (kpos[None, :] <= qpos[:, None]) & row_ok[:, None]
-            s = tl.where(ok, s, float("-inf"))
+def head_dim_of(config) -> int:
+    return getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
 
-            m_new = tl.maximum(m_i, tl.max(s, axis=1))
-            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-            alpha = tl.exp(m_i - m_safe)
-            p = tl.exp(s - m_safe[:, None])
-            l_i = l_i * alpha + tl.sum(p, axis=1)
 
-            vp = VI + (start + n)[:, None] * stride_ki_n + h * stride_ki_h + d[None, :]
-            # V = vmid + vstep * (id - vc): centre on the accumulator side. Both terms use
-            # the SAME fp16-rounded p, so its rounding cancels instead of being amplified.
-            p16 = p.to(tl.float16)
-            if WIDE:
-                vr = tl.load(vp, mask=n_ok[:, None], other=0).to(tl.int32) & 0xFFFF
-                pv = (tl.dot(p16, (vr & 255).to(tl.float16), out_dtype=tl.float32)
-                      + 256.0 * tl.dot(p16, (vr >> 8).to(tl.float16), out_dtype=tl.float32))
-            else:
-                v = tl.load(vp, mask=n_ok[:, None], other=0).to(tl.float16)
-                pv = tl.dot(p16, v, out_dtype=tl.float32)
-            if HAS_HI:
-                hv_row = tl.load(T_HV + t * NHKV + h)
-                if hv_row >= 0:
-                    vhi = tl.load(HV + (hv_row + n)[:, None] * D + d[None, :], mask=n_ok[:, None], other=0)
-                    pv += 256.0 * tl.dot(p16, vhi.to(tl.float16), out_dtype=tl.float32)
-            ps = tl.sum(p16.to(tl.float32), axis=1)
-            acc = acc * alpha[:, None] + (pv - vc * ps[:, None]) * vstep[None, :] + ps[:, None] * vmin[None, :]
-            m_i = m_new
-
-    base = (sp * NHKV + h) * n_rows
-    o_ptr = O + (base + rows)[:, None] * D + d[None, :]
-    tl.store(o_ptr, acc, mask=row_ok[:, None])
-    tl.store(M_OUT + base + rows, m_i, mask=row_ok)
-    tl.store(L_OUT + base + rows, l_i, mask=row_ok)
+def plan_line(device, config) -> str:
+    """The start log's line about the attention over a qvb8 KV cache (the scheduler and the one-request path)."""
+    d, most = head_dim_of(config), qdev.HW.fused_max_query
+    kernel = "WMMA kernels" if _kernel(device, d, BLOCK_N) is not None else "Triton kernel"
+    longer = "" if most is None else f" up to {most} query rows; longer queries use the model's own attention"
+    return f"[plan] attention over a qvb8 KV cache / {qdev.HW.caps.name} / head dim {d}: {kernel}{longer}"
 
 
 class QVLayout:
@@ -161,6 +59,8 @@ class QVLayout:
         """hk / hv / hrow: optional high-byte pool (rows of (D,) uint8) and, per segment, (K rows, V rows) per head
         of its first pool row (-1 = 8-bit head) -- see _tile_table."""
         self.block_n = block_n
+        self.ext = _kernel(device, ki.shape[-1], block_n)
+        self.split = _split()
         n_seg = len(seg_len)
         # kmin / vmin hold the range CENTRE when kc / vc are given (see _centre)
         self.kc = kc if kc is not None else torch.zeros(n_seg, kmin.shape[1], dtype=torch.float32, device=device)
@@ -221,26 +121,42 @@ import os as _os
 
 
 def _cuda_ext(device):
-    """The WMMA kernel (cuda_attn/qvattn_cuda.cu) for GPUs before sm_80, where
-    Triton's tl.dot has no tensor-core path and runs ~50x slower. None when the
-    extension cannot be built here or QV_ATTN_CUDA=0."""
+    """The WMMA kernels (backends/cuda/cuda_attn/qvattn_cuda.cu) for GPUs before sm_80, where Triton's tl.dot has no tensor-core path
+    and runs ~50x slower. None: this card uses the Triton kernels (QV_ATTN_CUDA=0 asks for them on any card). Kernels
+    that cannot be built are an error; they are never replaced by the slow ones."""
     import os
     idx = torch.device(device).index
     if idx is None:                                      # "cuda" = the current card, not card 0
-        idx = torch.cuda.current_device()
+        idx = qdev.current_device()
     if idx not in _EXT:
         ext = None
-        want = os.environ.get("QV_ATTN_CUDA", "auto")
-        if want != "0" and (want == "1" or torch.cuda.get_device_capability(idx)[0] < 8):
+        want = CUDA_ATTN
+        if want != "0" and (want == "1" or qdev.HW.wmma_kernels):
             from qv_band.common.jit_ext import load_cuda_ext
-            d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cuda_attn")
-            try:                                   # built on first use for this GPU (common/jit_ext.py)
-                ext = load_cuda_ext("qvattn_cuda", [os.path.join(d, "qvattn_cuda.cu")], cflags=["-O3"],
-                                    cuda_cflags=["-O3", "--use_fast_math"], device=idx)
-            except Exception as e:                 # no usable toolkit: the Triton path still works, only slower
-                print(f"[fused_attn] qvattn_cuda unavailable ({e}); using Triton", flush=True)
+            from qv_band.backends import cuda as _cuda
+            d = os.path.join(os.path.dirname(os.path.abspath(_cuda.__file__)), "cuda_attn")
+            ext = load_cuda_ext("qvattn_cuda", [os.path.join(d, "qvattn_cuda.cu")], cflags=["-O3"],
+                                cuda_cflags=["-O3", "--use_fast_math"], device=idx)
         _EXT[idx] = ext
     return _EXT[idx]
+
+
+def load_kernels(devices) -> None:
+    """Build or load the kernels of every card of a model while it starts, so a failure stops the start."""
+    for d in sorted({str(d) for d in devices}):
+        _cuda_ext(d)
+
+
+def _split():
+    """The Triton kernel of the kernel table (Backend.named_kernels "kv.fused_split"); it takes fp16 and bf16 queries
+    alike. Chosen when a layout is made, like the WMMA kernels."""
+    return kernels("qvb8 KV attention", ["kv.fused_split"], torch.float16).fused_split
+
+
+def _kernel(device, head_dim: int, block_n: int):
+    """The WMMA kernels when they take this layout (head dim 128 / 256, 32-key tiles), else None: the Triton kernel.
+    Chosen when a layout is made."""
+    return _cuda_ext(device) if head_dim in (128, 256) and block_n == 32 else None
 
 
 def attend(q, lay: QVLayout, q_pos0: int, scale: float, n_splits: int | None = None,
@@ -255,21 +171,20 @@ def attend(q, lay: QVLayout, q_pos0: int, scale: float, n_splits: int | None = N
     rows = mq * g
     if block_m is None:
         block_m = 16 if rows <= 16 else 32
-    n_rb = triton.cdiv(rows, block_m)
+    n_rb = -(-rows // block_m)
     if n_splits is None:
         # enough programs to fill the GPU; long query blocks need fewer splits
-        want = 4 * torch.cuda.get_device_properties(q.device).multi_processor_count
+        want = 4 * qdev.properties(q.device).multi_processor_count
         n_splits = max(1, min(lay.n_tiles, want // (hkv * n_rb)))
     tps = math.ceil(lay.n_tiles / n_splits)
     n_splits = math.ceil(lay.n_tiles / tps)
     q = q.contiguous()
     kscale = scale
-    # The WMMA kernel serves head_dim 128 / 256 with 32-key tiles; anything else stays on the Triton kernel.
-    ext = _cuda_ext(q.device) if d in (128, 256) and lay.block_n == 32 else None
+    ext = lay.ext
     if ext is not None:
         block_m = 64                                     # fixed by the CUDA kernel
-        n_rb = triton.cdiv(rows, block_m)
-        want = 2 * torch.cuda.get_device_properties(q.device).multi_processor_count
+        n_rb = -(-rows // block_m)
+        want = 2 * qdev.properties(q.device).multi_processor_count
         n_splits = max(1, min(lay.n_tiles, want // (hkv * n_rb)))
         tps = math.ceil(lay.n_tiles / n_splits)
         n_splits = math.ceil(lay.n_tiles / tps)
@@ -288,7 +203,7 @@ def attend(q, lay: QVLayout, q_pos0: int, scale: float, n_splits: int | None = N
                 o, m, l, q_pos0, tps, float(kscale), g)
     else:
         has_hi = t_hk is not None
-        _fwd_split[(hkv, n_splits, n_rb)](
+        lay.split[(hkv, n_splits, n_rb)](
             q, lay.ki, lay.vi, lay.kc, lay.vc, lay.kmin, lay.kstep, lay.vmin, lay.vstep,
             lay.t_start, lay.t_len, lay.t_seg,
             # a pool that does not exist (no wide piece on that side) is never read: its rows are all -1
@@ -329,6 +244,9 @@ def attend(q, lay: QVLayout, q_pos0: int, scale: float, n_splits: int | None = N
 # ---------------------------------------------------------------------------
 import threading
 
+import os
+CUDA_ATTN = os.environ.get("QV_ATTN_CUDA", "auto")
+
 _TLS = threading.local()
 
 
@@ -351,7 +269,7 @@ def _vram_room(dev, nbytes: int) -> bool:
     blocks are NOT counted: without expandable segments (the V100 launchers) they are fragmented -- 2.47 GB cached
     on a V100 could not give one 170 MB block, so this check kept saying "room" and the next prefill chunk ran out of
     memory instead of the layer spilling its oldest KV to host RAM."""
-    free, _ = torch.cuda.mem_get_info(dev)
+    free, _ = qdev.memory(dev)
     return free - nbytes >= _RESERVE
 _COLD_BLOCK = int(_os.environ.get("QV_KV_COLD_BLOCK", "4096") or 4096)
 _GROW_TOK = 4096       # spare rows when an id buffer / high-byte pool grows
@@ -398,6 +316,8 @@ def _tile_table(seg_len, a, b, dev, block_n=BLOCK_N, hrow=None, nh=0):
 def _mk_lay(ki, vi, P, C, ns, tt, hk=None, hv=None):
     lay = QVLayout.__new__(QVLayout)
     lay.block_n = BLOCK_N
+    lay.ext = _kernel(ki.device, ki.shape[-1], BLOCK_N)
+    lay.split = _split()
     lay.ki, lay.vi = ki, vi
     lay.kmin, lay.kstep, lay.vmin, lay.vstep = (x[:ns] for x in P)
     lay.kc, lay.vc = C[0][:ns], C[1][:ns]
@@ -414,7 +334,7 @@ def _staging(dev, dt, h, d):
     if key not in _STAGE:
         mk = lambda t: [torch.empty(_COLD_BLOCK, h, d, dtype=t, device=dev) for _ in range(2)]
         lo = (mk(torch.uint8), mk(torch.uint8)) if dt == torch.int16 else (None, None)
-        _STAGE[key] = (torch.cuda.Stream(device=dev), mk(dt), mk(dt)) + lo
+        _STAGE[key] = (qdev.Stream(device=dev), mk(dt), mk(dt)) + lo
     return _STAGE[key]
 
 
@@ -560,6 +480,7 @@ class FusedKV:
 
     def _widen(self):
         """Switch the id buffers to 2 bytes (int16 holding uint16 bit patterns)."""
+        qdev.empty_cache()                  # the int16 copies are new blocks: give back cached ones first
         self.ki = self.ki.to(torch.int16).bitwise_and_(0xFF)
         self.vi = self.vi.to(torch.int16).bitwise_and_(0xFF)
         # cold blocks so far hold 1-byte ids: as compact blocks with no high bytes they need no conversion
@@ -629,7 +550,7 @@ class FusedKV:
             if (_AUTO_WIN and not self.win and self.ki is not None and need > self.cap
                     and self.cap > sl + 2 * _COLD_BLOCK):
                 grow_to = max(need + need // 4, need + 4096)
-                if not _vram_room(dev, 2 * grow_to * h * d * self.ki.element_size()):
+                if not _vram_room(dev, 2 * grow_to * h * d * max(2, self.ki.element_size())):
                     # VRAM limit reached: keep this layer's buffer as it is and spill its oldest blocks from now on
                     self.win = self.cap - sl - _COLD_BLOCK
                     self._evict(lens, dev, sk, sv)
@@ -689,7 +610,7 @@ class FusedKV:
         if any(c[5] == "remote" for c in self.cold):
             # the queries go out; the host answers (o, lse) over its blocks. A 16-bit model sends fp16 (bf16 -> fp16 is
             # exact inside fp16's range, which normalised queries are in) and gets o back in fp16: half the bytes
-            qw = q.clamp(-65504.0, 65504.0).to(torch.float16) if q.dtype in (torch.float16, torch.bfloat16) else q.float()
+            qw = _WIRE[q.dtype](q)
             qn = qw.cpu().numpy()
             fut = _remote_pool().submit(self.remote.attend, self.sid, qn, q_pos0, scale)
         local = [c for c in self.cold if c[5] != "remote"]
@@ -705,16 +626,16 @@ class FusedKV:
         dev, dt = q.device, self.ki.dtype
         h, d = self.ki.shape[1], self.ki.shape[2]
         cs, sk, sv, lk, lv = _staging(dev, dt, h, d)
-        main = torch.cuda.current_stream(dev)
+        main = qdev.current_stream(dev)
         ns = self.lay.kmin.shape[0]
-        ready = [torch.cuda.Event(), torch.cuda.Event()]
+        ready = [qdev.Event(), qdev.Event()]
         done = [None, None]
 
         def issue(j):
             s = j % 2
             if done[s] is not None:
                 cs.wait_event(done[s])
-            with torch.cuda.stream(cs):
+            with qdev.stream(cs):
                 ck, cv = cold[j][2], cold[j][3]
                 if isinstance(ck, CompactIds):
                     ck.fill(sk[s], lk[s])
@@ -740,7 +661,7 @@ class FusedKV:
                 # bounded; a decode step's (a few rows) never gets here, it keeps the one-shot merge
                 o1, l1 = _merge_lse_all(torch.stack(outs), torch.stack(lses))
                 outs, lses = [o1], [l1]
-            done[s] = torch.cuda.Event()
+            done[s] = qdev.Event()
             done[s].record(main)
             if j + 2 < len(cold):
                 issue(j + 2)
@@ -881,10 +802,13 @@ def set_pending(layer):
 _INSTALLED = {}
 
 
+_SAID: set = set()
+
+
 def install(model) -> bool:
     """Wrap the model's attention function so a layer that update() registered
     as fused is attended by fused_layer_attention. Only for the attention
-    implementation the model really uses; anything else -> not installed."""
+    implementation the model really uses; with another one it is not used, and that is said once."""
     from transformers.modeling_utils import AttentionInterface
     from qv_band.kv import banded_cache
     cfg = getattr(model, "config", None)
@@ -892,6 +816,9 @@ def install(model) -> bool:
         getattr(cfg, "text_config", None), "_attn_implementation", None)
     base = AttentionInterface._global_mapping.get(name)
     if name not in ("flash_attention_2", "sdpa") or base is None:
+        if name not in _SAID:
+            _SAID.add(name)
+            print(f"[fused-attn] not used: it works with flash_attention_2 and sdpa, this model uses {name}", flush=True)
         return False
     if name not in _INSTALLED:
         def wrapper(module, query, key, value, attention_mask, *a, _orig=base, **kw):

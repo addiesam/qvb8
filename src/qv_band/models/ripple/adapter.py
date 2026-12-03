@@ -3,7 +3,7 @@
   attention   layers/sliding_attention (64 sliding-window RoPE layers, 16 global NoPE layers)
   cache       qvb8 KV: every layer is a BandedKVLayer (sliding ones read only their window);
               bf16 KV: kv/sliding_cache.MarginSlidingLayer on the sliding layers; exact rollback hook
-  pointwise   layers/fused_pointwise on RicursiveMLP / RicursiveRMSNorm
+  pointwise   the ops in models/ripple/ops.py (RicursiveMLP, RicursiveRMSNorm, RoPE, gate)
   drafter     DFlash2 with NoPE layers (decode/dflash_nope_draft, chosen from the drafter's own config)
   chat        models/ripple/chat_format.py
 """
@@ -24,13 +24,20 @@ class RippleAdapter(ModelAdapter):
     def matches(self, config) -> bool:
         return getattr(config, "model_type", None) == "ricursive"
 
+    def layer_ops(self, model):
+        from qv_band.models.ripple.ops import module_ops
+        return module_ops(model)
+
+    def tp_plan(self):
+        from qv_band.parallel.plan import LlamaPlan
+        return LlamaPlan
+
     def serve_defaults(self) -> ServeDefaults:
         return ServeDefaults(kv_cache="qvb8", prefill_chunk=4096, drafter="dflash", draft_k=15, attn_impl="sdpa")
 
     def install(self, model, *, model_dir, config, tok) -> None:
         import functools
         from qv_band.kv.sliding_cache import LAYER_TYPE, MarginSlidingLayer, rollback
-        from qv_band.layers.fused_pointwise import install_fused
         from qv_band.layers.sliding_attention import install_attention
         from qv_band.models.ripple.chat_format import RippleChatFormat
         cfg = model.config
@@ -49,12 +56,10 @@ class RippleAdapter(ModelAdapter):
         cfg._qv_orig_layer_types = orig_types
         model._qv_rollback = functools.partial(rollback)
         model._qv_chat_format = RippleChatFormat()     # reasoning only when output opens <think>; JSON tool calls
-        n_fused = install_fused(model, "RicursiveMLP", "RicursiveRMSNorm")     # QV_RIPPLE_FUSED=0: off
         n_slide = sum(t == "sliding_attention" for t in orig_types)
         print(f"ripple runtime: {n} attention layers -> flash-attn registry ({n_slide} sliding W={window}, "
               f"{n - n_slide} global NoPE); KV: qvb8 -> all layers BandedKVLayer (sliding ones window={window}), "
-              f"bf16 -> MarginSlidingLayer (margin {MarginSlidingLayer.MARGIN}); exact rollback hook; "
-              f"{n_fused} MLP/RMSNorm modules fused", flush=True)
+              f"bf16 -> MarginSlidingLayer (margin {MarginSlidingLayer.MARGIN}); exact rollback hook", flush=True)
 
     def default_draft_dir(self, pack_dir):
         return os.environ.get("RIPPLE_DRAFT", DRAFT_DIR)

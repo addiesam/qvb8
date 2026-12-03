@@ -1,0 +1,51 @@
+{
+ "kernel_name": "l2norm_fwd_kernel",
+ "triton_version": "3.8.0",
+ "autotune_entries": {
+  "2f5da17ad697e8d9dda1bb5c07ac5e05": {
+   "autotune_key": [
+    128,
+    1,
+    "torch.float16",
+    "torch.float16",
+    "torch.float32"
+   ],
+   "config": {
+    "kwargs": {
+     "BT": 16
+    },
+    "num_warps": 8,
+    "num_stages": 3,
+    "num_ctas": 1,
+    "maxnreg": null
+   }
+  },
+  "a348b535ea8418af6247726db6c0102d": {
+   "autotune_key": [
+    128,
+    2,
+    "torch.float16",
+    "torch.float16",
+    "torch.float32"
+   ],
+   "config": {
+    "kwargs": {
+     "BT": 8
+    },
+    "num_warps": 1,
+    "num_stages": 3,
+    "num_ctas": 1,
+    "maxnreg": null
+   }
+  }
+ },
+ "default_config": {
+  "kwargs": {
+   "BT": 16
+  },
+  "maxnreg": null,
+  "num_ctas": 1,
+  "num_stages": 3,
+  "num_warps": 8
+ }
+}

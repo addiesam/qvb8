@@ -1,4 +1,4 @@
-"""Transport between the stages of a pipeline over machines (design_doc/engine_architecture.md, section 6).
+"""Transport between the stages of a pipeline over machines (design_doc/engine_architecture.md, section 9).
 
 One persistent TCP connection per neighbour. A message is a small JSON header plus the raw bytes of its tensors:
 
@@ -42,6 +42,10 @@ class StageLost(RuntimeError):
     """The connection to a neighbour stage is gone or sent something that is not a stage message."""
 
 
+class StageFailed(StageLost):
+    """The stage answered with an error (out of memory, for example). The connection is fine: use it again."""
+
+
 def parse_addr(addr: str) -> tuple[str, int]:
     host, _, port = addr.rpartition(":")
     if not host or not port.isdigit():
@@ -72,6 +76,16 @@ class Link:
             raise StageLost(f"stage {addr}: cannot connect ({e})") from e
         sock.settimeout(None)
         return cls(sock, addr)
+
+    def lost(self) -> bool:
+        """Between two calls: True when the other side has closed the connection; never blocks. Nothing is expected
+        then, so whatever arrives (TLS's closing message too) means that this connection cannot be used any more."""
+        import select
+        if not hasattr(select, "poll"):
+            return bool(select.select([self.sock], [], [], 0)[0])
+        p = select.poll()                      # select() refuses file numbers over 1023; poll() also reports errors
+        p.register(self.sock, select.POLLIN)
+        return bool(p.poll(0))
 
     def close(self) -> None:
         try:
@@ -142,11 +156,11 @@ class Link:
         return op, fields, tensors
 
     def call(self, op: str, fields: dict | None = None, tensors: dict | None = None, device=None):
-        """Send one message and wait for its reply. A reply with op "error" raises StageLost with the peer's text."""
+        """Send one message and wait for its reply. A reply with op "error" raises StageFailed with the peer's text."""
         self.send(op, fields, tensors)
         rop, rf, rt = self.recv(device)
         if rop == "error":
-            raise StageLost(f"stage {self.peer}: {op!r} failed there: {rf.get('text')}")
+            raise StageFailed(f"stage {self.peer}: {op!r} failed there: {rf.get('text')}")
         return rf, rt
 
 
@@ -159,9 +173,15 @@ def listen(port: int, host: str = "0.0.0.0") -> socket.socket:
 
 
 def accept(srv: socket.socket) -> Link:
+    """The next connection. A caller that fails its TLS handshake raises StageLost: listen on for the next one (an
+    OSError means the listening socket itself is closed)."""
     sock, peer = srv.accept()
     from qv_band.common import tls
-    return Link(tls.server_socket(sock), f"{peer[0]}:{peer[1]}")
+    try:
+        return Link(tls.server_socket(sock), f"{peer[0]}:{peer[1]}")
+    except OSError as e:
+        sock.close()
+        raise StageLost(f"{peer[0]}:{peer[1]}: connection refused ({e})") from None
 
 
 # ---------------------------------------------------------------------------------------------------------------------

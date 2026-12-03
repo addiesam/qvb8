@@ -1,7 +1,7 @@
 """Tensor Parallel for any BatchTarget (engine/adapter.py): one target per card, run together as ONE target.
 
 A model adapter builds one BatchTarget per card, each holding its share of the weights and calling
-tp.all_reduce(...) (run/tp_dit.ThreadTP over a Hub: one Python thread per card, the cards' partial sums added in
+tp.all_reduce(...) (parallel/threads.ThreadTP over a Hub: one Python thread per card, the cards' partial sums added in
 the same order on every card) where its row-parallel outputs meet. TPTarget gives the engine the usual BatchTarget
 surface, so engine/target_engine.TargetBatchEngine (continuous batching, prefix reuse, the shared prefix pool) serves
 a TP model unchanged:
@@ -14,12 +14,16 @@ a TP model unchanged:
 Every card computes the same logits (the replicated head after the last all-reduce), so card 0's are the answer.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import os
 import threading
 import time
 
 import torch
+
+
+_CPROF = os.environ.get("QV_TP_CPROF") == "1"
 
 
 class TPTarget(torch.nn.Module):
@@ -44,20 +48,20 @@ class TPTarget(torch.nn.Module):
         """The largest bytes one prefill of `tokens` tokens takes above what each card holds now (a scratch state)."""
         base = []
         for d in self.devices:
-            torch.cuda.synchronize(d)
-            torch.cuda.empty_cache()
-            base.append(torch.cuda.memory_allocated(d))
-            torch.cuda.reset_peak_memory_stats(d)
+            qdev.synchronize(d)
+            qdev.empty_cache()
+            base.append(qdev.allocated(d))
+            qdev.reset_peak(d)
         st = self.new_state()
         self.forward([(st, [0] * int(tokens))])
-        peak = max(torch.cuda.max_memory_allocated(d) - b for d, b in zip(self.devices, base))
+        peak = max(qdev.peak(d) - b for d, b in zip(self.devices, base))
         del st
-        torch.cuda.empty_cache()
+        qdev.empty_cache()
         return int(peak)
 
     def free_bytes(self):
-        torch.cuda.empty_cache()
-        return min(torch.cuda.mem_get_info(d)[0] for d in self.devices)
+        qdev.empty_cache()
+        return min(qdev.memory(d)[0] for d in self.devices)
 
     def _parallel(self, work):
         """work(r) on every card at once (one thread per card: their all-reduces meet) -> card 0's result."""
@@ -65,9 +69,9 @@ class TPTarget(torch.nn.Module):
 
         def run(r):
             try:
-                torch.cuda.set_device(self.devices[r])
+                qdev.set_device(self.devices[r])
                 outs[r] = work(r)
-                torch.cuda.current_stream(self.devices[r]).synchronize()
+                qdev.current_stream(self.devices[r]).synchronize()
             except BaseException as e:                                   # noqa: BLE001
                 errs[r] = e
                 self.hub.bar.abort()                                     # the others leave their all-reduce
@@ -78,7 +82,7 @@ class TPTarget(torch.nn.Module):
         for t in ths:
             t.join()
         if any(e is not None for e in errs):
-            self.hub.bar.reset()
+            self.hub.reset()
             real = [e for e in errs if e is not None and not isinstance(e, threading.BrokenBarrierError)]
             raise (real or [e for e in errs if e is not None])[0]
         return outs[0]
@@ -120,7 +124,7 @@ class TPTarget(torch.nn.Module):
         rows = [(row[0], row[1], (row[2][0], row[2][1].detach().cpu())) if len(row) > 2 and row[2] is not None else row
                 for row in rows]
 
-        prof_now = (os.environ.get("QV_TP_CPROF") == "1" and len(rows) == 1 and len(rows[0][1]) == 1
+        prof_now = (_CPROF and len(rows) == 1 and len(rows[0][1]) == 1
                     and getattr(self, "_cp_n", 0) == 25)
         self._cp_n = getattr(self, "_cp_n", 0) + (1 if len(rows) == 1 and len(rows[0][1]) == 1 else 0)
 
@@ -129,12 +133,12 @@ class TPTarget(torch.nn.Module):
                 if prof_now and r == 0:
                     import cProfile, pstats, io
                     cp = cProfile.Profile(); cp.enable()
-                torch.cuda.set_device(self.devices[r])
+                qdev.set_device(self.devices[r])
                 dev = self.devices[r]
                 outs[r] = self._ranks[r].forward([(row[0][r], row[1]) + (
                     ((row[2][0], row[2][1].to(dev)),) if len(row) > 2 and row[2] is not None else ())
                     for row in rows])
-                torch.cuda.current_stream(self.devices[r]).synchronize()
+                qdev.current_stream(self.devices[r]).synchronize()
                 if prof_now and r == 0:
                     cp.disable(); buf = io.StringIO()
                     pstats.Stats(cp, stream=buf).sort_stats("tottime").print_stats(28)
@@ -150,7 +154,7 @@ class TPTarget(torch.nn.Module):
         for t in ths:
             t.join()
         if any(e is not None for e in errs):
-            self.hub.bar.reset()
+            self.hub.reset()
             real = [e for e in errs if e is not None and not isinstance(e, threading.BrokenBarrierError)]
             raise (real or [e for e in errs if e is not None])[0]
         if self.hub.prof:

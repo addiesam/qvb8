@@ -1,0 +1,49 @@
+{
+ "kernel_name": "chunk_local_cumsum_scalar_kernel",
+ "triton_version": "3.8.0",
+ "autotune_entries": {
+  "1eea569a03db34c9e36ad5f7a241bf85": {
+   "autotune_key": [
+    1,
+    32,
+    64,
+    false,
+    false,
+    "torch.float32",
+    "torch.float32"
+   ],
+   "config": {
+    "kwargs": {},
+    "num_warps": 4,
+    "num_stages": 3,
+    "num_ctas": 1,
+    "maxnreg": null
+   }
+  },
+  "0ecc91d6a9f6622067baf0d9cbce28cd": {
+   "autotune_key": [
+    1,
+    48,
+    64,
+    false,
+    false,
+    "torch.float32",
+    "torch.float32"
+   ],
+   "config": {
+    "kwargs": {},
+    "num_warps": 8,
+    "num_stages": 3,
+    "num_ctas": 1,
+    "maxnreg": null
+   }
+  }
+ },
+ "default_config": {
+  "kwargs": {},
+  "maxnreg": null,
+  "num_ctas": 1,
+  "num_stages": 3,
+  "num_warps": 4
+ }
+}

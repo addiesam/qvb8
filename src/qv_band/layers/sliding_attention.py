@@ -16,12 +16,8 @@ NoPE global layers, sigmoid output gate) and hands the attention itself to trans
 """
 from __future__ import annotations
 
-import sys
-
 import torch
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-
-from qv_band.layers import fused_pointwise as _fused
 
 
 def sliding_attention_forward(self, hidden_states, attention_mask=None, position_ids=None,
@@ -40,17 +36,12 @@ def sliding_attention_forward(self, hidden_states, attention_mask=None, position
     k = self.k_norm(k.view(bsz, q_len, self.num_kv_heads, self.head_dim))
     v = v.view(bsz, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
-    if self._qv_sliding and _fused.enabled() and q.is_cuda:
-        # RoPE on local layers only; global layers are NoPE. Fused fp32 RoPE (layers/fused_pointwise.py) on the
-        # (B, T, H, D) layout, before the transpose: one pass instead of ~10 fp32 copies / muls / adds.
+    if self._qv_sliding:
+        # RoPE on local layers only; global layers are NoPE. fp32 RoPE on the (B, T, H, D) layout, before the
+        # transpose (op rope_bthd, bound by the loader: layers/bind).
         cos, sin = self.rotary_emb(v, position_ids)
-        q = _fused.rope_bthd(q, cos, sin).transpose(1, 2)
-        k = _fused.rope_bthd(k, cos, sin).transpose(1, 2)
-    else:
-        q, k = q.transpose(1, 2), k.transpose(1, 2)
-        if self._qv_sliding:                               # RoPE on local layers only; global layers are NoPE
-            cos, sin = self.rotary_emb(v, position_ids)
-            q, k = self._qv_apply_rope(q, k, cos, sin)
+        q, k = self._qv_rope[q.dtype](q, cos, sin), self._qv_rope[k.dtype](k, cos, sin)
+    q, k = q.transpose(1, 2), k.transpose(1, 2)
 
     if past_key_value is not None:
         k, v = past_key_value.update(k, v, self.layer_idx)
@@ -62,12 +53,7 @@ def sliding_attention_forward(self, hidden_states, attention_mask=None, position
 
     if self.config.use_gated_attention:
         gate = self.g_proj(hidden_states)
-        if _fused.enabled() and out.is_cuda and gate.dtype == out.dtype and gate.shape == out.shape:
-            out = _fused.gate_sigmoid(out, gate)           # sigmoid in fp32 either way (gate_full_precision)
-        else:
-            if self.config.gate_full_precision:
-                gate = gate.float()
-            out = out * torch.sigmoid(gate).to(out.dtype)
+        out = self._qv_gate[out.dtype](out, gate)
     return self.o_proj(out), None, past_key_value
 
 
@@ -80,7 +66,6 @@ def install_attention(model, layer_types: list[str], window: int) -> int:
         attn._qv_sliding = sliding
         attn._qv_window = window if sliding else None
         attn.is_causal = True
-        attn._qv_apply_rope = sys.modules[type(attn).__module__].apply_rotary_pos_emb
         attn.forward = sliding_attention_forward.__get__(attn)
         n += 1
     return n

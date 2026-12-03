@@ -50,6 +50,7 @@ unchanged acceptance; draft steps get slower on the 27B/9B (packed GEMMs at
 M=8..16), so dense stays the default.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import copy
 import glob
@@ -155,7 +156,7 @@ class DFlashDrafter:
         if dev.type == "cuda" and dev.index is None:
             # a bare "cuda" is the CALLING thread's current device: the weights load on the main card (current at
             # build time), a later .to(self.device) on the scheduler thread meant cuda:0 (github issue #1)
-            dev = torch.device("cuda", torch.cuda.current_device())
+            dev = torch.device("cuda", qdev.current_device())
         self.device = dev
         self.dtype = dtype
         self.H = cfg["hidden_size"]
@@ -233,14 +234,16 @@ class DFlashDrafter:
             self.sel_proj = w["candidate_selector.hidden_projection.weight"]
             # The two (vocab, r) codebooks (~0.25 GB each dense) stay in host RAM (pinned with a GPU): propose() reads
             # only the candidate rows from them -- exact, a few hundred KB per step.
-            host = lambda t: t.cpu().pin_memory() if torch.cuda.is_available() else t.cpu()
+            host = lambda t: t.cpu().pin_memory() if qdev.is_available() else t.cpu()
             self.sel_pred, self.sel_succ = host(self.sel_pred), host(self.sel_succ)
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if qdev.is_available():
+                qdev.empty_cache()
         del w
 
         self._target_dtype = None   # learnt from the target embedding's output
         self._graph_shared = {}     # device codebooks / cached mask embedding for dflash_graph (shared by forks)
+        from qv_band.decode.dflash_graph import graph_enabled
+        self._graphed = graph_enabled(self)      # a setting that cannot work stops the start here
         self._reset_state()
 
     def _reset_state(self) -> None:
@@ -258,7 +261,7 @@ class DFlashDrafter:
         self._ctx_start = 0      # absolute position of the first valid key
         self._ctx_end = 0        # one past the last observed position
         self.blocks = 0
-        self._graph = None       # dflash_graph.DraftGraph, created lazily; False = capture failed, stay eager
+        self._graph = None       # dflash_graph.DraftGraph, made at the first draft; False: this drafter has none
 
     @property
     def _ctx_k(self):
@@ -551,8 +554,8 @@ class DFlashDrafter:
             return [], None
         if temperature <= 0 and self._graph is not False:
             if self._graph is None:
-                from qv_band.decode.dflash_graph import DraftGraph, graph_enabled
-                self._graph = DraftGraph(self) if graph_enabled(self) else False
+                from qv_band.decode.dflash_graph import DraftGraph
+                self._graph = DraftGraph(self) if self._graphed else False
             if self._graph:
                 toks = self._graph.propose(last_token, start)
                 if toks is not None:

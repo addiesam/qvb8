@@ -16,10 +16,8 @@ default matches what ai_engine' three servers already did, so adopting this
 base is zero-behavior-change for them:
 
     LOG_TAG          the bracketed prefix in QV_SERVE_LOG output
-    MAX_BODY         the request-size limit in bytes, or a 0-arg callable
-                     returning it (llm_server.py derives its limit from
-                     --ctx-size at request time, so it needs the callable
-                     form; most servers use a flat constant)
+    MAX_BODY         the request-size limit in bytes: no limit, unless the
+                     launcher sets QV_MAX_BODY_MB (the same for every server)
     ENABLE_CORS      default True. A server with its own bundled same-origin
                      UI and no browser cross-origin caller (image_gen_server)
                      can set this False to skip the CORS headers and
@@ -41,15 +39,17 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
+
+
+# The one request-size limit of every server: none, unless the launcher sets QV_MAX_BODY_MB.
+MAX_BODY_BYTES = (int(os.environ.get("QV_MAX_BODY_MB", "0")) << 20) or sys.maxsize
 
 
 def _cors_allowlist() -> tuple[bool, set[str]]:
@@ -63,7 +63,7 @@ def _cors_allowlist() -> tuple[bool, set[str]]:
 def peer_closed(sock) -> bool:
     """True when the client has closed its side of `sock`; never blocks. The one check for every server and the
     router (generation stops on it). poll() with POLLRDHUP (Linux) sees the close even with unread bytes still in
-    the socket; a plain select + recv(MSG_PEEK) then reads those bytes, never end-of-file (seen 2026-11-28: a
+    the socket; a plain select + recv(MSG_PEEK) then reads those bytes, never end-of-file (seen a
     one-byte rest kept a left request running). Elsewhere: the peek."""
     import select
     import socket
@@ -81,7 +81,9 @@ def peer_closed(sock) -> bool:
             r, _, _ = select.select([sock], [], [], 0)
             if not r:
                 return False
-        return sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        # socket.socket.recv also for a TLS socket: its own recv() takes no flags, and the bytes of the TLS records
+        # show as well that the connection is open
+        return socket.socket.recv(sock, 1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
     except (BlockingIOError, InterruptedError):
         return False
     except (OSError, ValueError):
@@ -124,7 +126,7 @@ class QVHTTPHandler(BaseHTTPRequestHandler):
     # body) would otherwise pin a server thread forever. Waiting on a generation does not
     # count: the handler is not blocked on the socket while the model runs.
     timeout = int(os.environ.get("QV_SOCKET_TIMEOUT", "120"))
-    MAX_BODY: int | "Callable[[], int]" = 50_000_000
+    MAX_BODY: int = MAX_BODY_BYTES
     ENABLE_CORS = True
 
     def handle(self):
@@ -228,20 +230,16 @@ class QVHTTPHandler(BaseHTTPRequestHandler):
         if not n:
             return {}
         # Reject an oversized request from Content-Length ALONE, before
-        # reading a single byte of the body -- a downstream check (e.g.
-        # llm_server.py's --ctx-size/tokenizer check) may be more precise, but it
-        # only fires AFTER the full body is read into memory and paid for.
-        max_body = self.MAX_BODY() if callable(self.MAX_BODY) else self.MAX_BODY
-        if n > max_body:
-            raise ValueError(self._body_too_large_message(n, max_body))
-        body = json.loads(self.rfile.read(n) or b"{}")
+        # reading a single byte of the body (only with QV_MAX_BODY_MB).
+        if n > self.MAX_BODY:
+            raise ValueError(f"request body is {n} bytes, over the {self.MAX_BODY}-byte limit")
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except MemoryError:                  # this request fails; the server goes on
+            raise ValueError(f"not enough host memory to read a request body of {n} bytes") from None
         if not isinstance(body, dict):
             raise ValueError("request body must be a JSON object")
         return body
-
-    def _body_too_large_message(self, n: int, max_body: int) -> str:
-        """Override to add context (e.g. llm_server.py names --ctx-size)."""
-        return f"request body is {n} bytes, over the {max_body}-byte limit"
 
     def do_OPTIONS(self):
         if not self.ENABLE_CORS:

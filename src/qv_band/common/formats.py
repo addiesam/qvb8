@@ -29,7 +29,6 @@ class FormatSpec:
     linear: type
     embedding: type
     experts: type | None
-    cpu_linear: type | None = None       # CPU-only reader
     # CPU embedding reader, when the format has one whose constructor
     # differs from `embedding` (the earlier format's takes mmap_file/cache_rows, not
     # device). None means `embedding` already works on CPU (QVB8's does:
@@ -54,26 +53,15 @@ _REGISTRY: dict[str, FormatSpec] = {}
 def _build_registry() -> None:
     if _REGISTRY:
         return
-    def _opt(mod: str, cls: str):
-        """Import a backend class if its module is available."""
-        try:
-            return getattr(__import__(mod, fromlist=[cls]), cls)
-        except Exception:
-            return None
-
     from qv_band.formats.qvb8.module import QVBandLinearV8
     from qv_band.formats.qvb8.embedding import QVBandEmbeddingV8
     def _decode_v8(lin):
-        from qv_band.formats.qvb8.module import _load_ext
-        return _load_ext().decode(lin.ids, lin.min_s, lin.nbits, lin.bit_off,
-                                  lin.in_features, lin.tau_s,
-                                  lin.esc_idx, lin.esc_vals)
+        from qv_band.backends import open as open_backend
+        return open_backend(lin.ids.device).decode_linear(lin)
 
-    from qv_band.formats.qvb8.backends_experts import (QVBandExpertsV8,
-                                                 QVBandLinearCPUV8)
+    from qv_band.formats.qvb8.backends_experts import QVBandExpertsV8
     _REGISTRY["qvb8"] = FormatSpec("qvb8", QVBandLinearV8,
                                    QVBandEmbeddingV8, QVBandExpertsV8,
-                                   cpu_linear=QVBandLinearCPUV8,
                                    decoder=_decode_v8)
     # fp8n/fp8q (native hardware FP8, FP8Linear/FP8Experts) moved to the
     # separate qv_band_fp8 repo -- this repo stays pure bf16 (QVB8).
@@ -96,9 +84,12 @@ def _build_registry() -> None:
     from qv_band.formats.qvb8r.fuse import fuse_same_input
     # qvbq: NVFP4 / FP8 checkpoint codes kept bit-exact (restore nvfp4 / fp8, max_err 0),
     # decoded inside the matmul from the code's own formula (formats/qvbq).
-    from qv_band.formats.qvbq import QVBQLinear, QVBQEmbedding, QVBQExperts, decode_linear
-    _REGISTRY["qvbq"] = FormatSpec("qvbq", QVBQLinear, QVBQEmbedding, QVBQExperts,
-                                  decoder=decode_linear)
+    # Its kernels are Triton only: where Triton is not installed (Windows, Intel GPU) the format does not exist.
+    import importlib.util
+    if importlib.util.find_spec("triton") is not None:
+        from qv_band.formats.qvbq import QVBQLinear, QVBQEmbedding, QVBQExperts, decode_linear
+        _REGISTRY["qvbq"] = FormatSpec("qvbq", QVBQLinear, QVBQEmbedding, QVBQExperts,
+                                      decoder=decode_linear)
     _REGISTRY["qvb8r"] = FormatSpec("qvb8r", QVBandLinearV8R,
                                     QVBandEmbeddingV8R, None,
                                     # fp32 band value (escapes exact); decode_pack rounds ONCE to the dtype asked for
@@ -144,19 +135,17 @@ def decode_pack(path: str, spec: FormatSpec | None = None,
     and each grew its own dense() method, which put a packing-time concern
     on the inference hot-path class and duplicated the same idea twice.
 
-    `spec` defaults to the format the file extension names. A QVB8 pack on
-    `device="cpu"` is decoded by the CPU reader (numpy): the CUDA decode kernel
-    must never be handed host tensors (it faults with an illegal memory access).
+    `spec` defaults to the format the file extension names. The pack is restored by the Backend of `device` (the
+    format's decoder), the same restore on every hardware.
     """
     import torch
     dtype = torch.bfloat16 if dtype is None else dtype
     if spec is None:
         spec = get_format(path.rsplit(".", 1)[-1])
-    if str(device).startswith("cpu") and spec.name in ("qvb8", "qvband"):
-        return spec.cpu_linear.from_packfile(path)._weights().to(dtype)
-    decode = require(spec, "decoder")
+    decode = require(spec, "decoder")          # the Backend of the device restores it (qvb8: every Backend can)
     # A format without a CPU reader (qvb8r: rANS decoded by CUDA kernels) is decoded on the GPU and handed back on the host.
-    run_on = "cuda" if str(device).startswith("cpu") and torch.cuda.is_available() else device
+    cpu_reads = spec.name in ("qvb8", "qvband")
+    run_on = "cuda" if str(device).startswith("cpu") and not cpu_reads and torch.cuda.is_available() else device
     lin = spec.linear.from_packfile(path, device=run_on)
     try:
         W = decode(lin).to(dtype)

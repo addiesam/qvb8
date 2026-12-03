@@ -4,6 +4,8 @@
 
 > 💖 **Free and open. [Sponsor Dr. Addie Sam on GitHub](https://github.com/sponsors/addiesam) to unlock the next models and tests.**
 
+> 🚀 **New: support for the [DeepONet Drafter](https://huggingface.co/addiesam/Qwen-DeepONet-Drafter-preview).** One **142 MB** folder serves **Qwen3.5-0.8B, Qwen3.5-9B and Qwen3.8-27B**, and its drafting cost is **O(1) in context length**: it has no attention and no KV cache, so a 50k-token prompt costs the same to draft as a short one. Up to **1.75x faster** on Qwen3.5-9B (n-gram + DeepONet), lossless (the target checks every token). [Details and speed table](#whats-new-in-v150).
+
 QVB8 uses certified L∞-bounded compression to run massive AI models on limited hardware at near-bf16 quality. Every weight, cache and state stays within a user-defined worst-case error bound (τ), and models run directly from their packed size, with no VRAM expansion.
 
 | **4.0x smaller: 54 GB → 13.6 GB** | **2.5x smaller: 54 GB → 21.6 GB, +0.08% perplexity** | **Real work, no round limit** |
@@ -24,6 +26,9 @@ You pick τ. A small τ keeps the model almost the same as the original. A bigge
 
 - **A full serving engine, not just a format:**
   - **One speculative-decoding layer for every model:** it measures the drafter's acceptance and the card's step cost, so a badly predicted text costs no extra time.
+  - **DeepONet Drafter supported:** a 142 MB folder serves Qwen3.5-0.8B, Qwen3.5-9B and Qwen3.8-27B; drafting is O(1) in context length (no attention, no KV cache); up to 1.75x speed on the 9B.
+  - **Drafters as plug-ins:** DFlash / DFlash2, n-gram, and the DeepONet drafter.
+  - **Plug-in structure:** a new model, drafter or hardware backend is one adapter / module; the framework is shared.
   - **CUDA-graph decoding** on fixed request slots.
   - **Tensor / data / pipeline parallel** across mixed GPUs, on one machine or many.
   - **An OpenAI-compatible API**, with a router in front of any number of servers.
@@ -54,6 +59,35 @@ You pick τ. A small τ keeps the model almost the same as the original. A bigge
   - **Autonomous software engineering:** an OpenAI-compatible API driving VS Code + Cline for 600+ rounds.
   - **End-to-end media pipelines:** script, images, video and voice on limited hardware, because every model in the chain is compressed.
   - **Long history:** older history moves to system RAM, so a long session keeps going.
+
+## What's new in v1.5.0
+
+- **DeepONet drafter (preview): one small drafter for several models.** A speculative-decoding drafter trained with DeepONet: a shared core plus a thin adapter per target, all in one 142 MB folder that serves **Qwen3.5-0.8B, Qwen3.5-9B and Qwen3.8-27B**. The engine picks the adapter that fits the loaded model (by hidden size, layers and vocabulary); a model the folder does not serve is refused at start with the list. It reads the target's hidden states and drafts 7 tokens in one step (about 3 ms). **Drafting is O(1) in context length:** it only looks at the last few positions of the hidden states, with no attention over the context and no KV cache, so a 50k-token prompt costs the same to draft as a short one. Every token is still checked by the target, so the output is the target's own. Measured on 30 recorded Cline requests, greedy:
+
+  | Target | Plain | n-gram | DeepONet | n-gram + DeepONet |
+  |---|---|---|---|---|
+  | Qwen3.5-0.8B | 50.8 tok/s | 57.0 (1.12x) | 58.3 (1.15x) | **68.2 (1.34x)** |
+  | Qwen3.5-9B | 13.1 | 17.4 (1.33x) | 21.2 (1.62x) | **22.9 (1.75x)** |
+  | Qwen3.8-27B | 5.2 | 6.0 (1.15x) | 6.9 (1.33x) | **7.2 (1.38x)** |
+
+  One machine, one run each. On the 27B a dedicated DFlash2 drafter is still faster; on the 9B the DeepONet drafter was ahead. It is a preview: training is not finished.
+
+  ```bash
+  MODEL=./models/Qwen3.5-9B_qvb8_1e-3_fp16 DRAFTER=n-gram_with_deeponet DRAFT=./models/Qwen-DeepONet-Drafter-preview DRAFT_K=7 \
+    scripts/qwen_server.sh start
+  ```
+
+- **A plug-in structure for new models and new algorithms.** Every model difference now goes through a small, named interface, and the framework (server, batching, speculative layer, KV cache, router, parallel modes) is written once:
+  - **Model adapter** (`qv_band/models/<name>/adapter.py`): the facts of one model family (how to build it, which layer kinds, its TP cut, its defaults). The engine never tests for a model name.
+  - **Chat format** (`qv_band/engine/chat_format.py`): how a model writes reasoning and tool calls. Qwen's convention is the default; Ripple and Inkling subclass it.
+  - **Drafter plug-in** (`qv_band/decode/drafters/<name>`): one module per drafter (`build`, optional `default_k`, `split_tp` for tensor parallel). `n-gram_with_<name>` works for every drafter that can be copied per request. Shipped: `n-gram`, `dflash` (DFlash / DFlash2 / DSpine), `deeponet`, and `dspark` (a model's own bundled head).
+  - **Backend** (`qv_band/backends/<hardware>`): one class per kind of hardware (memory, streams, graphs, kernels), chosen once at start.
+  - The LLM server is split into three parts that any model shares: HTTP (`llm_server.py`), loading and prompts (`llm_model.py`), and the batching runtime (`llm_runtime.py`).
+
+  How to add a model, a drafter or a backend: [DESIGN.md, section 6](DESIGN.md#6-extending-the-engine-plug-ins).
+- **`--draft` default from the drafter:** when `--draft` is not given, a block drafter drafts its whole block (DFlash: block size − 1, DeepONet: K). The `.sh` launchers still set `DRAFT_K` explicitly.
+
+There is no v1.4.0.
 
 ## What's new in v1.3.1
 
@@ -97,6 +131,9 @@ MODEL=./models/Qwen3.8-27B_qvb8_1e-3_fp16 DRAFT=./models/Qwen3.8-27B-DFlash2_qvb
 
 | Model | τ | Original (bf16) | QVB8 packed (ratio) | QVB8R packed (ratio) | Perplexity vs bf16 |
 |---|---|---|---|---|---|
+| Qwen3.5-0.8B | 1e-3 | 1.75 GB | 0.82 GB (2.1x) | 0.76 GB (2.3x) | [sponsor to measure](https://github.com/sponsors/addiesam) |
+| [Qwen3.5-9B](https://huggingface.co/addiesam/Qwen3.5-9B_qvb8_1e-3) | 1e-3 | 19.3 GB | 8.1 GB (2.4x) | 6.7 GB (2.9x) | [sponsor to measure](https://github.com/sponsors/addiesam) |
+| [**Qwen-DeepONet-Drafter-preview**](https://huggingface.co/addiesam/Qwen-DeepONet-Drafter-preview) (one drafter for Qwen3.5-0.8B, Qwen3.5-9B, Qwen3.8-27B) | — | 142 MB (not packed) | — | — | — |
 | [Qwen3.8-27B](https://huggingface.co/collections/addiesam/qwem38-27b) | 5e-4 | 54 GB | 25.2 GB (2.1x) | 20.8 GB (2.6x) | +0.18% (7.0641 vs 7.0517) |
 | [Qwen3.8-27B](https://huggingface.co/collections/addiesam/qwem38-27b) | 1e-3 | 54 GB | 21.6 GB (2.5x) | 17.2 GB (3.1x) | +0.08% (7.0570 vs 7.0517) |
 | [Qwen3.8-27B](https://huggingface.co/collections/addiesam/qwem38-27b) | 2e-3 | 54 GB | 18.8 GB (2.9x) | 13.6 GB (4.0x) | +4.3% (7.3549 vs 7.0517) |
@@ -113,8 +150,8 @@ MODEL=./models/Qwen3.8-27B_qvb8_1e-3_fp16 DRAFT=./models/Qwen3.8-27B-DFlash2_qvb
 | [SenseNova-Loop-9B](https://huggingface.co/addiesam/SenseNova-Loop-9B-QVB8-5e-4) | 5e-4 | 19 GB | 8.8 GB (2.2x) | [sponsor to calibrate](https://github.com/sponsors/addiesam) | [sponsor to measure](https://github.com/sponsors/addiesam) |
 | [SenseNova-Loop-9B](https://huggingface.co/addiesam/SenseNova-Loop-9B-QVB8-1e-3) | 1e-3 | 19 GB | 7.7 GB (2.5x) | [sponsor to calibrate](https://github.com/sponsors/addiesam) | [sponsor to measure](https://github.com/sponsors/addiesam) |
 | [SenseNova-Loop-9B DFlash2](https://huggingface.co/addiesam/SenseNova-Loop-9B-DFlash2-QVB8-5e-4) | 5e-4 | 1.9 GB | 0.9 GB (2.1x) | [sponsor to calibrate](https://github.com/sponsors/addiesam) | — |
-| [Inkling-2-Mini](https://huggingface.co/addiesam/Inkling-2-Mini-QVB8-5e-4) | 5e-4 | 19 GB | 18 GB (1.1x) | [sponsor to calibrate](https://github.com/sponsors/addiesam) | [sponsor to measure](https://github.com/sponsors/addiesam) |
-| [Inkling-2-Mini](https://huggingface.co/addiesam/Inkling-2-Mini-QVB8-1e-3) | 1e-3 | 19 GB | 18 GB (1.1x) | [sponsor to calibrate](https://github.com/sponsors/addiesam) | [sponsor to measure](https://github.com/sponsors/addiesam) |
+| [Inkling-2-Mini](https://huggingface.co/addiesam/Inkling-2-Mini-QVB8-5e-4) | 5e-4 | 19 GB | 18.8 GB (1.0x) | [sponsor to calibrate](https://github.com/sponsors/addiesam) | [sponsor to measure](https://github.com/sponsors/addiesam) |
+| [Inkling-2-Mini](https://huggingface.co/addiesam/Inkling-2-Mini-QVB8-1e-3) | 1e-3 | 19 GB | 18.7 GB (1.0x) | [sponsor to calibrate](https://github.com/sponsors/addiesam) | [sponsor to measure](https://github.com/sponsors/addiesam) |
 
 ### Image, video and audio models (unreleased: published once the [donation](https://github.com/sponsors/addiesam) target is reached)
 
@@ -153,33 +190,28 @@ git clone https://github.com/addiesam/qvb8.git && cd qvb8
 hf download addiesam/<model card> --local-dir ./models/<model card>
 ```
 
-### Scenario 1: Quick Try Qwen3.5-9B using the QVB8 Inference Engine
+### Scenario 1: Quick Try Qwen3.5-9B using the QVB8 Inference Engine (8 GB required)
 
-**Use when:** you want to try the engine in about 10 minutes on any NVIDIA card with 16 GB or more.
+**Use when:** you want to try the engine in about 10 minutes on any NVIDIA card with 8 GB or more.
 
 **Download the models:** (download and save all model files to a folder)
 
 | Model type | Model | Size | Hugging Face (download) |
 |---|---|---|---|
-| LLM | Qwen3.5-9B (τ = 1e-3, QVB8) | 7.6 GB | [addiesam/Qwen3.5-9B_qvb8_1e-3_fp16](https://huggingface.co/addiesam/Qwen3.5-9B_qvb8_1e-3_fp16) |
-| DFlash | Qwen3.5-9B DFlash (τ = 1e-3, QVB8) | 1.4 GB | [addiesam/Qwen3.5-9B-DFlash_qvb8_1e-3](https://huggingface.co/addiesam/Qwen3.5-9B-DFlash_qvb8_1e-3) |
+| LLM | Qwen3.5-9B (τ = 1e-3, QVB8R) | 6.7 GB | [addiesam/Qwen3.5-9B_qvb8r_1e-3](https://huggingface.co/addiesam/Qwen3.5-9B_qvb8r_1e-3) |
+| DeepONet drafter | Qwen-DeepONet-Drafter-preview (one drafter for Qwen3.5-0.8B, 9B and Qwen3.8-27B) | 142 MB | [addiesam/Qwen-DeepONet-Drafter-preview](https://huggingface.co/addiesam/Qwen-DeepONet-Drafter-preview) |
 
 ```bash
-hf download addiesam/Qwen3.5-9B_qvb8_1e-3_fp16 --local-dir ./models/Qwen3.5-9B_qvb8_1e-3_fp16
-hf download addiesam/Qwen3.5-9B-DFlash_qvb8_1e-3 --local-dir ./models/Qwen3.5-9B-DFlash_qvb8_1e-3
-```
-
-Or download both with one command:
-
-```bash
-./qvb8 get qwen-9b
+hf download addiesam/Qwen3.5-9B_qvb8r_1e-3 --local-dir ./models/Qwen3.5-9B_qvb8r_1e-3
+hf download addiesam/Qwen-DeepONet-Drafter-preview --local-dir ./models/Qwen-DeepONet-Drafter-preview
 ```
 
 **Run:**
 
 ```bash
 # starts the QVB8 Inference server (OpenAI-compatible mode) on port 8080 (first start: a few minutes)
-./qvb8 start qwen-9b
+MODEL=./models/Qwen3.5-9B_qvb8r_1e-3 DRAFTER=n-gram_with_deeponet DRAFT=./models/Qwen-DeepONet-Drafter-preview DRAFT_K=7 \
+  scripts/qwen_server.sh start
 ```
 
 **Chat in the terminal:**
@@ -191,14 +223,14 @@ Or download both with one command:
 **Stop the server:**
 
 ```bash
-./qvb8 stop
+scripts/qwen_server.sh stop
 ```
 
 ---
 
-### Scenario 2: runs Qwen3.8-27B on one 16 GB card (like a V100)
+### Scenario 2: runs Qwen3.8-27B on one 16 GB card (like a V100), with the KV cache offloaded to DRAM
 
-**Use when:** you have one 16 GB card (like a V100) and want the 27B model.
+**Use when:** you have one 16 GB card (like a V100) and want the 27B model. The 13.6 GB model leaves little VRAM, so the **KV cache is offloaded to system RAM (DRAM)**: only the newest 4096 tokens stay on the card and the older history moves to DRAM (about 4 GB of DRAM for 150k tokens). Keep several GB of system RAM free.
 
 **Download the models:** (download and save all model files to a folder)
 
@@ -224,7 +256,7 @@ Or download both with one command:
 # starts the QVB8 Inference server (OpenAI-compatible mode) on port 8080 (first start: a few minutes); the 16 GB card options are set for you
 ./qvb8 start qwen-27b
 
-# the same start by hand
+# the same start by hand (--kv-window / --kv-cold-block: DRAM offload of the KV cache; --prefix-store host: saved prefixes in DRAM)
 MODEL=./models/Qwen3.8-27B_qvb8r_2e-3_fp16 DRAFT=./models/Qwen3.8-27B-DFlash2_qvb8r_5e-3_fp16 DRAFT_K=7 \
 QVB8_MLP_GRAPH=1 QV_HOST_EMBED=1 QV_DRAFT_CTX=2048 ATTN=sdpa MAX_LIVE=1 scripts/qwen_server.sh start \
   --prefill-chunk 512 --kv-window 4096 --kv-cold-block 8192 --prefix-store host --vision-tower host

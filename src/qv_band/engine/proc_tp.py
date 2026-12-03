@@ -2,7 +2,7 @@
 
 engine/tp_target.TPTarget runs the cards as threads of one process with an all-reduce through a thread barrier: simple,
 but the cards' Python share one GIL and that all-reduce cannot sit inside a CUDA graph. Here every card is its own
-process (torchrun --nproc-per-node N); the model's tp.all_reduce is NCCL (formats/qvb8/tp.TPGroup), so a static decode step
+process (torchrun --nproc-per-node N); the model's tp.all_reduce is NCCL (parallel/group.TPGroup), so a static decode step
 (engine/static_decode) captures the whole step -- all-reduces included -- as one graph per card.
 
     rank 0      the server: engine, HTTP, tokenizer. Its target is ProcTPTarget, the usual BatchTarget surface (+ a
@@ -23,6 +23,7 @@ loaded on the host), so the pool holds {"ranks": [share of rank 0, share of rank
 only its own share and every rank rebuilds the state under the same handle.
 """
 from __future__ import annotations
+from qv_band.backends import device as qdev
 
 import io
 import os
@@ -31,14 +32,72 @@ import weakref
 import torch
 import torch.distributed as dist
 
+from qv_band.common.recover import free_memory
+from qv_band.parallel import guard
+
 
 def setup(device):
     """The NCCL group of the cards (TPGroup) + a gloo group for the commands; call on EVERY rank, same order."""
-    from qv_band.formats.qvb8.tp import init_distributed
-    torch.cuda.set_device(torch.device(device))
+    from qv_band.parallel.group import init_distributed
+    qdev.set_device(torch.device(device))
     tp = init_distributed(device)
-    ctrl = dist.new_group(backend="gloo")
+    from qv_band.parallel.link_group import LinkGroup
+    ctrl = LinkCtrl(tp) if isinstance(tp, LinkGroup) else DistCtrl(dist.new_group(backend="gloo"), tp.rank)
     return tp, ctrl
+
+
+class DistCtrl:
+    """Rank 0's commands and the followers' answers (python objects) over a gloo group."""
+
+    def __init__(self, group, rank):
+        self.group, self.rank = group, rank
+
+    def broadcast(self, objs):
+        dist.broadcast_object_list(objs, src=0, group=self.group)
+
+    def gather(self, obj, out):
+        dist.gather_object(obj, out, dst=0, group=self.group)
+
+    def scatter(self, out, inp):
+        dist.scatter_object_list(out, inp, src=0, group=self.group)
+
+
+class LinkCtrl:
+    """The same over the TP links of QV_TP_XNODE=link (machines with no common torch process group)."""
+
+    def __init__(self, tp):
+        self.tp, self.rank, self.world = tp, tp.rank, tp.world
+
+    @staticmethod
+    def _t(obj):
+        import pickle
+        return torch.frombuffer(bytearray(pickle.dumps(obj)), dtype=torch.uint8)
+
+    @staticmethod
+    def _o(t):
+        import pickle
+        return pickle.loads(bytes(t.numpy()))
+
+    def broadcast(self, objs):
+        if self.rank == 0:
+            for r in range(1, self.world):
+                self.tp.links[r].send("ctrl_b", None, {"x": self._t(list(objs))})
+        else:
+            objs[:] = self._o(self.tp._take(0, "ctrl_b"))
+
+    def gather(self, obj, out):
+        if self.rank == 0:
+            out[:] = [obj] + [self._o(self.tp._take(r, "ctrl_g")) for r in range(1, self.world)]
+        else:
+            self.tp.links[0].send("ctrl_g", None, {"x": self._t(obj)})
+
+    def scatter(self, out, inp):
+        if self.rank == 0:
+            for r in range(1, self.world):
+                self.tp.links[r].send("ctrl_s", None, {"x": self._t(inp[r])})
+            out[0] = inp[0]
+        else:
+            out[0] = self._o(self.tp._take(0, "ctrl_s"))
 
 
 def _cpu(x):
@@ -93,7 +152,7 @@ class ProcTPTarget(torch.nn.Module):
     # -- commands -------------------------------------------------------------------------------------------------
     def _send(self, op, *args):
         dead, self._dead = self._dead, []          # swap FIRST: a handle freed while this message is pickled goes next time
-        dist.broadcast_object_list([(op, args, dead)], src=0, group=self.ctrl)
+        self.ctrl.broadcast([(op, args, dead)])
 
     def _handle(self, state):
         h = _Handle()
@@ -112,11 +171,13 @@ class ProcTPTarget(torch.nn.Module):
     # -- BatchTarget ---------------------------------------------------------------------------------------------
     def new_state(self):
         self._send("new", self._next)
-        return self._handle(self.local.new_state())
+        with guard.region():
+            return self._handle(self.local.new_state())
 
     def clone_state(self, h):
         self._send("clone", h.id, self._next)
-        return self._handle(self.local.clone_state(self._states[h.id]))
+        with guard.region():
+            return self._handle(self.local.clone_state(self._states[h.id]))
 
     def state_nbytes(self, h):
         return self.local.state_nbytes(self._states[h.id]) * self.world
@@ -125,15 +186,12 @@ class ProcTPTarget(torch.nn.Module):
     def export_state(self, h):
         self._send("export", h.id)
         own, err = None, None
-        with _fatal_oom(0):
-            try:                                          # the followers wait in the gather below: always reach it
-                own = self.local.export_state(self._states[h.id])
-            except torch.OutOfMemoryError:
-                raise
-            except Exception as e:                        # noqa: BLE001
-                err = e
-            got = [None] * self.world
-            dist.gather_object(None, got, dst=0, group=self.ctrl)
+        try:                                              # the followers wait in the gather below: always reach it
+            own = self.local.export_state(self._states[h.id])
+        except Exception as e:                            # noqa: BLE001
+            err = e
+        got = [None] * self.world
+        self.ctrl.gather(None, got)
         if err is not None:
             raise err
         if any(b is None for b in got[1:]):
@@ -146,15 +204,15 @@ class ProcTPTarget(torch.nn.Module):
             raise ValueError(f"a pool entry of {len(shares)} ranks, this target has {self.world}")
         packed = [None] + [_pack(x) for x in shares[1:]]  # before the command: nothing may fail between it and the scatter
         self._send("import", self._next)
-        dist.scatter_object_list([None], packed, src=0, group=self.ctrl)
-        with _fatal_oom(0):
+        self.ctrl.scatter([None], packed)
+        with guard.region():
             return self._handle(self.local.import_state(shares[0], device))
 
     def forward(self, rows):
         msg = [(r[0].id, list(r[1]), None if len(r) < 3 or r[2] is None else (list(map(int, r[2][0])), _cpu(r[2][1])))
                for r in rows]
         self._send("fwd", msg)
-        with _fatal_oom(0):
+        with guard.region():
             return self.local.forward([(self._states[r[0].id],) + tuple(r[1:]) for r in rows])
 
     # -- engine/spec.py protocol: rank 0 drafts (its own drafter), every card verifies and keeps --------------------
@@ -175,12 +233,13 @@ class ProcTPTarget(torch.nn.Module):
 
     def spec_verify(self, rows):
         self._send("spec_verify", [(h.id, list(toks)) for h, toks in rows])
-        with _fatal_oom(0):
+        with guard.region():
             return self.local.spec_verify([(self._states[h.id], toks) for h, toks in rows])
 
     def spec_keep(self, rows):
         self._send("spec_keep", [(h.id, int(k)) for h, k in rows])
-        self.local.spec_keep([(self._states[h.id], k) for h, k in rows])
+        with guard.region():
+            self.local.spec_keep([(self._states[h.id], k) for h, k in rows])
 
     # -- static decode: one stepper per card, driven together ----------------------------------------------------
     def static_stepper(self, reserve=None, slots=None, max_len=None):
@@ -189,28 +248,28 @@ class ProcTPTarget(torch.nn.Module):
     def prefill_peak(self, tokens):
         """The largest bytes one prefill of `tokens` tokens takes above what each card holds now (a scratch state)."""
         self._send("peak_reset")
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        base = torch.cuda.memory_allocated()
-        torch.cuda.reset_peak_memory_stats()
+        qdev.synchronize()
+        qdev.empty_cache()
+        base = qdev.allocated()
+        qdev.reset_peak()
         h = self.new_state()
         self.forward([(h, [0] * int(tokens))])
-        torch.cuda.synchronize()
-        own = torch.cuda.max_memory_allocated() - base
+        qdev.synchronize()
+        own = qdev.peak() - base
         del h
         self._send("peak")
         got = [None] * self.world
-        dist.gather_object(None, got, dst=0, group=self.ctrl)
-        torch.cuda.empty_cache()
+        self.ctrl.gather(None, got)
+        qdev.empty_cache()
         return max([own] + [int(x) for x in got[1:]])
 
     def free_bytes(self):
         """The tightest card's free bytes."""
         self._send("mem")
-        torch.cuda.empty_cache()
+        qdev.empty_cache()
         got = [None] * self.world
-        dist.gather_object(None, got, dst=0, group=self.ctrl)
-        return min([torch.cuda.mem_get_info()[0]] + [int(x) for x in got[1:]])
+        self.ctrl.gather(None, got)
+        return min([qdev.memory()[0]] + [int(x) for x in got[1:]])
 
 
 class _ProcStepper:
@@ -224,19 +283,19 @@ class _ProcStepper:
         self.local = StaticStepper(proxy.local, slots, max_len, reserve=reserve)
         proxy._send("st_init", self.local.slots, self.local.max_len, self.local.reserve)
         got = [None] * proxy.world
-        dist.gather_object(None, got, dst=0, group=proxy.ctrl)
+        proxy.ctrl.gather(None, got)
         fits = [(self.local.slots, self.local.max_len)] + [tuple(x) for x in got[1:]]
         agreed = (min(f[0] for f in fits), min(f[1] for f in fits))
         proxy._send("st_size", agreed)
         if agreed[0] == 0:                                # a card has no room at all: every card decodes eagerly
             if hasattr(proxy.local, "static_free"):
                 proxy.local.static_free()
-            torch.cuda.empty_cache()
+            qdev.empty_cache()
             raise RuntimeError("static decode: a follower card has no room for the slots")
         if agreed != (self.local.slots, self.local.max_len):
             if hasattr(proxy.local, "static_free"):
                 proxy.local.static_free()
-            torch.cuda.empty_cache()
+            qdev.empty_cache()
             self.local = StaticStepper(proxy.local, agreed[0], agreed[1], shrink=False, reserve=self.local.reserve)
         self.slots, self.max_len = self.local.slots, self.local.max_len
 
@@ -246,7 +305,7 @@ class _ProcStepper:
 
     def warm(self):
         self.p._send("st_warm")
-        with _fatal_oom(0):
+        with guard.region():
             self.local.warm()
 
     def close(self):
@@ -261,72 +320,70 @@ class _ProcStepper:
     def release(self, slot):
         self.local.release(slot)
 
+    def release_all(self):
+        self.local.release_all()
+
     def load(self, slot, h):
         self.p._send("st_load", slot, h.id)
-        with _fatal_oom(0):
+        with guard.region():
             self.local.load(slot, self.p._states[h.id])
 
     def step(self, toks):
         self.p._send("st_step", dict(toks))
-        with _fatal_oom(0):
+        with guard.region():
             return self.local.step(toks)
 
     def spec(self, rows):
         """StaticStepper.spec with the other cards: they run the measure / verify / commit phases (the all-reduces)
         with rank 0's inputs; the proposal and the plan are rank 0's."""
         L, p = self.local, self.p
-        with _fatal_oom(0):
-            if not L.planner.vcost:
-                p._send("sp_measure", min(rows))
+        if not L.planner.vcost:
+            p._send("sp_measure", min(rows))
+            with guard.region():
                 L._spec_measure(min(rows))
-            order, drafts, dists = L._spec_plan(rows)
-            R, inputs = L._spec_rows(order, rows, drafts)
-            p._send("sp_verify", R, inputs)
+        order, drafts, dists = L._spec_plan(rows)            # rank 0 alone: the others wait for a command
+        R, inputs = L._spec_rows(order, rows, drafts)
+        p._send("sp_verify", R, inputs)
+        with guard.region():
             L._spec_load(inputs)
             L._spec_verify(R)
-            out, keep = L._spec_accept(order, drafts, inputs, R, rows, dists)
-            p._send("sp_commit", keep)
+        out, keep = L._spec_accept(order, drafts, inputs, R, rows, dists)
+        p._send("sp_commit", keep)
+        with guard.region():
             L._spec_commit(keep)
         return out
 
 
-class _fatal_oom:
-    """Out of memory on ONE card in the middle of a command: the other cards wait in a collective this card never joins
-    (and would read the next command out of step). Stop this process with the reason; torchrun then stops the others."""
-
-    def __init__(self, rank):
-        self.rank = rank
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, et, e, tb):
-        if et is not None and issubclass(et, torch.OutOfMemoryError):
-            print(f"[proc-tp] card {self.rank} out of memory during a command ({e}); stopping: the cards would run "
-                  f"out of step", flush=True)
-            os._exit(1)
-        return False
+# The commands that compute. Rank 0 runs its part in a region too, one for one: any of them may fail on one card.
+_REGION_OPS = frozenset(("new", "clone", "import", "fwd", "st_warm", "st_load", "st_step", "sp_measure", "sp_verify",
+                         "sp_commit", "spec_verify", "spec_keep"))
 
 
 def serve_follower(local, ctrl):
     """Rank > 0: run rank 0's commands on this card until it quits (or dies)."""
+    from qv_band.run.start_plan import bind_loaded
+    bind_loaded()                          # nothing on this card changes a setting after this
     f = _Follower(local, ctrl)
     while True:
         msg = [None]
-        dist.broadcast_object_list(msg, src=0, group=ctrl)
+        ctrl.broadcast(msg)
         op, args, dead = msg[0]
         for i in dead:
             f.states.pop(i, None)
         if op == "quit":
             return
-        # an ordinary error (a request the model refuses) raises on rank 0 too, at the same point: rank 0's scheduler
-        # fails that request and serves on, so this card must too -- crashing here would leave rank 0 sending to a dead
-        # card. Out of memory is different (one card only): _fatal_oom stops the service.
+        # A failed command failed on every card (parallel/guard): rank 0's scheduler fails that request and serves on,
+        # and so does this card.
         try:
-            with _fatal_oom(f.rank):
+            if op in _REGION_OPS:
+                got = f.receive(op)
+                with guard.region():
+                    f.run(op, args, got)
+            else:
                 f.run(op, args)
         except Exception as e:                          # noqa: BLE001
             print(f"[proc-tp] card {f.rank}: {op} failed: {e!r}", flush=True)
+            free_memory(e)
 
 
 class _Follower:
@@ -335,11 +392,19 @@ class _Follower:
 
     def __init__(self, local, ctrl):
         self.local, self.ctrl = local, ctrl
-        self.dev = torch.cuda.current_device()
-        self.rank = dist.get_rank()
+        self.dev = qdev.current_device()
+        self.rank = ctrl.rank
         self.states, self.stepper, self.reserve = {}, None, None
 
-    def run(self, op, args):
+    def receive(self, op):
+        """What a command brings besides its arguments, taken before its region starts (rank 0 is sending it)."""
+        if op != "import":
+            return None
+        got = [None]
+        self.ctrl.scatter(got, None)
+        return got[0]
+
+    def run(self, op, args, got=None):
         from qv_band.engine.static_decode import StaticStepper
         local, ctrl, states = self.local, self.ctrl, self.states
         if op == "new":
@@ -352,16 +417,12 @@ class _Follower:
         elif op == "export":
             try:
                 b = _pack(local.export_state(states[args[0]]))
-            except torch.OutOfMemoryError:
-                raise
             except Exception as e:                        # noqa: BLE001 -- rank 0 is waiting in the gather
                 print(f"[proc-tp] export failed here: {e!r}", flush=True)
                 b = None
-            dist.gather_object(b, None, dst=0, group=ctrl)
+            ctrl.gather(b, None)
         elif op == "import":
-            got = [None]
-            dist.scatter_object_list(got, None, src=0, group=ctrl)
-            states[args[0]] = local.import_state(_unpack(got[0]), f"cuda:{self.dev}")
+            states[args[0]] = local.import_state(_unpack(got), f"cuda:{self.dev}")
         elif op == "st_init":                             # rank 0's proposal: shrink to what fits here, answer
             try:
                 self.stepper = StaticStepper(local, args[0], args[1], reserve=args[2])
@@ -370,13 +431,13 @@ class _Follower:
             except Exception as e:                        # noqa: BLE001 -- no size fits (or the init failed): agree on none
                 print(f"[proc-tp] static slots: {e!r}", flush=True)
                 self.stepper, fit = None, (0, 0)
-            dist.gather_object(fit, None, dst=0, group=ctrl)
+            ctrl.gather(fit, None)
         elif op == "st_size":                             # the (slots, context) every card agreed on
             n, ml = args[0]
             if self.stepper is None or (self.stepper.slots, self.stepper.max_len) != (n, ml):
                 if hasattr(local, "static_free"):
                     local.static_free()
-                torch.cuda.empty_cache()
+                qdev.empty_cache()
                 self.stepper = StaticStepper(local, n, ml, shrink=False, reserve=self.reserve) if n else None
         elif op == "st_warm":
             self.stepper.warm()
@@ -384,17 +445,17 @@ class _Follower:
             self.stepper.close()
             self.stepper = None
         elif op == "peak_reset":
-            torch.cuda.synchronize()
-            torch.cuda.empty_cache()
-            self.peak_base = torch.cuda.memory_allocated()
-            torch.cuda.reset_peak_memory_stats()
+            qdev.synchronize()
+            qdev.empty_cache()
+            self.peak_base = qdev.allocated()
+            qdev.reset_peak()
         elif op == "peak":
-            torch.cuda.synchronize()
-            dist.gather_object(torch.cuda.max_memory_allocated() - self.peak_base, None, dst=0, group=ctrl)
-            torch.cuda.empty_cache()
+            qdev.synchronize()
+            ctrl.gather(qdev.peak() - self.peak_base, None)
+            qdev.empty_cache()
         elif op == "mem":
-            torch.cuda.empty_cache()
-            dist.gather_object(torch.cuda.mem_get_info()[0], None, dst=0, group=ctrl)
+            qdev.empty_cache()
+            ctrl.gather(qdev.memory()[0], None)
         elif op == "st_load":
             self.stepper.load(args[0], states[args[1]])
         elif op == "st_step":

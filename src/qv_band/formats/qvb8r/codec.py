@@ -121,7 +121,8 @@ def encode_tensor(ids: np.ndarray, T: int | None=None):
     """(Q, P) int ids -> (dict of arrays, None), or (None, reason) when the tensor must stay QVB8.
     T: rows per tile (default rows_per_tile(Q)); the reader takes it from the file, so any value decodes."""
     import torch
-    from .module import _load_ext
+    from qv_band.backends import device as _qdev
+    ext = _qdev.HW.qvb8r_codec
     Q, P = ids.shape
     if P % 128:
         return (None, 'P % 128')
@@ -130,7 +131,7 @@ def encode_tensor(ids: np.ndarray, T: int | None=None):
         return (None, f'row span >= {MAX_ID}')
     sym = np.ascontiguousarray((ids - drow[:, None]).astype(np.int16))
     N = int(sym.max()) + 1
-    H = _load_ext().row_hist(torch.from_numpy(sym), N).numpy().astype(np.int64)
+    H = ext().row_hist(torch.from_numpy(sym), N).numpy().astype(np.int64)
     a = np.arange(N, dtype=np.float64)
     m1 = (H * a).sum(1) / P
     sd = np.sqrt(np.maximum((H * a * a).sum(1) / P - m1 * m1, 0))
@@ -140,7 +141,7 @@ def encode_tensor(ids: np.ndarray, T: int | None=None):
     if lay is None:
         return (None, 'slot table limits')
     perm, F, C, tiles = lay
-    words, off, states = _load_ext().encode(torch.from_numpy(np.ascontiguousarray(sym[perm])), torch.from_numpy(tiles), torch.from_numpy(F), torch.from_numpy(C))
+    words, off, states = ext().encode(torch.from_numpy(np.ascontiguousarray(sym[perm])), torch.from_numpy(tiles), torch.from_numpy(F), torch.from_numpy(C))
     off = off.numpy()
     if off[-1] >= 2 ** 32:
         return (None, 'word stream > 2^32')
