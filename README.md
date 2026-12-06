@@ -101,7 +101,8 @@ Published "NVFP4 keeps 99% of the accuracy" numbers are averages over benchmarks
 **Long context on small cards: the KV and the indexer keys live in host RAM.**
 
 - `--kv-host` now also covers the CUDA-graph decode. The closed KV blocks and the indexer keys rest in pinned host RAM and the same kernels read them in place over PCIe (`common/host_alias.py`). The result is bit-identical to the card-resident store, and the card does not grow with the context.
-- Selected-token attention reads the context **key tile by key tile with an online softmax**. No step needs a dense copy of the context on the card; the tile follows the free memory.
+- Selected-token attention of a prompt chunk reads **only the tokens its queries selected** (the union per tile of queries, gathered once, dequantized as read). No step needs a dense copy of the context on the card; the tile follows the free memory.
+- **qvb8 KV cache** (`--kv-cache qvb8`, all static decoders): per 256-token block and head the ids take **6 bits** when every element decodes within `--kv-tau-threshold`, else 8 bits. A block that even 8 bits cannot bring within tau is counted and printed (`N not certified`). The prefill line shows the share: `KV blocks 95% 6-bit, 4% 8-bit (tau 0.2)`. `QV_BAND_KV_BITS=8` gives the old 8-bit store.
 - `--expert-host IDS`: the listed MoE experts (for example `0-12,128-140`) stay in pinned host RAM in every layer, so a MoE model fits cards smaller than its experts. Bit-identical to the same experts on the card.
 - New flag `--static-ctx` (context of the CUDA-graph decode). The slots follow `--max-live`, the prefix store size is `--prefix-shared-gb`, and the prefix store counts host KV.
 - One prefill progress line for every path (`common/prefill_log.py`).
