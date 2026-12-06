@@ -6,10 +6,8 @@
 
 > 🆕 **v1.5.1: [Qwen4-35B-A3B](https://huggingface.co/addiesam/Qwen4-35B-A3B_qvb8_1e-3_n-gram_5e-3) runs on the engine** (sparse attention, 4 gated-residual streams, a 20B n-gram table, its own MTP drafter). [Details](#whats-new-in-v151).
 >
-> ### **2 x 16 GB cards + 32 GB DRAM can run it, with a 500k+ token context**
->
 > - **Smaller:** the model pack goes from **113.6 GB to 55.7 GB** (same fidelity as the full 1e-3 pack). About 20 GB of that is the n-gram table, which can stay on disk and is read row by row, so running needs **less than 32 GB of DRAM**.
-> - **Long context on small cards:** the KV cache, the indexer keys and the chosen experts live in host RAM, so the cards do not grow with the context. Tested on 2 x V100 16 GB with 32 GB DRAM: 500k+ tokens.
+> - **Small cards, long context: 2 x 16 GB cards + 32 GB DRAM can run it, with a 500k+ token context.** The KV cache, the indexer keys and the chosen experts live in host RAM, so the cards do not grow with the context. Tested on 2 x V100.
 > - **Any hardware:** one card, several cards (tensor parallel or layer split), layers on another machine, new and old GPUs together. Prebuilt kernels for V100 and DGX Spark; other GPUs compile on first use.
 > - **Also in the engine:** image input, a built-in MTP drafter, an OpenAI-compatible server, saved prompt prefixes that move between machines.
 > - **Certified, not guessed:** QVB8 at 1e-3 bounds every weight by 0.001. 4-bit formats are faster but have a large per-element error. See [Precision against speed](#precision-against-speed-what-you-pay-for-the-certified-bound).
