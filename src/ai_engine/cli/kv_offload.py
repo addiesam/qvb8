@@ -16,7 +16,7 @@ environment BEFORE that import: call apply_from_argv() first thing in an entry p
                          segments older than window + 1024 tokens, a full-attention slot's older than 1024 tokens once
                          it attends fused (its uint8 id buffer). Decode speed unchanged; a new turn's prefill reads the
                          old history back once. --kv-window implies it.   -> QV_KV_HOST=1
-                         (On a GB10 CPU and GPU share one memory: nothing is saved there.)
+                         (On a the dev GPU CPU and GPU share one memory: nothing is saved there.)
     --static-ctx N       CUDA-graph decoders: tokens per slot (default 32768; a longer context decodes eagerly)  -> QV_STATIC_MAX_LEN
                          (slots decoded together = --max-live when given, else 4; the stored-prefix cache of an engine-owned
                          model (Qwen4, Inkling) = --prefix-shared-gb, default 8)
@@ -41,7 +41,7 @@ environment BEFORE that import: call apply_from_argv() first thing in an entry p
                          27B). exact (default): an fp32 copy. qvb8: the KV cache's codec at the MODEL's tau (read from the
                          pack manifest), a head that cannot meet it in 16 bits kept exact; every prefill rounds the state
                          the same way at each grid position, so a restore equals an uncached run. ~0.24x the size; the
-                         2026-11-12 PoC at tau 2e-3: perplexity change < 0.001, top-1 agreement 99.3-99.75 %
+                         PoC at tau 2e-3: perplexity change < 0.001, top-1 agreement 99.3-99.75 %
                                                                            -> QV_PREFIX_STATE
 
 Older KV is streamed back over PCIe on every attention call and attended exactly (merged by log-sum-exp), so the output

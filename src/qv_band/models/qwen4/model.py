@@ -35,7 +35,7 @@ from qv_band.backends import device as qdev
 from qv_band.layers.gated_residual import GatedResidual
 from qv_band.layers.ngram_embedding import NGramTable, PLEInject
 from qv_band.layers.sparse_attention import (IndexState, SparseIndexer, attend_selected, causal_attention,
-                                              masked_attention, rms1, rope_partial, dense_fits, selected_attention_keytiled)
+                                              masked_attention, rms1, rope_partial, dense_fits, selected_attention_gathered)
 from qv_band.run.pack_weights import Weights
 from qv_band.models.qwen4.static import StaticMixin
 
@@ -321,7 +321,7 @@ class QSA:
                 Ks, Vs = kv.gather(sel)
                 o = attend_selected(qq, Ks, Vs, sel, self.scale)
             elif sel is not None and not dense_fits(qq.device, kv.n, self.Hk, self.D, qq.element_size()):
-                o = selected_attention_keytiled(kv, qq, sel, self.scale)        # a context too long to decode densely on this card
+                o = selected_attention_gathered(kv, qq, sel, self.scale)           # a context too long to decode densely on this card: the selection only
             else:
                 K, V = kv.dense()
                 o = causal_attention(qq, K, V, self.scale) if sel is None else masked_attention(qq, K, V, sel, self.scale)

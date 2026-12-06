@@ -43,6 +43,11 @@ import torch
 from qv_band.common.prefill_log import PrefillMeter
 
 
+def _kv_note() -> str:
+    from qv_band.kv.block_qkv import BlockQKV
+    return BlockQKV.take_note()
+
+
 class _Slot:
     def __init__(self, req_id, ids, max_new, temperature, top_k, top_p, on_token, state, reused):
         from qv_band.decode.spec_decode import Stats
@@ -231,7 +236,7 @@ class TargetBatchEngine:
                 if s.meter is not None:
                     _it = [(s.req_id, len(s.prompt) - len(s.todo), len(s.prompt))]
                     _tok = len(s.prompt) - len(s.todo) - s.reused
-                    s.meter.tick(_it, _tok) if s.todo else s.meter.done(_it, _tok)
+                    s.meter.tick(_it, _tok) if s.todo else s.meter.done(_it, _tok, note=_kv_note())
                 if s.todo:
                     done_n = len(s.prompt) - len(s.todo)
                     if done_n == len(s.prompt) // self.block * self.block and done_n > s.reused:

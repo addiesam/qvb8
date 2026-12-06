@@ -104,17 +104,6 @@ class StaticKV:
         return 2 * slots * heads * buf * dim * torch.empty(0, dtype=dtype).element_size() + 8 * slots
 
 
-def qvb8_encode(x):
-    """x [..., B, D] -> (ids uint8 [..., B, D], min [..., D], step [..., D]) fp32: per channel over the B tokens,
-    x = min + id * step, |error| <= step / 2 (8-bit ids: never coarser than the qvb8 KV codec's own bit choice)."""
-    xf = x.float()
-    lo, hi = xf.amin(-2), xf.amax(-2)
-    step = (hi - lo) / 255.0
-    ids = torch.where(step.unsqueeze(-2) > 0, torch.round((xf - lo.unsqueeze(-2)) / step.clamp(min=1e-30).unsqueeze(-2)),
-                      torch.zeros_like(xf)).clamp(0, 255).to(torch.uint8)
-    return ids, lo, step
-
-
 class StaticQKV:
     """qvb8 K / V of one GROWING cache layer for S slots, CUDA-graph safe -- THE KV store of every static decoder
     (Inkling static slots, Qwen TP single / batch / speculative decoders).
@@ -146,6 +135,11 @@ class StaticQKV:
         else:
             self.kmin = torch.zeros(slots, nb, heads, dim, dtype=torch.float32, device=device)
             self.kstep, self.vmin, self.vstep = (torch.zeros_like(self.kmin) for _ in range(3))
+        self.kbw = torch.full((slots, nb, heads), 8, dtype=torch.uint8, device=device)   # bits of each closed block (6 or 8)
+        self.vbw = torch.full_like(self.kbw, 8)
+        self.tau = float(os.environ.get("QV_KV_TAU", "0.1"))               # certified |error| of a closed element (--kv-tau-threshold)
+        self.floor = int(os.environ.get("QV_BAND_KV_BITS", "6"))           # narrowest width allowed (kv/codec.py)
+        self.wide = torch.zeros(1, dtype=torch.long, device=device)        # blocks no width certified (bound step / 2 > tau)
         self.kt = torch.zeros(slots, heads, block + self.extra, dim, dtype=dtype, device=device)
         self.vt = torch.zeros_like(self.kt)
         self.nc = torch.zeros(slots, dtype=torch.long, device=device)      # closed blocks
@@ -178,11 +172,23 @@ class StaticQKV:
         if (b0 + nc) * B > self.cap or L - nc * B > self.kt.shape[2]:
             raise ValueError(f"{b0 * B + L} tokens do not fit {self.cap}")
         if nc:
-            for x, ids, mn, st in ((k, self.kid, self.kmin, self.kstep), (v, self.vid, self.vmin, self.vstep)):
-                i, lo, sp = qvb8_encode(x[:, :nc * B].reshape(x.shape[0], nc, B, x.shape[-1]))
-                ids[slot, :, b0 * B:(b0 + nc) * B].copy_(i.reshape(x.shape[0], nc * B, -1))
+            from qv_band.kv.codec import encode_blocks, pack_block_ids
+            D = k.shape[-1]
+            for x, ids, mn, st, bw in ((k, self.kid, self.kmin, self.kstep, self.kbw), (v, self.vid, self.vmin, self.vstep, self.vbw)):
+                bits, lo, sp, qi, wide = encode_blocks(x[:, :nc * B].reshape(x.shape[0], nc, B, D), self.tau, self.floor, self.kt.dtype)
+                packed = pack_block_ids(qi, bits)                              # [H, nc, B * D]
+                flat = ids[slot].view(x.shape[0], -1)
+                for j, bj in enumerate(bits.max(0).values.tolist() if False else [None] * nc):
+                    pass
+                used = (bits.to(torch.int64) * (B * D // 8)).tolist()          # [H][nc] bytes of a block that count
+                for h in range(x.shape[0]):
+                    for j in range(nc):
+                        o = (b0 + j) * B * D
+                        flat[h, o:o + used[h][j]].copy_(packed[h, j, :used[h][j]])
                 mn[slot, b0:b0 + nc].copy_(lo.transpose(0, 1))
                 st[slot, b0:b0 + nc].copy_(sp.transpose(0, 1))
+                bw[slot, b0:b0 + nc].copy_(bits.transpose(0, 1))
+                self.wide += wide
         r = L - nc * B
         if r:
             self.kt[slot, :, :r].copy_(k[:, nc * B:])
@@ -221,14 +227,16 @@ class StaticQKV:
         """Every slot: the oldest nblk closed blocks out (returned dense [S, H, nblk*block, D]), the rest shifted down."""
         B, S = self.block, self.kid.shape[0]
         out = []
-        for ids, mn, st, t in ((self.kid, self.kmin, self.kstep, self.kt), (self.vid, self.vmin, self.vstep, self.vt)):
+        from qv_band.kv.codec import decode_blocks
+        for ids, mn, st, bw, t in ((self.kid, self.kmin, self.kstep, self.kbw, self.kt), (self.vid, self.vmin, self.vstep, self.vbw, self.vt)):
             H, D = ids.shape[1], ids.shape[3]
-            x = ids[:, :, :nblk * B].float().reshape(S, H, nblk, B, D) * st[:, :nblk].transpose(1, 2).unsqueeze(3) \
-                + mn[:, :nblk].transpose(1, 2).unsqueeze(3)
-            out.append(x.reshape(S, H, nblk * B, D).to(t.dtype))
+            sl = ids[:, :, :nblk * B].reshape(S, H, nblk, B * D)
+            out.append(torch.stack([decode_blocks(sl[i], bw[i, :nblk].transpose(0, 1), mn[i, :nblk].transpose(0, 1),
+                                                  st[i, :nblk].transpose(0, 1), B, D, t.dtype) for i in range(S)]))
             ids[:, :, :self.cap - nblk * B].copy_(ids[:, :, nblk * B:].clone())
             mn[:, :mn.shape[1] - nblk].copy_(mn[:, nblk:].clone())
             st[:, :st.shape[1] - nblk].copy_(st[:, nblk:].clone())
+            bw[:, :bw.shape[1] - nblk].copy_(bw[:, nblk:].clone())
         self.nc.sub_(nblk).clamp_(min=0)
         return out
 
@@ -241,9 +249,11 @@ class StaticQKV:
         bi = self.nc.clamp(max=self.cap // B - 1)
         sl = seal.to(torch.int32)
         with qdev.device_ctx(self.kt.device):
-            for t, ids, mn, st in ((self.kt, self.kid, self.kmin, self.kstep), (self.vt, self.vid, self.vmin, self.vstep)):
-                self._k.seal[(S, H, D // 32)](t, ids, mn, st, sl, bi, H, Bt, self.cap, mn.shape[1], D,
-                                              B=B, DB=32, num_warps=4)
+            w6 = 1 if self.floor <= 6 else 0
+            for t, ids, mn, st, bw in ((self.kt, self.kid, self.kmin, self.kstep, self.kbw),
+                                       (self.vt, self.vid, self.vmin, self.vstep, self.vbw)):
+                self._k.seal[(S, H)](t, ids, mn, st, bw, sl, bi, self.wide, self.tau, w6, H, Bt, self.cap, mn.shape[1],
+                                     D=D, B=B, DB=32, num_warps=4)
         self.nc.copy_(torch.where(seal, self.nc + 1, self.nc))
         self.nt.copy_(torch.where(seal, self.nt - B, self.nt))
 
@@ -290,16 +300,17 @@ class StaticQKV:
         """[H, n, D] of one slot (prompt reuse, spills, tests): the ids decoded + the tail."""
         nc, nt, B = int(self.nc[slot]), int(self.nt[slot]), self.block
         out = []
-        for ids, mn, st, t in ((self.kid, self.kmin, self.kstep, self.kt), (self.vid, self.vmin, self.vstep, self.vt)):
+        from qv_band.kv.codec import decode_blocks
+        for ids, mn, st, bw, t in ((self.kid, self.kmin, self.kstep, self.kbw, self.kt), (self.vid, self.vmin, self.vstep, self.vbw, self.vt)):
             H, D = ids.shape[1], ids.shape[3]                               # explicit: nc may be 0
-            x = ids[slot, :, :nc * B].float().reshape(H, nc, B, D) * st[slot, :nc].transpose(0, 1).unsqueeze(2) \
-                + mn[slot, :nc].transpose(0, 1).unsqueeze(2)
-            out.append(torch.cat([x.reshape(H, nc * B, D).to(t.dtype), t[slot, :, :nt]], 1))
+            x = decode_blocks(ids[slot].view(H, -1)[:, :nc * B * D].reshape(H, nc, B * D), bw[slot, :nc].transpose(0, 1),
+                              mn[slot, :nc].transpose(0, 1), st[slot, :nc].transpose(0, 1), B, D, t.dtype)
+            out.append(torch.cat([x, t[slot, :, :nt]], 1))
         return out
 
     def nbytes(self) -> int:
         return sum(x.numel() * x.element_size() for x in (self.kid, self.vid, self.kmin, self.kstep, self.vmin,
-                                                           self.vstep, self.kt, self.vt))
+                                                           self.vstep, self.kt, self.vt, self.kbw, self.vbw))
 
     @staticmethod
     def bytes_for(slots, heads, cap, dim, dtype, block: int = 256, extra: int = 0) -> int:
@@ -307,7 +318,7 @@ class StaticQKV:
         cap = (int(cap) + block - 1) // block * block
         es = torch.empty(0, dtype=dtype).element_size()
         host = os.environ.get("QV_KV_HOST") == "1"                          # --kv-host: ids, min and step are in host RAM
-        return slots * heads * dim * (0 if host else 2 * cap + 4 * 4 * (cap // block)) + slots * heads * dim * 2 * (block + extra) * es + 16 * slots
+        return slots * heads * dim * (0 if host else 2 * cap + 4 * 4 * (cap // block)) + 2 * slots * heads * (cap // block) + slots * heads * dim * 2 * (block + extra) * es + 16 * slots
 
 
 def conv_push(state, x, active) -> None:

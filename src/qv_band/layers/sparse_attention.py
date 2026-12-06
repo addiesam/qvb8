@@ -85,42 +85,30 @@ def dense_fits(device, n_tokens: int, heads: int, dim: int, es: int) -> bool:
         return True
 
 
-def selected_attention_keytiled(kv, q, sel, scale):
-    """The selected-token attention of a prompt chunk over a context of ANY length: the KEYS in tiles (kv.dense_range), each
-    query attends only to its selected tokens (a mask built from `sel`), partial results merged by an online softmax.
-    The store is read once per chunk, in order (a host-resident one over PCIe); memory = one tile of keys + the scores
-    of the chunk against it (tile_budget). q [T, H, D]; sel [T, S] (-1 = none) -> [T, H, D]."""
+def selected_attention_gathered(kv, q, sel, scale):
+    """The selected-token attention of a prompt chunk over a context of ANY length. Neighbouring queries choose mostly the
+    same blocks, so a tile of queries reads the UNION of its selections once (kv.gather: dequantized as read, a host-resident
+    store is read in place over PCIe) and every query attends its own part of it (a mask over the union). Cost per tile =
+    the union (about the selection, whatever the context length), not the context. A tile whose union does not fit
+    tile_budget is halved. q [T, H, D]; sel [T, P] (-1 = none) -> [T, H, D]."""
     T, H, D = q.shape
-    Hk = kv.H
-    g = H // Hk
-    L = kv.n
-    B = kv.BLOCK
-    per_key = T * H * 4 * 3 + 2 * Hk * D * 4 * 2 + T                      # fp32 scores / exp / mask + the decoded K, V
-    tile = max(B, (tile_budget(q.device) // per_key) // B * B)
-    qq = q.view(T, Hk, g, D).permute(1, 2, 0, 3).reshape(Hk, g * T, D)    # [Hk, g*T, D]
-    m_i = torch.full((Hk, g * T), float("-inf"), dtype=torch.float32, device=q.device)
-    l_i = torch.zeros(Hk, g * T, dtype=torch.float32, device=q.device)
-    acc = torch.zeros(Hk, g * T, D, dtype=torch.float32, device=q.device)
-    for a in range(0, L, tile):
-        b = min(L, a + tile)
-        K, V = kv.dense_range(a, b)                                       # [Hk, n, D]
-        n = b - a
-        rel = sel - a
-        ok = (rel >= 0) & (rel < n)
-        mask = torch.zeros(T, n + 1, dtype=torch.bool, device=q.device)
-        mask.scatter_(1, torch.where(ok, rel, n), True)
-        mask = mask[:, :n].repeat(g, 1).view(1, g * T, n)                  # rows (g, t)
-        s = torch.bmm(qq, K.transpose(1, 2)).float() * scale              # [Hk, g*T, n]
-        s = s.masked_fill(~mask, float("-inf"))
-        m_new = torch.maximum(m_i, s.amax(-1))
-        m_safe = torch.where(torch.isfinite(m_new), m_new, torch.zeros_like(m_new))
-        p = torch.exp(s - m_safe.unsqueeze(-1))
-        alpha = torch.exp(torch.where(torch.isfinite(m_i), m_i - m_safe, torch.full_like(m_i, float("-inf"))))
-        l_i = l_i * alpha + p.sum(-1)
-        acc = acc * alpha.unsqueeze(-1) + torch.bmm(p.to(V.dtype), V).float()
-        m_i = m_new
-    o = acc / l_i.clamp_min(1e-30).unsqueeze(-1)
-    return o.view(Hk, g, T, D).permute(2, 0, 1, 3).reshape(T, H, D).to(q.dtype)
+    per_key = kv.H * D * q.element_size() * 2                              # one gathered K + V row
+    budget = tile_budget(q.device)
+
+    def run(a, b):
+        s = sel[a:b]
+        u = torch.unique(s[s >= 0])                                         # sorted token positions
+        # the gathered K / V of the union + the attention of this tile of queries against it (fp32 scores, exp, mask: 12 bytes
+        # per head, query and key); a tile that does not fit tile_budget is halved (the union shrinks with it)
+        if (u.numel() * per_key + (b - a) * u.numel() * H * 12 > budget) and b - a > 1:
+            m = (a + b) // 2
+            return torch.cat([run(a, m), run(m, b)], 0)
+        Ks, Vs = kv.gather(u.view(1, -1))                                   # [1, U, Hk, D]
+        K, V = Ks[0].transpose(0, 1), Vs[0].transpose(0, 1)                # [Hk, U, D]
+        idx = torch.where(s >= 0, torch.searchsorted(u, s.clamp_min(0)), torch.full_like(s, -1))
+        return masked_attention(q[a:b], K, V, idx, scale)
+
+    return run(0, T)
 
 
 class SparseIndexer:

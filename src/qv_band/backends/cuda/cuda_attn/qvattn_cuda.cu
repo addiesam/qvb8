@@ -52,6 +52,37 @@ __device__ __forceinline__ void load_tile(half* dst, const T* ids, long s_n, int
     }
 }
 
+// The static store's closed blocks (engine/static_decode.StaticQKV): ids of a QBLK-key block are 8 bits (a byte each) or 6 bits
+// (4 ids in 3 bytes, LSB first: kv/codec.py) inside the block's QBLK * D byte slot. `blk` = the slot's first byte, rows
+// from `start` (a tile lies inside one block). bits = 6 | 8.
+template <int D>
+__device__ __forceinline__ void load_tile_bw(half* dst, const uint8_t* blk, int bits, int row0, int nlen,
+                                             const float* mid, const float* step) {
+    constexpr int LDK = Smem<D>::LDK;
+    for (int idx = threadIdx.x; idx < BN * D / 4; idx += NT) {
+        int n = idx / (D / 4), c4 = (idx % (D / 4)) * 4;
+        half2* out = reinterpret_cast<half2*>(dst + n * LDK + c4);
+        if (n < nlen) {
+            long e = (long)(row0 + n) * D + c4;                            // element index inside the block
+            float a0, a1, a2, a3;
+            if (bits == 8) {
+                uchar4 v = *reinterpret_cast<const uchar4*>(blk + e);
+                a0 = v.x; a1 = v.y; a2 = v.z; a3 = v.w;
+            } else {
+                const uint8_t* g = blk + (e >> 2) * 3;                     // e is a multiple of 4: 3 bytes
+                unsigned w = (unsigned)g[0] | ((unsigned)g[1] << 8) | ((unsigned)g[2] << 16);
+                a0 = w & 63; a1 = (w >> 6) & 63; a2 = (w >> 12) & 63; a3 = (w >> 18) & 63;
+            }
+            float4 md = *reinterpret_cast<const float4*>(mid + c4);
+            float4 sp = *reinterpret_cast<const float4*>(step + c4);
+            out[0] = __floats2half2_rn(md.x + sp.x * a0, md.y + sp.y * a1);
+            out[1] = __floats2half2_rn(md.z + sp.z * a2, md.w + sp.w * a3);
+        } else {
+            out[0] = out[1] = __floats2half2_rn(0.f, 0.f);
+        }
+    }
+}
+
 // Register prefetch: the next tile's raw ids are fetched into registers while
 // the current tile computes (one CTA per SM leaves no other warps to hide the
 // global-memory latency), then de-quantised into shared memory.
@@ -416,6 +447,7 @@ __global__ void __launch_bounds__(NT) qvattn_static(
     const uint8_t* __restrict__ KI, const uint8_t* __restrict__ VI, long si_s, long si_h,
     const float* __restrict__ KMIN, const float* __restrict__ KSTEP,
     const float* __restrict__ VMIN, const float* __restrict__ VSTEP, long p_s,
+    const uint8_t* __restrict__ KBW, const uint8_t* __restrict__ VBW, long bw_s,
     const half* __restrict__ TK, const half* __restrict__ TV, long st_s, long st_h, int Bt,
     const long* __restrict__ LC, const long* __restrict__ VIS, int T,
     float* __restrict__ O, float* __restrict__ M, float* __restrict__ L,
@@ -460,11 +492,17 @@ __global__ void __launch_bounds__(NT) qvattn_static(
         for (int start = a; start < b; start += BN) {
             const int nlen = min(BN, b - start);
             const long pb = slot * p_s + ((long)(start / QBLK) * NHKV + h) * D;
-            load_tile<D, uint8_t>(KVs, ki, D, start, nlen, KMIN + pb, KSTEP + pb, 0.f);
+            const int blkn = start / QBLK;
+            const long bwi = slot * bw_s + (long)blkn * NHKV + h;
+            const int kbits = KBW[bwi], vbits = VBW[bwi];
+            const uint8_t* kblk = ki + (long)blkn * QBLK * D;
+            const uint8_t* vblk = vi + (long)blkn * QBLK * D;
+            const int r0 = start - blkn * QBLK;
+            load_tile_bw<D>(KVs, kblk, kbits, r0, nlen, KMIN + pb, KSTEP + pb);
             __syncthreads();
             tile_body<D>(Qs, KVs, Ss, Ps, scr, m_s, l_s, a_s, acc, scale,
                          [&](int r, int n) { return row0 + r < n_rows && n < nlen; },
-                         [&]() { load_tile<D, uint8_t>(KVs, vi, D, start, nlen, VMIN + pb, VSTEP + pb, 0.f); });
+                         [&]() { load_tile_bw<D>(KVs, vblk, vbits, r0, nlen, VMIN + pb, VSTEP + pb); });
         }
     } else {                                                   // the dense tail: causal per query
         const int last = min(row0 + BM, n_rows) - 1 - row0;
@@ -523,8 +561,8 @@ __global__ void qvstatic_combine(const float* __restrict__ O, const float* __res
 
 template <int D>
 static void launch_static(torch::Tensor q, torch::Tensor ki, torch::Tensor vi, torch::Tensor kmin,
-                          torch::Tensor kstep, torch::Tensor vmin, torch::Tensor vstep, torch::Tensor tk,
-                          torch::Tensor tv, torch::Tensor lc, torch::Tensor vis, torch::Tensor o, torch::Tensor m,
+                          torch::Tensor kstep, torch::Tensor vmin, torch::Tensor vstep, torch::Tensor kbw, torch::Tensor vbw,
+                          torch::Tensor tk, torch::Tensor tv, torch::Tensor lc, torch::Tensor vis, torch::Tensor o, torch::Tensor m,
                           torch::Tensor l, torch::Tensor out, torch::Tensor lse, int tps, int qblk, double scale) {
     const int S = q.size(0), Hq = q.size(1), T = q.size(2), nhkv = ki.size(1), G = Hq / nhkv, n_rows = T * G;
     const int nsp1 = o.size(1);
@@ -541,6 +579,7 @@ static void launch_static(torch::Tensor q, torch::Tensor ki, torch::Tensor vi, t
         reinterpret_cast<const half*>(q.data_ptr<at::Half>()), q.stride(0), q.stride(1), q.stride(2),
         ki.data_ptr<uint8_t>(), vi.data_ptr<uint8_t>(), ki.stride(0), ki.stride(1),
         kmin.data_ptr<float>(), kstep.data_ptr<float>(), vmin.data_ptr<float>(), vstep.data_ptr<float>(), kmin.stride(0),
+        kbw.data_ptr<uint8_t>(), vbw.data_ptr<uint8_t>(), kbw.stride(0),
         reinterpret_cast<const half*>(tk.data_ptr<at::Half>()), reinterpret_cast<const half*>(tv.data_ptr<at::Half>()),
         tk.stride(0), tk.stride(1), (int)tk.size(2),
         lc.data_ptr<int64_t>(), vis.data_ptr<int64_t>(), T,
@@ -554,8 +593,8 @@ static void launch_static(torch::Tensor q, torch::Tensor ki, torch::Tensor vi, t
 // q (S, Hq, T, D) fp16 (D contiguous); o (S, NSP+1, Hkv, T*G, D), m / l (S, NSP+1, Hkv, T*G) fp32 scratch;
 // out (S, Hq, T, D) fp32, lse (S, Hq, T) fp32 contiguous
 void fwd_static(torch::Tensor q, torch::Tensor ki, torch::Tensor vi, torch::Tensor kmin, torch::Tensor kstep,
-                torch::Tensor vmin, torch::Tensor vstep, torch::Tensor tk, torch::Tensor tv, torch::Tensor lc,
-                torch::Tensor vis, torch::Tensor o, torch::Tensor m, torch::Tensor l, torch::Tensor out,
+                torch::Tensor vmin, torch::Tensor vstep, torch::Tensor kbw, torch::Tensor vbw, torch::Tensor tk,
+                torch::Tensor tv, torch::Tensor lc, torch::Tensor vis, torch::Tensor o, torch::Tensor m, torch::Tensor l, torch::Tensor out,
                 torch::Tensor lse, int64_t tps, int64_t qblk, double scale) {
     const c10::cuda::OptionalCUDAGuard _g(device_of(q));
     TORCH_CHECK(q.scalar_type() == at::kHalf && q.stride(3) == 1, "q must be fp16, contiguous in D");
@@ -564,14 +603,15 @@ void fwd_static(torch::Tensor q, torch::Tensor ki, torch::Tensor vi, torch::Tens
     TORCH_CHECK(kmin.stride(3) == 1 && kmin.stride(2) == kmin.size(3) && kmin.stride(1) == kmin.size(2) * kmin.size(3)
                 && kmin.strides() == kstep.strides() && kmin.strides() == vmin.strides()
                 && kmin.strides() == vstep.strides(), "params (S, nb, Hkv, D)");
+    TORCH_CHECK(kbw.scalar_type() == at::kByte && vbw.scalar_type() == at::kByte && kbw.is_contiguous() && vbw.is_contiguous(), "bit widths (S, nb, Hkv) uint8");
     TORCH_CHECK(tk.scalar_type() == at::kHalf && tk.stride(3) == 1 && tk.stride(2) == tk.size(3)
                 && tk.strides() == tv.strides(), "tail (S, Hkv, Bt, D) fp16");
     TORCH_CHECK(lc.scalar_type() == at::kLong && vis.scalar_type() == at::kLong && vis.is_contiguous(), "lc / vis");
     TORCH_CHECK(o.is_contiguous() && m.is_contiguous() && l.is_contiguous() && out.is_contiguous()
                 && lse.is_contiguous(), "outputs");
     const int d = q.size(3);
-    if (d == 256) launch_static<256>(q, ki, vi, kmin, kstep, vmin, vstep, tk, tv, lc, vis, o, m, l, out, lse, tps, qblk, scale);
-    else if (d == 128) launch_static<128>(q, ki, vi, kmin, kstep, vmin, vstep, tk, tv, lc, vis, o, m, l, out, lse, tps, qblk, scale);
+    if (d == 256) launch_static<256>(q, ki, vi, kmin, kstep, vmin, vstep, kbw, vbw, tk, tv, lc, vis, o, m, l, out, lse, tps, qblk, scale);
+    else if (d == 128) launch_static<128>(q, ki, vi, kmin, kstep, vmin, vstep, kbw, vbw, tk, tv, lc, vis, o, m, l, out, lse, tps, qblk, scale);
     else TORCH_CHECK(false, "head_dim must be 128 or 256");
 }
 

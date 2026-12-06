@@ -261,3 +261,84 @@ def unband_kv_4d(banded: list, batch: int, heads: int,
     dt = banded[0].orig_dtype
     mats = [bk.decode_all_torch(dev, dt) for bk in banded]       # fp32 -> dt happens once, in the decode
     return torch.stack(mats, dim=0).reshape(batch, heads, seq, dim)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The static qvb8 KV store (engine/static_decode.StaticQKV, kv/block_qkv.BlockQKV): blocks of B tokens, per (block, head)
+# one bit width b in KV_WIDTHS chosen so that the certificate holds, ids bit-packed LSB-first inside the block's own
+# B*D-byte slot (b < 8 leaves the slot's tail unwritten: host pages never touched are never committed).
+#   b = 8: byte idx                       idx = r * D + d (r = row in the block, d = channel)
+#   b = 6: 4 ids in 3 bytes: word = byte[3g] | byte[3g+1] << 8 | byte[3g+2] << 16,  id j = (word >> 6 j) & 63, g = idx >> 2
+# Only these two widths: four channels (the kernels' vector) always start on a byte.
+# ---------------------------------------------------------------------------------------------------------------
+KV_WIDTHS = (6, 8)
+
+
+def _enc_width(x, rng, mn, b):
+    levels = float((1 << b) - 1)
+    step = (rng / levels).clamp_min(_STEP_FLOOR)
+    ids = torch.round((x - mn) / step.unsqueeze(-2)).clamp_(0, levels) if False else \
+        torch.minimum(torch.round((x - mn.unsqueeze(-2)) / step.unsqueeze(-2)).clamp_min(0), torch.full((), levels, device=x.device))
+    return ids, step
+
+
+def encode_blocks(x: torch.Tensor, tau: float, floor: int, dtype: torch.dtype):
+    """x [..., B, D] (any float) -> (bits uint8 [...], mn [..., D], step [..., D] fp32, ids int32 [..., B, D]).
+    Per block (leading dims = head, block): the smallest width in KV_WIDTHS (>= floor) whose decode
+    `(mn + id * step).to(dtype)` is within tau of every element (the check band_kv_heads makes); none holds: the largest
+    width, and the block is listed in the returned `wide` count (its bound is step / 2 > tau)."""
+    xf = torch.nan_to_num(x.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    mn = xf.amin(-2)
+    rng = xf.amax(-2) - mn
+    best = None
+    for b in KV_WIDTHS:
+        if b < floor and b != KV_WIDTHS[-1]:
+            continue
+        ids, step = _enc_width(xf, rng, mn, b)
+        zero = (rng <= 0).unsqueeze(-2)
+        ids = torch.where(zero, torch.zeros_like(ids), ids)
+        if tau > 0:
+            rec = (mn.unsqueeze(-2) + ids * step.unsqueeze(-2)).to(dtype).float()
+            ok = (rec - xf).abs().amax((-2, -1)) <= tau
+        else:
+            ok = torch.ones(xf.shape[:-2], dtype=torch.bool, device=x.device)
+        if best is None:
+            best = [torch.full(ok.shape, b, dtype=torch.uint8, device=x.device), step, ids, ok]
+        else:                                                              # blocks the narrower width did not certify
+            take = ~best[3]
+            best[0] = torch.where(take, torch.full_like(best[0], b), best[0])
+            best[1] = torch.where(take.unsqueeze(-1), step, best[1])
+            best[2] = torch.where(take.view(*take.shape, 1, 1), ids, best[2])
+            best[3] = best[3] | (take & ok)
+    return best[0], mn, best[1], best[2].to(torch.int32), int((~best[3]).sum()) if tau > 0 else 0
+
+
+def pack_block_ids(ids: torch.Tensor, bits: torch.Tensor) -> torch.Tensor:
+    """ids int [..., B, D], bits uint8 [...] -> uint8 [..., B * D]: the block's slot (b = 6 fills the first 3/4)."""
+    flat = ids.reshape(*ids.shape[:-2], -1).to(torch.int64)
+    n = flat.shape[-1]
+    out8 = flat.to(torch.uint8)
+    g = flat.view(*flat.shape[:-1], n // 4, 4)
+    w = g[..., 0] | (g[..., 1] << 6) | (g[..., 2] << 12) | (g[..., 3] << 18)          # 24-bit words, 4 ids each
+    b6 = torch.stack([w & 255, (w >> 8) & 255, (w >> 16) & 255], -1).to(torch.uint8).reshape(*flat.shape[:-1], n // 4 * 3)
+    out6 = torch.cat([b6, torch.zeros(*b6.shape[:-1], n - b6.shape[-1], dtype=torch.uint8, device=ids.device)], -1)
+    return torch.where((bits == 6).unsqueeze(-1), out6, out8)
+
+
+def unpack_block_ids(slot: torch.Tensor, bits: torch.Tensor, B: int, D: int) -> torch.Tensor:
+    """slot uint8 [..., B * D], bits uint8 [...] -> ids int32 [..., B, D]."""
+    n = B * D
+    s = slot.to(torch.int32)
+    t = s[..., : n // 4 * 3].view(*s.shape[:-1], n // 4, 3)
+    w = t[..., 0] | (t[..., 1] << 8) | (t[..., 2] << 16)
+    i6 = torch.stack([w & 63, (w >> 6) & 63, (w >> 12) & 63, (w >> 18) & 63], -1).reshape(*s.shape[:-1], n)
+    return torch.where((bits == 6).unsqueeze(-1), i6, s).reshape(*s.shape[:-1], B, D)
+
+
+def decode_blocks(slots: torch.Tensor, bits: torch.Tensor, mn: torch.Tensor, step: torch.Tensor, B: int, D: int, dtype):
+    """slots uint8 [H, nb, B * D] (the blocks' byte slots), bits uint8 [H, nb], mn / step fp32 [H, nb, D] ->
+    [H, nb * B, D] in `dtype`: min + id * step, the decoder's own expression."""
+    H, nb = slots.shape[0], slots.shape[1]
+    ids = unpack_block_ids(slots, bits, B, D).float()
+    x = ids * step.unsqueeze(2) + mn.unsqueeze(2)
+    return x.reshape(H, nb * B, D).to(dtype)

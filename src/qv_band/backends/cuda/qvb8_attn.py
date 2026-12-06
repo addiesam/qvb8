@@ -21,10 +21,12 @@ import torch
 import triton
 import triton.language as tl
 
+from qv_band.backends.cuda.static_decode_kernels import _ld_ids
+
 
 @triton.jit
-def _blk_attn(q_ptr, kid_ptr, vid_ptr, kmn_ptr, kst_ptr, vmn_ptr, vst_ptr, lc_ptr, o_ptr, l_ptr,
-              R, scale, sqs, sqh, sqr, sis, sih, sij, sms, smh, smb, sos, soh, sop, sor, sls, slh, slp,
+def _blk_attn(q_ptr, kid_ptr, vid_ptr, kmn_ptr, kst_ptr, vmn_ptr, vst_ptr, kbw_ptr, vbw_ptr, lc_ptr, o_ptr, l_ptr,
+              R, scale, NB, sqs, sqh, sqr, sis, sih, sij, sms, smh, smb, sos, soh, sop, sor, sls, slh, slp,
               HKV: tl.constexpr, RP: tl.constexpr, D: tl.constexpr, BN: tl.constexpr, CH: tl.constexpr,
               QBLK: tl.constexpr):
     pid = tl.program_id(0)
@@ -46,16 +48,19 @@ def _blk_attn(q_ptr, kid_ptr, vid_ptr, kmn_ptr, kst_ptr, vmn_ptr, vst_ptr, lc_pt
         rj = j0 + tl.arange(0, BN)
         jm = rj < hi
         mo = s * sms + h * smh + (j0 // QBLK) * smb + rd                  # BN divides QBLK: one block per tile
-        ids = tl.load(kid_ptr + s * sis + h * sih + rj[:, None] * sij + rd[None, :], mask=jm[:, None], other=0)
-        k = (tl.load(kmn_ptr + mo)[None, :] + ids.to(tl.float32) * tl.load(kst_ptr + mo)[None, :]).to(tl.float16)
+        blk = j0 // QBLK
+        base = s * sis + h * sih + blk * QBLK * sij                         # the block's byte slot (ids: 6 or 8 bits, kv/codec.py)
+        rin = (rj - blk * QBLK)[:, None] * sij + rd[None, :]
+        ids = _ld_ids(kid_ptr, base, tl.load(kbw_ptr + (s * NB + blk) * HKV + h).to(tl.int32), rin, jm[:, None]).to(tl.float32)
+        k = (tl.load(kmn_ptr + mo)[None, :] + ids * tl.load(kst_ptr + mo)[None, :]).to(tl.float16)
         sc = tl.dot(q, tl.trans(k)).to(tl.float32) * scale
         sc = tl.where(jm[None, :], sc, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(sc, 1))
         alpha = tl.exp(m_i - m_new)
         p = tl.exp(sc - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
-        ids = tl.load(vid_ptr + s * sis + h * sih + rj[:, None] * sij + rd[None, :], mask=jm[:, None], other=0)
-        v = (tl.load(vmn_ptr + mo)[None, :] + ids.to(tl.float32) * tl.load(vst_ptr + mo)[None, :]).to(tl.float16)
+        ids = _ld_ids(vid_ptr, base, tl.load(vbw_ptr + (s * NB + blk) * HKV + h).to(tl.int32), rin, jm[:, None]).to(tl.float32)
+        v = (tl.load(vmn_ptr + mo)[None, :] + ids * tl.load(vst_ptr + mo)[None, :]).to(tl.float16)
         acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v).to(tl.float32)
         m_i = m_new
     ok = l_i > 0
@@ -87,7 +92,7 @@ def _closed_triton(q, cache, scale, T, G):
     BN = 32 if cache.block % 32 == 0 else cache.block
     km = cache.kmin                                                          # [S, nb, Hkv, D]
     _blk_attn[(S * Hkv, P, NR)](qg, cache.kid, cache.vid, cache.kmin, cache.kstep, cache.vmin, cache.vstep,
-                                cache.lc.contiguous(), o, l, R, float(scale), qg.stride(0), qg.stride(1), qg.stride(2),
+                                cache.kbw, cache.vbw, cache.lc.contiguous(), o, l, R, float(scale), cache.kmin.shape[1], qg.stride(0), qg.stride(1), qg.stride(2),
                                 cache.kid.stride(0), cache.kid.stride(1), cache.kid.stride(2),
                                 km.stride(0), km.stride(2), km.stride(1),
                                 o.stride(0), o.stride(1), o.stride(2), o.stride(3), l.stride(0), l.stride(1), l.stride(2),
@@ -113,7 +118,7 @@ def _wmma(ext, q, cache, vis, scale, T, G):
     l = torch.empty_like(m)
     out = torch.empty(S, Hq, T, D, dtype=torch.float32, device=q.device)
     lse = torch.empty(S, Hq, T, dtype=torch.float32, device=q.device)
-    ext.fwd_static(q, cache.kid, cache.vid, cache.kmin, cache.kstep, cache.vmin, cache.vstep, cache.kt, cache.vt,
+    ext.fwd_static(q, cache.kid, cache.vid, cache.kmin, cache.kstep, cache.vmin, cache.vstep, cache.kbw, cache.vbw, cache.kt, cache.vt,
                    cache.lc.contiguous(), vis.contiguous(), o, m, l, out, lse, tps, cache.block, float(scale))
     return out, lse
 

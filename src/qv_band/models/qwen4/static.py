@@ -203,8 +203,8 @@ class QSAStatic:
         valid = idx >= 0
         if self.q8 is not None:
             q8 = self.q8
-            Ks = self._gather(q8.kid, q8.kmin, q8.kstep, q8.kt, q8.lc, sl, idx, q8.block)   # [R, span, Hk, D]
-            Vs = self._gather(q8.vid, q8.vmin, q8.vstep, q8.vt, q8.lc, sl, idx, q8.block)
+            Ks = self._gather(q8.kid, q8.kmin, q8.kstep, q8.kbw, q8.kt, q8.lc, sl, idx, q8.block)   # [R, span, Hk, D]
+            Vs = self._gather(q8.vid, q8.vmin, q8.vstep, q8.vbw, q8.vt, q8.lc, sl, idx, q8.block)
         else:
             ic = idx.clamp(min=0, max=self.cap - 1)
             Ks = self.k[sl.view(-1, 1), :, ic]                                        # [R, span, Hk, D]
@@ -230,10 +230,17 @@ class QSAStatic:
             q8, B = self.q8, self.q8.block
             q8.clear(slot)
             if kv.nc:
-                for j, (ids, mn, stp) in enumerate(((q8.kid, q8.kmin, q8.kstep), (q8.vid, q8.vmin, q8.vstep))):
-                    ids[slot, :, : kv.lc].copy_(kv.ids[j][0, :, : kv.lc])
+                H, D = kv.H, kv.D
+                for j, (ids, mn, stp, bw) in enumerate(((q8.kid, q8.kmin, q8.kstep, q8.kbw), (q8.vid, q8.vmin, q8.vstep, q8.vbw))):
+                    used = (kv.bw[j][0, : kv.nc].to(torch.int64) * (B * D // 8)).tolist()      # [nc][H] bytes of a block's slot that count
+                    dst, src = ids[slot].view(H, -1), kv.ids[j][0].view(H, -1)
+                    for b_ in range(kv.nc):                                 # only the bytes written: a 6-bit block's tail stays untouched
+                        for h in range(H):
+                            o = b_ * B * D
+                            dst[h, o: o + used[b_][h]].copy_(src[h, o: o + used[b_][h]])
                     mn[slot, : kv.nc].copy_(kv.mn[j][0, : kv.nc])
                     stp[slot, : kv.nc].copy_(kv.st[j][0, : kv.nc])
+                    bw[slot, : kv.nc].copy_(kv.bw[j][0, : kv.nc])
             if kv.nt:
                 q8._put(slot, kv.tk, kv.tv, kv.nc)
             else:

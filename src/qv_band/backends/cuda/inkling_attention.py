@@ -23,14 +23,23 @@ import triton.language as tl
 
 
 @triton.jit
-def _qv_load(id_ptr, mn_ptr, st_ptr, t_ptr, b, hk, rj, rd, jmask, Lc, sib, sih, sij, smb, smh, smk,
+def _qv_load(id_ptr, mn_ptr, st_ptr, bw_ptr, t_ptr, b, hk, rj, rd, jmask, Lc, sib, sih, sij, smb, smh, smk, NBW, HK,
              stb, sth, stj, QBLK: tl.constexpr):
     """Keys / values [BN, D] for positions rj: from the 8-bit ids below Lc (min + id * step of their block), else from
     the dense tail at rj - Lc (engine/static_decode.StaticQKV layout)."""
     inq = (rj < Lc) & jmask
     ind = (rj >= Lc) & jmask
-    ids = tl.load(id_ptr + b * sib + hk * sih + rj[:, None] * sij + rd[None, :], mask=inq[:, None], other=0)
     blk = rj // QBLK
+    bits = tl.load(bw_ptr + (b * NBW + blk) * HK + hk, mask=inq, other=8).to(tl.int32)      # per row: a tile may span two blocks
+    base = b * sib + hk * sih + blk * QBLK * sij                                           # each row's block slot
+    e = (rj - blk * QBLK)[:, None] * sij + rd[None, :]                                      # element index inside the block
+    g = base[:, None] + (e >> 2) * 3
+    w = tl.load(id_ptr + g, mask=inq[:, None] & (bits[:, None] == 6), other=0).to(tl.int32) \
+        | (tl.load(id_ptr + g + 1, mask=inq[:, None] & (bits[:, None] == 6), other=0).to(tl.int32) << 8) \
+        | (tl.load(id_ptr + g + 2, mask=inq[:, None] & (bits[:, None] == 6), other=0).to(tl.int32) << 16)
+    ids6 = (w >> ((e & 3) * 6)) & 63
+    ids8 = tl.load(id_ptr + base[:, None] + e, mask=inq[:, None] & (bits[:, None] == 8), other=0).to(tl.int32)
+    ids = tl.where(bits[:, None] == 6, ids6, ids8)
     mn = tl.load(mn_ptr + b * smb + hk * smh + blk[:, None] * smk + rd[None, :], mask=inq[:, None], other=0.0)
     sp = tl.load(st_ptr + b * smb + hk * smh + blk[:, None] * smk + rd[None, :], mask=inq[:, None], other=0.0)
     tj = tl.where(ind, rj - Lc, 0)
@@ -41,7 +50,7 @@ def _qv_load(id_ptr, mn_ptr, st_ptr, t_ptr, b, hk, rj, rd, jmask, Lc, sib, sih, 
 @triton.jit
 def _attn_fwd(q_ptr, k_ptr, v_ptr, rel_ptr, sink_ptr, o_ptr,
               Lq, Lk, E, d0, W, scale, lk_ptr, d0_ptr, slot_ptr,
-              kid_ptr, vid_ptr, kmin_ptr, kstep_ptr, vmin_ptr, vstep_ptr, lc_ptr, sib, sih, sij, smb, smh, smk,
+              kid_ptr, vid_ptr, kmin_ptr, kstep_ptr, vmin_ptr, vstep_ptr, kbw_ptr, vbw_ptr, lc_ptr, NBW, HK, sib, sih, sij, smb, smh, smk,
               sqb, sqh, sqi, skb, skh, skj, svb, svh, svj,
               srb, srh, sri, ssb, ssh, sob, soi, soh,
               H: tl.constexpr, GROUPS: tl.constexpr, D: tl.constexpr,
@@ -81,7 +90,7 @@ def _attn_fwd(q_ptr, k_ptr, v_ptr, rel_ptr, sink_ptr, o_ptr,
         rj = j0 + tl.arange(0, BN)
         jmask = rj < Lk
         if QKV:
-            k = _qv_load(kid_ptr, kmin_ptr, kstep_ptr, k_ptr, kb, hk, rj, rd, jmask, Lc, sib, sih, sij, smb, smh, smk,
+            k = _qv_load(kid_ptr, kmin_ptr, kstep_ptr, kbw_ptr, k_ptr, kb, hk, rj, rd, jmask, Lc, sib, sih, sij, smb, smh, smk, NBW, HK,
                          skb, skh, skj, QBLK).to(q.dtype)
         else:
             k = tl.load(k_ptr + kb * skb + hk * skh + rj[:, None] * skj + rd[None, :], mask=jmask[:, None], other=0.0)
@@ -98,7 +107,7 @@ def _attn_fwd(q_ptr, k_ptr, v_ptr, rel_ptr, sink_ptr, o_ptr,
         p = tl.exp(s - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
         if QKV:
-            v = _qv_load(vid_ptr, vmin_ptr, vstep_ptr, v_ptr, kb, hk, rj, rd, jmask, Lc, sib, sih, sij, smb, smh, smk,
+            v = _qv_load(vid_ptr, vmin_ptr, vstep_ptr, vbw_ptr, v_ptr, kb, hk, rj, rd, jmask, Lc, sib, sih, sij, smb, smh, smk, NBW, HK,
                          svb, svh, svj, QBLK).to(q.dtype)
         else:
             v = tl.load(v_ptr + kb * svb + hk * svh + rj[:, None] * svj + rd[None, :], mask=jmask[:, None], other=0.0)
@@ -131,11 +140,11 @@ def inkling_attention(q, k, v, rel, sinks, d0, scale: float, window: int | None,
     dyn = lk is not None
     if qkv is not None:
         Q = qkv
-        qargs = (Q.kid, Q.vid, Q.kmin, Q.kstep, Q.vmin, Q.vstep, Q.lc.contiguous(), Q.kid.stride(0), Q.kid.stride(1),
+        qargs = (Q.kid, Q.vid, Q.kmin, Q.kstep, Q.vmin, Q.vstep, Q.kbw, Q.vbw, Q.lc.contiguous(), Q.kbw.shape[1], Q.kbw.shape[2], Q.kid.stride(0), Q.kid.stride(1),
                  Q.kid.stride(2), Q.kmin.stride(0), Q.kmin.stride(2), Q.kmin.stride(1))   # (slot, head, block)
         Lk = Q.cap + Q.block
     else:
-        qargs = (o, o, o, o, o, o, o, 0, 0, 0, 0, 0, 0)
+        qargs = (o, o, o, o, o, o, o, o, o, 0, 0, 0, 0, 0, 0, 0, 0)
     _attn_fwd[grid](q, k, v, rel, sinks, o, Lq, Lk, E, 0 if dyn else int(d0), int(window or 0), float(scale),
                     lk if dyn else o, d0 if dyn else o, slot if slot is not None else o, *qargs,
                     q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
