@@ -16,10 +16,10 @@ environment BEFORE that import: call apply_from_argv() first thing in an entry p
                          segments older than window + 1024 tokens, a full-attention slot's older than 1024 tokens once
                          it attends fused (its uint8 id buffer). Decode speed unchanged; a new turn's prefill reads the
                          old history back once. --kv-window implies it.   -> QV_KV_HOST=1
-                         (On a the dev GPU CPU and GPU share one memory: nothing is saved there.)
+                         (On a GB10 CPU and GPU share one memory: nothing is saved there.)
     --static-ctx N       CUDA-graph decoders: tokens per slot (default 32768; a longer context decodes eagerly)  -> QV_STATIC_MAX_LEN
-    --prefix-budget-gb G engine-owned models (Qwen4, Inkling): stored-prefix cache size (default 8; host RAM with --kv-host)  -> QV_TARGET_PREFIX_GB
-    --static-slots N     CUDA-graph decoders: slots decoded together (default 4)                          -> QV_STATIC_SLOTS
+                         (slots decoded together = --max-live when given, else 4; the stored-prefix cache of an engine-owned
+                         model (Qwen4, Inkling) = --prefix-shared-gb, default 8)
     --kv-cold-block T    host-RAM block size, tokens (default 4096)           -> QV_KV_COLD_BLOCK
     --expert-host IDS    MoE models (the shared qvb8 expert stack): these experts (global ids: 1,5,15,23 or 100-127) keep
                          their packed ids in pinned host RAM instead of VRAM, in every layer; a card holds those of its own. A decode / verify step (<= 8 token rows, also in a
@@ -41,7 +41,7 @@ environment BEFORE that import: call apply_from_argv() first thing in an entry p
                          27B). exact (default): an fp32 copy. qvb8: the KV cache's codec at the MODEL's tau (read from the
                          pack manifest), a head that cannot meet it in 16 bits kept exact; every prefill rounds the state
                          the same way at each grid position, so a restore equals an uncached run. ~0.24x the size; the
-                         PoC at tau 2e-3: perplexity change < 0.001, top-1 agreement 99.3-99.75 %
+                         2026-11-12 PoC at tau 2e-3: perplexity change < 0.001, top-1 agreement 99.3-99.75 %
                                                                            -> QV_PREFIX_STATE
 
 Older KV is streamed back over PCIe on every attention call and attended exactly (merged by log-sum-exp), so the output
@@ -68,10 +68,6 @@ def add_flags(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--static-ctx", type=int, default=None, metavar="N",
                     help="CUDA-graph decode: tokens per slot (default 32768; longer contexts decode eagerly). With --kv-host the "
                          "ids rest in host RAM, so N costs host RAM only (about 5 KiB per token per card for Qwen4)")
-    ap.add_argument("--prefix-budget-gb", type=float, default=None, metavar="GB",
-                    help="engine-owned models (Qwen4, Inkling): size of the stored-prefix cache, GB (default 8; host RAM with --kv-host)")
-    ap.add_argument("--static-slots", type=int, default=None, metavar="N",
-                    help="CUDA-graph decode: slots = requests decoded together (default 4)")
     ap.add_argument("--kv-cold-block", type=int, default=None, metavar="T",
                     help="--kv-window: host-RAM KV block, tokens (default 4096)")
     ap.add_argument("--prefix-checkpoint-every", type=int, default=None, metavar="N",
@@ -83,7 +79,7 @@ def add_flags(ap: argparse.ArgumentParser) -> None:
                     help="saved prompt prefixes of the scheduler: gpu (default), pinned host RAM, or one host-RAM pool "
                          "shared by every server on the machine (see ai_engine/cli/kv_offload.py)")
     ap.add_argument("--prefix-shared-gb", type=float, default=None,
-                    help="--prefix-store shared: the pool's size in GiB (default 12)")
+                    help="size of the prefix store in GiB: the shared pool (default 12), or the stored-prefix cache of an engine-owned model (default 8)")
     ap.add_argument("--kv-remote", default=None, metavar="URL",
                     help="a KV host (ai_engine.servers.kv_host: the V100 or the DRAM PC) for the OLDEST KV blocks of long "
                          "requests: it keeps them and computes their attention (with --kv-window: the blocks beyond it)")
@@ -116,10 +112,11 @@ def apply_from_argv(argv=None) -> None:
         os.environ["QV_EXPERT_HOST"] = a.expert_host.replace(" ", "")
     if a.static_ctx is not None:
         os.environ["QV_STATIC_MAX_LEN"] = str(a.static_ctx)
-    if a.prefix_budget_gb is not None:
-        os.environ["QV_TARGET_PREFIX_GB"] = str(a.prefix_budget_gb)
-    if a.static_slots is not None:
-        os.environ["QV_STATIC_SLOTS"] = str(a.static_slots)
+    ml = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    ml.add_argument("--max-live", type=int, default=0)
+    live = ml.parse_known_args(sys.argv[1:] if argv is None else argv)[0].max_live
+    if live > 0:                                    # one setting: the CUDA-graph decode has as many slots as live requests
+        os.environ["QV_STATIC_SLOTS"] = str(live)
     if a.kv_cold_block is not None:
         os.environ["QV_KV_COLD_BLOCK"] = str(a.kv_cold_block)
     if a.prefix_store is not None:
@@ -131,7 +128,7 @@ def apply_from_argv(argv=None) -> None:
     if a.prefix_shared_name is not None:
         os.environ["QV_PREFIX_SHARED_NAME"] = a.prefix_shared_name
     if a.prefix_shared_gb is not None:
-        os.environ["QV_PREFIX_SHARED_GB"] = str(a.prefix_shared_gb)
+        os.environ["QV_PREFIX_SHARED_GB"] = os.environ["QV_TARGET_PREFIX_GB"] = str(a.prefix_shared_gb)
     if a.prefix_state is not None:
         os.environ["QV_PREFIX_STATE"] = a.prefix_state
     if a.prefix_checkpoint_every is not None:

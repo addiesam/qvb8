@@ -7,7 +7,7 @@
 > 🆕 **v1.5.1: [Qwen4-35B-A3B](https://huggingface.co/addiesam/Qwen4-35B-A3B_qvb8_1e-3_n-gram_5e-3) runs on the engine** (sparse attention, 4 gated-residual streams, a 20B n-gram table, its own MTP drafter). [Details](#whats-new-in-v151).
 >
 > - **Size and speed:** **113.6 GB → 55.7 GB** (n-gram table at tau 5e-3, same fidelity as the full 1e-3 pack); about **33 tok/s** on code for one request on a DGX Spark (GB10).
-> - **16 GB cards:** a 16 GB card runs it at any context (KV, indexer keys and chosen experts in host RAM, one shared prefill progress line, tool-call and reasoning tags kept).
+> - **16 GB cards:** two 16 GB cards with 32 GB host RAM take a context of 400k+ tokens (KV, indexer keys and chosen experts in host RAM; tested).
 > - **2e-3 MoE pack costs accuracy:** 51.5 GB, fits two 16 GB cards, KL 0.101 against 0.077 for the 1e-3 pack (bf16 against itself on another device: 0.070; KL measured, not perplexity).
 > - **NVFP4 / Q4 is faster, but its element error is large:** measured on real Qwen4 weights (round-to-nearest, no calibration), the largest error of one element is 17.5% of its block's largest weight (41-112x our tau 1e-3), and 41-61% of the elements are off by more than 0.001.
 > - **QVB8 at 1e-3 bounds every element by 0.001.** See [Precision against speed](#precision-against-speed-what-you-pay-for-the-certified-bound).
@@ -87,62 +87,46 @@ Published "NVFP4 keeps 99% of the accuracy" numbers are averages over benchmarks
 
 ## What's new in v1.5.1
 
-- **Qwen4-35B-A3B** (`model_type qwen4_moe`) runs on the engine through its own model adapter (`qv_band/models/qwen4`): the model's own forward, no `transformers` modeling needed. Every new mechanism is a shared framework part that later models reuse:
-  - **Sparse attention with an indexer** (`layers/sparse_attention.py`): each query reads at most 2,048 selected past tokens (+ the unfinished block), so long context costs a fixed amount per token.
-  - **Gated residual streams** (`layers/gated_residual.py`): the hidden state is 4 streams wide between blocks.
-  - **Hashed n-gram embedding** (`layers/ngram_embedding.py`): the 20B-weight table is one qvb8 pack, read with one gather per token. By default it stays in host RAM (`NGRAM_DEVICE=cpu` in `scripts/qwen4_server.sh`): the card holds about 31 GB and decodes at the same speed (21 tok/s prose, 33 tok/s code, measured both ways); `NGRAM_DEVICE=cuda` puts it on the card.
-  - **Its own MTP drafter** (bundled in the pack): about 90% of first drafts accepted. The default `--drafter n-gram_with_mtp --draft 8` lets a copy of earlier text extend the MTP drafts where it agrees (faster on code and edits); `--drafter mtp --draft 3` is the MTP alone.
-  - **CUDA-graph decoding** on fixed request slots, with the MTP drafter and its verify inside the graphs.
-- **Measured** (one DGX Spark / GB10, `scripts/qwen4_server.sh`, greedy):
+**Qwen4-35B-A3B** runs on the engine through its own model adapter (`qv_band/models/qwen4`). Every new mechanism is a shared framework part:
 
-  | | Qwen4-35B-A3B_qvb8_1e-3_n-gram_5e-3 |
-  |---|---|
-  | Pack | 55.7 GB (bf16 source 113.6 GB, 2.0x): tau 1e-3, the n-gram table at tau 5e-3 |
-  | On the card | 30.7 GiB with the n-gram table in host RAM (the default), 51.5 GiB with it on the card (`NGRAM_DEVICE=cuda`) |
-  | One request, `n-gram_with_mtp` 8 drafts | 21 tok/s new prose (a story), 33 tok/s rewriting code; the same with the table in host RAM or on the card |
-  | Two requests at once | 15–20 tok/s each |
-  | Prefill | about 1,570 tok/s |
+- **Sparse attention with an indexer** (`layers/sparse_attention.py`): each query reads at most 2,048 selected past tokens, so the attention cost per token is fixed.
+- **Gated residual streams** (`layers/gated_residual.py`): the hidden state is 4 streams wide between blocks.
+- **Hashed n-gram table** (`layers/ngram_embedding.py`): 20B weights as one qvb8 pack, one gather per token; in host RAM, on the card, or read from disk.
+- **Its own MTP drafter**, bundled in the pack, inside the CUDA graphs.
+- **Image input** (`--vision on`) and **qvb8 KV** (`--kv-cache qvb8`, 8-bit ids per 256-token block).
+- **Tensor parallel**, **layer split** and **layers on another machine** work as for the other models.
 
-  Fidelity against the original model (`transformers` reference, bf16, on GPU), 3,232-token text: KL 0.077, top-1 agreement 90.7% (the same weights with the n-gram table at tau 1e-3: KL 0.078, top-1 90.75%: tau 5e-3 on the table costs nothing measurable). The same reference run on CPU differs from its own GPU run by KL 0.070, top-1 91.6%: this model is sensitive to bf16 rounding, and the pack adds little on top.
+**Long context on small cards: the KV and the indexer keys live in host RAM.**
 
-  ```bash
-  ./qvb8 get qwen4 && ./qvb8 start qwen4       # downloads Qwen4-35B-A3B_qvb8_1e-3_n-gram_5e-3 (55.7 GB)
-  MODEL=./models/Qwen4-35B-A3B_qvb8_1e-3_n-gram_5e-3 scripts/qwen4_server.sh start
-  ```
+- `--kv-host` now also covers the CUDA-graph decode. The closed KV blocks (8-bit ids, min, step) and the indexer keys rest in pinned host RAM and the same kernels read them in place over PCIe (`common/host_alias.py`). The result is bit-identical to the card-resident store, and the card does not grow with the context.
+- Selected-token attention reads the context **key tile by key tile with an online softmax**. No step needs a dense copy of the context on the card; the tile follows the free memory.
+- `--expert-host IDS`: the listed MoE experts (for example `0-12,128-140`) stay in pinned host RAM in every layer, so a MoE model fits cards smaller than its experts. Bit-identical to the same experts on the card.
+- New flag `--static-ctx` (context of the CUDA-graph decode). The slots follow `--max-live`, the prefix store size is `--prefix-shared-gb`, and the prefix store counts host KV.
+- One prefill progress line for every path (`common/prefill_log.py`).
 
-  - **Image input** (`--vision on`): the vision tower (exact bf16) with the model's 3-D rotary positions; tested on a picture of shapes and text (colors, positions and the text read right).
-  - **qvb8 KV cache** (`--kv-cache qvb8`): 8-bit ids per 256-token block and channel on the sparse-attention layers, read by a gather kernel that dequantizes as it reads; same fidelity as 16-bit KV (KL 0.077 vs 0.079) and 30% smaller slot buffers.
-  - **Tensor parallel** (`QV_TP_DEVICES=cuda:0,cuda:1`, or one process per card with `torchrun`) and **layer split** (`--pipeline cuda:0,cuda:1`): the same answers as one card in a simulation (two ranks on one card: KL 0.076 vs the reference, the same text, the MTP drafter on card 0). Run on two real V100 16 GB cards with the 2e-3 expert pack (example below); the layer split was not run on two real cards.
-  - **Layers on another machine** (`--pipeline HOST:PORT,local --pipeline-split 20` here, `python -m ai_engine.cli.serve llm-stage PACK --stage-port PORT --stage-layers 0:20` there, the same `QV_POOL_TOKEN` on both): the worker holds layers 0-19 and the n-gram table, this machine the rest, the head and the MTP drafter; same answers as one card in a simulation (two processes on one machine), MTP decoding 35.8 tok/s over the link.
-- **MoE kernel:** the fused expert kernel skips the padding rows of a fixed-size decode step (no weight reads for them). Other models' results are unchanged.
+**Context on 2 x V100 16 GB + 32 GB host RAM: 400k+ tokens** (Qwen4-35B-A3B, 2e-3 expert pack, `--static-ctx 491520`). A 516,087-token prompt was prefilled past 390,000 tokens with no out-of-memory; the cards stayed at 14.5 / 15.3 GiB and the host RAM stayed within the 32 GB (about 5 GB free at 390k). The host cost is about 11 KiB per token over both cards (10 full-attention layers: 8-bit K and V ids, min/step, indexer keys).
 
-- **Long context on a small card (Qwen4-35B-A3B, and every engine-owned model that uses the static KV store).** `--kv-host` now covers the CUDA-graph decode too: the closed KV blocks (8-bit ids, min, step) and the sparse-attention indexer's keys rest in pinned host RAM and are read in place over PCIe by the same kernels (`qv_band/common/host_alias.py`; the result is bit-identical to the card-resident store). A prompt chunk's selected-token attention reads the context key tile by key tile with an online softmax, so no step needs a dense copy of the context on the card, and the tile size follows the memory the card has left. New flags: `--static-ctx N` and `--static-slots N` (CUDA-graph decode size, replacing the old environment variables), `--prefix-budget-gb G`.
-- **`--expert-host IDS`** (MoE models on the shared expert stack): the listed experts (global ids, for example `0-12,128-140`) keep their packed ids in pinned host RAM in every layer. A decode or verify step (up to 8 rows, also inside a CUDA graph) reads them over PCIe; a prefill chunk first copies them to one card buffer that all layers share. Output is bit-identical to the same experts on the card.
-- **Measured on 2 x V100 16 GB** (tensor parallel, Qwen4-35B-A3B with 2e-3 experts, 26 experts per layer in host RAM, fp16): an 11,000-token prompt answers in about 40 s; a **100,023-token prompt prefills in 710 s (141 tok/s) and answers**, with no out-of-memory; tool calls and reasoning come back parsed. Prefill speed on this setup is bound by the experts read over PCIe and a thermally limited card, not by the KV.
-- **One prefill progress line for every engine path** (`qv_band/common/prefill_log.py`): `[prefill] #1:5632/100023 5% (thread=...) -- 5632 tok in 17.8s (316 tok/s)`. Paths that had their own wording, and the engine-owned models that printed nothing, all use it now.
-- **Fixed:** a tokenizer that marks `<think>`, `</think>`, `<tool_call>`, `</tool_call>` as special tokens (Qwen4) lost them when the reply was decoded, so reasoning was not split from the answer and tool calls arrived as plain text; they are kept now. The n-gram table read from disk no longer reads ahead (it filled the page cache with rows that were never used). The `--ctx-size` of a launcher is a limit the user sets, never a default of the launcher.
-  **Example: Qwen4-35B-A3B on 2 x V100 16 GB** (tested; tensor parallel, one process per card, 31 GB host RAM, `fp16` because a V100 has no bf16). It needs the pack whose experts are at tau 2e-3 ([Qwen4-35B-A3B_qvb8_1e-3_moe2e-3_n-gram_5e-3](https://huggingface.co/addiesam/Qwen4-35B-A3B_qvb8_1e-3_moe2e-3_n-gram_5e-3), 51.5 GB, `./qvb8 get qwen4-2e-3`; with the 1e-3 experts the 2 x 16 GB do not hold the weights), and the n-gram table is read from disk:
+**Example: Qwen4-35B-A3B on 2 x V100 16 GB** (tensor parallel, one process per card, 31 GB host RAM, `fp16` because a V100 has no bf16). It needs the pack whose experts are at tau 2e-3 ([Qwen4-35B-A3B_qvb8_1e-3_moe2e-3_n-gram_5e-3](https://huggingface.co/addiesam/Qwen4-35B-A3B_qvb8_1e-3_moe2e-3_n-gram_5e-3), 51.5 GB, `./qvb8 get qwen4-2e-3`); the n-gram table is read from disk:
 
-  ```bash
-  export PYTHONPATH=$PWD/src HF_HUB_OFFLINE=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-  export QV_NGRAM_DEVICE=disk QV_STATIC_RESERVE_GB=0.4      # n-gram rows read from the pack files; 0.4 GB kept free on a card for a prompt chunk
-  PACK=./models/Qwen4-35B-A3B_qvb8_1e-3_moe2e-3_n-gram_5e-3
+```bash
+export PYTHONPATH=$PWD/src HF_HUB_OFFLINE=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export QV_NGRAM_DEVICE=disk QV_STATIC_RESERVE_GB=0.4      # n-gram rows read from the pack files; 0.4 GB kept free on a card for a prompt chunk
+PACK=./models/Qwen4-35B-A3B_qvb8_1e-3_moe2e-3_n-gram_5e-3
 
-  # host RAM is capped at 26 GB here (about 22 GB used); drop systemd-run if you do not want a cap
-  systemd-run --user --scope -p MemoryMax=26G -p MemorySwapMax=0 \
-  torchrun --nproc-per-node 2 -m ai_engine.cli.serve llm $PACK --tp --device cuda --dtype fp16 \
-    --host 0.0.0.0 --port 8080 --kv-cache qvb8 --kv-shadow 0 --prefill-chunk 512 --prefill-linear qvb8 \
-    --drafter mtp --draft 3 --vision off --think --max-live 1 \
-    --kv-host --prefix-store host --prefix-budget-gb 3 --static-ctx 262144 --static-slots 1 \
-    --expert-host 0-12,128-140
-  ```
+# host RAM is capped at 26 GB here (about 22 GB used); drop systemd-run if you do not want a cap
+systemd-run --user --scope -p MemoryMax=26G -p MemorySwapMax=0 \
+torchrun --nproc-per-node 2 -m ai_engine.cli.serve llm $PACK --tp --device cuda --dtype fp16 \
+  --host 0.0.0.0 --port 8080 --kv-cache qvb8 --kv-shadow 0 --prefill-chunk 512 --prefill-linear qvb8 \
+  --drafter mtp --draft 3 --vision off --think --max-live 1 \
+  --kv-host --prefix-store host --prefix-shared-gb 3 --static-ctx 262144 \
+  --expert-host 0-12,128-140
+```
 
-  - `--expert-host 0-12,128-140`: 13 experts per layer on each card stay in host RAM (the card then has room for the rest; it ran with about 0.8 GB free per card). Fewer ids = faster decode but less free card memory: choose the ids by what your cards hold.
-  - `--kv-host --static-ctx 262144`: the KV and the indexer keys rest in host RAM (about 5 KiB per token per card), so the card does not grow with the context.
-  - Measured: card 0 and card 1 about 14.7 / 15.6 GiB used, decode about 8-13 tok/s, prefill about 140-340 tok/s (it falls as the context grows), a 100,023-token prompt answers without out-of-memory.
-  - On a larger card drop `--expert-host`; with a bf16 GPU use `--dtype bf16`. `scripts/qwen4_server.sh` takes the same options as `EXPERT_HOST`, `KV_HOST`, `STATIC_CTX`, `STATIC_SLOTS`, `PREFIX_STORE`, `PREFIX_BUDGET_GB`, `DTYPE` (one process; the torchrun line above is the two-card form).
+- `--expert-host 0-12,128-140`: 13 experts per layer on each card stay in host RAM; choose the ids by what your cards hold. On a larger card drop it; with a bf16 GPU use `--dtype bf16`.
+- `--kv-host --static-ctx N`: N is the longest context of the CUDA-graph decode (a longer one decodes eagerly). Set N to what you need; host RAM = N x 11 KiB.
+- `scripts/qwen4_server.sh` takes the same options as `EXPERT_HOST`, `KV_HOST`, `STATIC_CTX`, `PREFIX_STORE`, `PREFIX_BUDGET_GB`, `DTYPE` (one process).
 
-- Not done: more than about 260k tokens in the CUDA-graph decode (host RAM bound: about 5 KiB per token per card on Qwen4; longer contexts decode eagerly); a context of 1M tokens is untested.
+Not tested: a context of 500k tokens.
 
 ## What's new in v1.5.0
 

@@ -18,8 +18,8 @@
 # Small cards (all off by default; each is a server flag, see ai_engine/cli/kv_offload.py):
 #   EXPERT_HOST=0-12,128-140  these experts (global ids) stay in pinned host RAM, read over PCIe by the fused kernel
 #   KV_HOST=1                 the KV blocks, the static decode KV and the indexer keys rest in pinned host RAM
-#   STATIC_CTX=262144         tokens per CUDA-graph slot (default 32768; a longer context decodes eagerly);  STATIC_SLOTS=1
-#   PREFIX_STORE=host         saved prefixes in host RAM;  PREFIX_BUDGET_GB=3  their size
+#   STATIC_CTX=262144         tokens per CUDA-graph slot (default 32768; a longer context decodes eagerly)
+#   PREFIX_STORE=host         saved prefixes in host RAM;  PREFIX_BUDGET_GB=3  their size (--prefix-shared-gb)
 #   DTYPE=fp16                the model dtype (default bf16; a V100 needs fp16)
 # Env: MODEL (required for start), DRAFTER (default n-gram_with_mtp: copied drafts extend the MTP's; mtp with
 #      DRAFT_K=3 is a little faster on new prose), DRAFT_K (drafts per step, default 8), MAX_MEM (GB, default 80), CTX (default:
@@ -35,8 +35,8 @@ launch() {
     --kv-cache qvb8 --kv-shadow 0 --prefill-chunk 4096 --prefill-linear qvb8 --drafter "${DRAFTER:-n-gram_with_mtp}" --draft "${DRAFT_K:-8}" \
     --vision on --think \
     --max-live "${MAX_LIVE:-4}" --max-queue "${MAX_QUEUE:-32}" --queue-wait "${QUEUE_WAIT:-600}" \
-    ${EXPERT_HOST:+--expert-host "$EXPERT_HOST"} ${KV_HOST:+--kv-host} ${STATIC_CTX:+--static-ctx "$STATIC_CTX"} ${STATIC_SLOTS:+--static-slots "$STATIC_SLOTS"} \
-    ${PREFIX_STORE:+--prefix-store "$PREFIX_STORE"} ${PREFIX_BUDGET_GB:+--prefix-budget-gb "$PREFIX_BUDGET_GB"} \
+    ${EXPERT_HOST:+--expert-host "$EXPERT_HOST"} ${KV_HOST:+--kv-host} ${STATIC_CTX:+--static-ctx "$STATIC_CTX"} \
+    ${PREFIX_STORE:+--prefix-store "$PREFIX_STORE"} ${PREFIX_BUDGET_GB:+--prefix-shared-gb "$PREFIX_BUDGET_GB"} \
     --dtype "${DTYPE:-bf16}" "${EXTRA[@]}"
 }
 . "$(dirname "${BASH_SOURCE[0]}")/lib/serve.sh"
