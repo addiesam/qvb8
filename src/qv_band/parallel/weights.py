@@ -112,7 +112,8 @@ def _qp(path):
         h = _hdr(path)
         return int(h["Q"]), int(h["P"])
     import json as _j
-    d, base = os.path.dirname(path), os.path.basename(path)
+    from qv_band.common.pack_path import pack_root
+    d, base = pack_root(path)                            # the pack folder and the file's name in its manifest
     if d not in _MAN:
         _MAN[d] = {e["pack"]: (int(e["Q"]), int(e["P"])) for e in
                    _j.load(open(os.path.join(d, "manifest.json")))["tensors"].values() if "Q" in e and "P" in e}

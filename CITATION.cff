@@ -4,7 +4,7 @@ title: "QVB8 inference engine"
 authors:
   - family-names: "Sam"
     given-names: "Chi Ngai"
-version: 1.5.0
+version: 1.5.1
 date-released: 2026-12-03
 license: Apache-2.0
 repository-code: "https://github.com/addiesam/qvb8"

@@ -10,7 +10,8 @@ class QwenAdapter(ModelAdapter):
 
     def matches(self, config) -> bool:
         mt = getattr(config, "model_type", "") or ""
-        return mt.startswith("qwen")
+        return (mt.startswith("qwen") and not mt.startswith("qwen4")         # Qwen4: models/qwen4 (own forward)
+                and not getattr(config, "looped_qwen", None))                # looped: models/looped_qwen
 
     def layer_ops(self, model):
         from qv_band.models.qwen.ops import module_ops

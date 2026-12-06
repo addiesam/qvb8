@@ -130,10 +130,22 @@ class StaticQKV:
         cap = (int(cap) + block - 1) // block * block
         nb = cap // block
         self.block, self.cap, self.extra = int(block), cap, int(extra)
-        self.kid = torch.zeros(slots, heads, cap, dim, dtype=torch.uint8, device=device)
-        self.vid = torch.zeros_like(self.kid)
-        self.kmin = torch.zeros(slots, nb, heads, dim, dtype=torch.float32, device=device)
-        self.kstep, self.vmin, self.vstep = (torch.zeros_like(self.kmin) for _ in range(3))
+        host = os.environ.get("QV_KV_HOST") == "1" and torch.device(device).type == "cuda"
+        if host:
+            # --kv-host: the closed blocks' ids (the only part that grows with the context) rest in pinned host RAM and
+            # are read / sealed over PCIe by the same kernels (common/host_alias.py); min / step and the tail stay on the card
+            from qv_band.common.host_alias import host_tensor
+            self.kid = host_tensor((slots, heads, cap, dim), torch.uint8, device)
+            self.vid = host_tensor((slots, heads, cap, dim), torch.uint8, device)
+        else:
+            self.kid = torch.zeros(slots, heads, cap, dim, dtype=torch.uint8, device=device)
+            self.vid = torch.zeros_like(self.kid)
+        if host:                                       # (min / step: 16 bytes a token and head, the next biggest part)
+            self.kmin = host_tensor((slots, nb, heads, dim), torch.float32, device)
+            self.kstep, self.vmin, self.vstep = (host_tensor((slots, nb, heads, dim), torch.float32, device) for _ in range(3))
+        else:
+            self.kmin = torch.zeros(slots, nb, heads, dim, dtype=torch.float32, device=device)
+            self.kstep, self.vmin, self.vstep = (torch.zeros_like(self.kmin) for _ in range(3))
         self.kt = torch.zeros(slots, heads, block + self.extra, dim, dtype=dtype, device=device)
         self.vt = torch.zeros_like(self.kt)
         self.nc = torch.zeros(slots, dtype=torch.long, device=device)      # closed blocks
@@ -294,7 +306,8 @@ class StaticQKV:
         """What StaticQKV(slots, heads, cap, dim, dtype, block=block, extra=extra) allocates."""
         cap = (int(cap) + block - 1) // block * block
         es = torch.empty(0, dtype=dtype).element_size()
-        return slots * heads * dim * (2 * cap + 4 * 4 * (cap // block) + 2 * (block + extra) * es) + 16 * slots
+        host = os.environ.get("QV_KV_HOST") == "1"                          # --kv-host: ids, min and step are in host RAM
+        return slots * heads * dim * (0 if host else 2 * cap + 4 * 4 * (cap // block)) + slots * heads * dim * 2 * (block + extra) * es + 16 * slots
 
 
 def conv_push(state, x, active) -> None:

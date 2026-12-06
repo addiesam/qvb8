@@ -17,7 +17,14 @@ environment BEFORE that import: call apply_from_argv() first thing in an entry p
                          it attends fused (its uint8 id buffer). Decode speed unchanged; a new turn's prefill reads the
                          old history back once. --kv-window implies it.   -> QV_KV_HOST=1
                          (On a the dev GPU CPU and GPU share one memory: nothing is saved there.)
+    --static-ctx N       CUDA-graph decoders: tokens per slot (default 32768; a longer context decodes eagerly)  -> QV_STATIC_MAX_LEN
+    --prefix-budget-gb G engine-owned models (Qwen4, Inkling): stored-prefix cache size (default 8; host RAM with --kv-host)  -> QV_TARGET_PREFIX_GB
+    --static-slots N     CUDA-graph decoders: slots decoded together (default 4)                          -> QV_STATIC_SLOTS
     --kv-cold-block T    host-RAM block size, tokens (default 4096)           -> QV_KV_COLD_BLOCK
+    --expert-host IDS    MoE models (the shared qvb8 expert stack): these experts (global ids: 1,5,15,23 or 100-127) keep
+                         their packed ids in pinned host RAM instead of VRAM, in every layer; a card holds those of its own. A decode / verify step (<= 8 token rows, also in a
+                         CUDA graph) reads them over PCIe; a prefill chunk first copies them to one card buffer shared by
+                         all layers. For a card that holds the weights but has no room for the rest -> QV_EXPERT_HOST
     --prefix-store gpu|host  where the scheduler keeps saved prompt prefixes (its linear-attention state and dense KV
                          residual, ~150 MB each for a 27B; one per --prefill-chunk of a long prompt, up to 12). gpu (default):
                          restore is instant. host: pinned host RAM, copied back on a restore -- a full 16 GB card has no
@@ -55,6 +62,16 @@ def add_flags(ap: argparse.ArgumentParser) -> None:
                     help="--kv-window auto: VRAM kept free, MB (default 2048)")
     ap.add_argument("--kv-host", action="store_true", default=None,
                     help="packed KV that attention no longer reads -> pinned host RAM (see ai_engine/cli/kv_offload.py)")
+    ap.add_argument("--expert-host", default=None, metavar="IDS",
+                    help="MoE: these experts (global ids, e.g. 1,5,15,23 or 100-127) live in pinned host RAM in every layer "
+                         "(see ai_engine/cli/kv_offload.py)")
+    ap.add_argument("--static-ctx", type=int, default=None, metavar="N",
+                    help="CUDA-graph decode: tokens per slot (default 32768; longer contexts decode eagerly). With --kv-host the "
+                         "ids rest in host RAM, so N costs host RAM only (about 5 KiB per token per card for Qwen4)")
+    ap.add_argument("--prefix-budget-gb", type=float, default=None, metavar="GB",
+                    help="engine-owned models (Qwen4, Inkling): size of the stored-prefix cache, GB (default 8; host RAM with --kv-host)")
+    ap.add_argument("--static-slots", type=int, default=None, metavar="N",
+                    help="CUDA-graph decode: slots = requests decoded together (default 4)")
     ap.add_argument("--kv-cold-block", type=int, default=None, metavar="T",
                     help="--kv-window: host-RAM KV block, tokens (default 4096)")
     ap.add_argument("--prefix-checkpoint-every", type=int, default=None, metavar="N",
@@ -92,6 +109,17 @@ def apply_from_argv(argv=None) -> None:
         os.environ["QV_KV_HOST"] = "1"
     if a.kv_gpu_reserve_mb is not None:
         os.environ["QV_KV_GPU_RESERVE_MB"] = str(a.kv_gpu_reserve_mb)
+    if a.expert_host is not None:
+        import re
+        if not re.fullmatch(r"\s*\d+(-\d+)?(\s*,\s*\d+(-\d+)?)*\s*", a.expert_host):
+            raise SystemExit(f"--expert-host {a.expert_host!r}: expected expert ids like 1,5,15,23 or 100-127")
+        os.environ["QV_EXPERT_HOST"] = a.expert_host.replace(" ", "")
+    if a.static_ctx is not None:
+        os.environ["QV_STATIC_MAX_LEN"] = str(a.static_ctx)
+    if a.prefix_budget_gb is not None:
+        os.environ["QV_TARGET_PREFIX_GB"] = str(a.prefix_budget_gb)
+    if a.static_slots is not None:
+        os.environ["QV_STATIC_SLOTS"] = str(a.static_slots)
     if a.kv_cold_block is not None:
         os.environ["QV_KV_COLD_BLOCK"] = str(a.kv_cold_block)
     if a.prefix_store is not None:

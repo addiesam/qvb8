@@ -363,7 +363,7 @@ class Pipeline:
 def build_drafter(model, tp, device, o: TPOptions, split: bool | None = None):
     """The drafter of the TP decoders, from the drafter table. The TP decoders draft whole blocks from the target's
     layers, so the plug-in must say TP = True; --draft-split also needs its split_tp()."""
-    if not o.drafter:
+    if not o.drafter and o.draft_k is None:            # no drafting (a drafter without a folder reads the pack)
         return None
     from types import SimpleNamespace
     from qv_band.decode import drafters
@@ -377,11 +377,16 @@ def build_drafter(model, tp, device, o: TPOptions, split: bool | None = None):
     if split and not hasattr(p, "split_tp"):
         raise drafters.DrafterBuildError(f"--draft-split: the {kind} drafter cannot be split over the ranks")
     before = allocated_now()
-    d = drafters.build(kind, SimpleNamespace(model=model, pack=None, tok=None, use_cuda=True, device=device),
-                       SimpleNamespace(draft_model=o.drafter, draft_pack="dense", max_ctx=8))
+    target = SimpleNamespace(model=model, pack=getattr(model, "_qv_pack_dir", None), tok=None, use_cuda=True,
+                             device=device)
+    d = drafters.build(kind, target, SimpleNamespace(draft_model=o.drafter, draft_pack="dense", max_ctx=8))
+    if hasattr(p, "for_tp"):
+        d = p.for_tp(d, target)
     if split:
         p.split_tp(d, tp, o.weights)
-    name = os.path.basename(os.path.normpath(o.drafter))
+    if hasattr(d, "whole_blocks"):              # the TP graphs verify k drafts or none: a shorter block would be dropped
+        d.whole_blocks = True
+    name = os.path.basename(os.path.normpath(o.drafter)) if o.drafter else kind
     bind_parts(f"{name}, rank {tp.rank}", d)
     note_grown(f"{name}, rank {tp.rank}, drafter", before)
     return d
@@ -441,6 +446,7 @@ def build(pack: str, o: TPOptions, dtype: str | None = None):
         # one machine or several (QV_TP_XNODE). The other ranks wait for requests in a collective: a year of timeout
         tp = init_distributed(device, timeout=datetime.timedelta(days=365))
         model, tcfg = build_model(pack, tp, device, weights=o.weights, verbose=tp.rank == 0)
+        model._qv_pack_dir = pack                       # drafters that read the pack (the MTP head)
         if o.slots > 1:
             mode, kind = _batch(model, tcfg, tp, device, o, ctx, eos), f"{o.slots} requests share every step"
         else:
@@ -455,7 +461,7 @@ def build(pack: str, o: TPOptions, dtype: str | None = None):
     about = (f"static qvb8 KV in {world} TP process(es), {kind}, {ctx} positions each"
              + (f", {o.kv_window} of them on the cards" if o.kv_window else ""))
     print(f"[tp] {os.path.basename(os.path.normpath(pack))}: {about}; drafter "
-          f"{os.path.basename(os.path.normpath(o.drafter)) if o.drafter else 'none'}", flush=True)
+          f"{os.path.basename(os.path.normpath(o.drafter)) if o.drafter else (o.drafter_kind if o.draft_k else 'none')}", flush=True)
     service = TPService(mode, SimpleNamespace(model_type=cfg.model_type, max_position_embeddings=ctx - MARGIN), o, ctx,
                         device, torch.float16, about)
     service.start()

@@ -16,6 +16,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from ai_engine.runtime.memlimit import rss_gb
+from qv_band.decode.spec_decode import decode_text
 from ai_engine.generation.gen_core import GenParams, build_drafter, run_generate
 from ai_engine.generation.loader import load_qvb8_llm
 from ai_engine.servers import llm_runtime as _rt
@@ -474,7 +475,7 @@ def generate(text: str, max_tokens: int, draft: int, on_token=None,
         dt = time.time() - t0
         STATE["served"] += 1
         STATE["tokens"] += len(out)
-        _decoded = tok.decode(out, skip_special_tokens=True)
+        _decoded = decode_text(tok, out)
         line = (f"[serve] {_ts()} req #{req_id} done: {len(out)} tok in {dt:.1f}s "
                 f"({len(out)/max(dt, 1e-9):.2f} tok/s) [scheduler]")
         if st is not None and st.proposed:
@@ -513,7 +514,7 @@ def generate(text: str, max_tokens: int, draft: int, on_token=None,
 
     STATE["served"] += 1
     STATE["tokens"] += len(out)
-    _decoded = tok.decode(out, skip_special_tokens=True)
+    _decoded = decode_text(tok, out)
     line = (f"[serve] {_ts()} req #{req_id} done: {len(out)} tok in {dt:.1f}s "
             f"({len(out)/dt:.2f} tok/s)")
     tm = _timings(st, len(out), dt, int(ids.shape[1]))

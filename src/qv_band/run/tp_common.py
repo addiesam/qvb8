@@ -8,11 +8,18 @@ from qv_band.backends import device as qdev
 
 def layer_step(layer, st, h, gdn, attn):
     """One decoder layer on the residual h: norm, its mixer (gdn(linear_attn, x, st) for a Gated DeltaNet layer,
-    attn(self_attn, x, st) for an attention layer), residual, MLP, residual."""
+    attn(self_attn, x, st) for an attention layer), residual, MLP, residual. A layer may carry the hooks qv_pre(h) and
+    qv_post(h) (a model adapter's per-token maths around the layer, e.g. a loop's entry / mixer): run around it here as
+    in the layer's own forward."""
+    pre, post = getattr(layer, "qv_pre", None), getattr(layer, "qv_post", None)
+    if pre is not None:
+        h = pre(h)
     x = layer.input_layernorm(h)
     o = gdn(layer.linear_attn, x, st) if st[0] == "gdn" else attn(layer.self_attn, x, st)
     h = h + o
-    return h + layer.mlp(layer.post_attention_layernorm(h))
+    h = h + layer.mlp(layer.post_attention_layernorm(h))
+    return post(h) if post is not None else h
+
 
 
 def capture_graph(dev, fn, pool=None, warm: int = 2, stream=None):

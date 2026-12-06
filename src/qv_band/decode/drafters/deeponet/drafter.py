@@ -135,13 +135,18 @@ class DeepONetEngineDrafter:
     block_size = property(lambda self: self.K + 1)         # [last_token + K drafts], as DFlash
 
     def __init__(self, path, model, device="cuda", dtype=torch.bfloat16, engine: dict | None = None):
+        from qv_band.engine.adapter import physical_layer_count, slots_of_layers
         tc = model.config.get_text_config()
-        meta, state, vocab = load_checkpoint(path, (tc.hidden_size, tc.num_hidden_layers, tc.vocab_size))
-        validate(meta, state, tc.hidden_size, tc.num_hidden_layers, tc.vocab_size, vocab)
+        n_layers = physical_layer_count(model)              # the checkpoint's layers (a looped model has more slots)
+        meta, state, vocab = load_checkpoint(path, (tc.hidden_size, n_layers, tc.vocab_size))
+        validate(meta, state, tc.hidden_size, n_layers, tc.vocab_size, vocab)
         self.path, self.meta = path, meta
         self.cfg = EngineConfig.resolve({**(meta.get("engine") or {}), **(engine or {})})
         self.returns_probs = self.cfg.sample_draft
-        self.capture_layers = list(meta["capture_layers"])
+        self.capture_layers = slots_of_layers(model, meta["capture_layers"])     # checkpoint layer -> execution slot
+        if self.capture_layers != list(meta["capture_layers"]):
+            print(f"DeepONet drafter: layers {list(meta['capture_layers'])} are execution slots {self.capture_layers} "
+                  f"of this model's loop", flush=True)
         self.K, self.W, self.H = meta["K"], meta["W"], tc.hidden_size
         self.n_far, self.FAR = meta.get("n_far", 0), list(meta.get("far", []))
         dev = torch.device(device)
@@ -160,11 +165,19 @@ class DeepONetEngineDrafter:
         self.vocab_ids = self.W_sub = None
         if vocab is not None:
             with torch.no_grad():
-                full = self.lm_head(torch.eye(self.H, dtype=dtype, device=dev))   # (H, V), one pass through the packed head
-                self.V = full.shape[1]
+                # W_sub = the packed head's columns of the draft vocabulary, (H, n_sub): through the head in chunks of
+                # 512 unit rows, so the full (H, V) matrix (2.4 GB for a 27B) never exists at once
                 self.vocab_ids = vocab.to(dev, torch.long)
-                self.W_sub = full[:, self.vocab_ids].contiguous()
-                del full
+                parts = []
+                for r0 in range(0, self.H, 512):
+                    eye = torch.zeros(min(512, self.H - r0), self.H, dtype=dtype, device=dev)
+                    eye[:, r0:r0 + eye.shape[0]].fill_diagonal_(1)
+                    part = self.lm_head(eye)
+                    self.V = part.shape[1]
+                    parts.append(part[:, self.vocab_ids])
+                    del part, eye
+                self.W_sub = torch.cat(parts).contiguous()
+                del parts
             if dev.type == "cuda":
                 qdev.empty_cache()
         self.param_bytes = sum(p.numel() * p.element_size() for p in self.net.parameters()) + (
@@ -187,8 +200,19 @@ class DeepONetEngineDrafter:
         self._pf = None                 # prefetched draft: (key, outputs, graph generation)
         self.blocks = self.prefetch_hits = self.prefetch_misses = 0
 
+    whole_blocks = False                # set by a caller that verifies only whole blocks (the TP graphs): k drafts or none
+
     def fork(self):
         d = copy.copy(self); d._reset_state(); return d
+
+    # -- the TP decoders' names (run/tp_graph.py; the same meaning as the DFlash drafter's) -----------------------------
+    @property
+    def block_size(self) -> int:                        # one verified row + K drafts
+        return self.K + 1
+
+    @property
+    def _ctx_end(self) -> int:                          # one past the last observed position
+        return self._end
 
     def export_state(self):
         return {"pos": self.pos, "rows": None if self._rows is None else self._rows.clone(), "end": self._end,
@@ -238,7 +262,7 @@ class DeepONetEngineDrafter:
             if self._skipped % self.cfg.probe:
                 self._pf = None
                 return [], None
-        elif self._ema < self.cfg.mid_acc:
+        elif self._ema < self.cfg.mid_acc and not self.whole_blocks:
             k = min(k, 3)
         key = (self.pos, int(last_token))
         if self._pf is not None and self._pf[0] == key and self._pf[2] == self._gshared.get("gen"):
@@ -252,7 +276,8 @@ class DeepONetEngineDrafter:
         if self.cfg.surv > 0:
             if k_eff == 0:
                 return [], None                         # even the first token is unlikely: plain step
-            k = min(k, k_eff)
+            if not self.whole_blocks:
+                k = min(k, k_eff)
         if temperature <= 0 or not self.cfg.sample_draft:
             return toks_l[:k], None
         from qv_band.engine.spec import sampling_probs  # sampled drafts (opt-in): draw from q, hand q back

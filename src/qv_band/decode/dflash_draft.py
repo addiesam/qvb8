@@ -813,7 +813,8 @@ def build_dflash_drafter(model, draft_dir: str, device: str = "cuda",
     """Bind a DFlash (v1 or v2) checkpoint to a loaded target -- its embedding
     and lm_head -- after checking the checkpoint was trained for this target.
     `pack_dir`: a qvb8 pack of `draft_dir` (pack_model.py) for the linears."""
-    n_target = model.config.num_hidden_layers
+    from qv_band.engine.adapter import physical_layer_count, slots_of_layers
+    n_target = physical_layer_count(model)              # checkpoint layers (a looped model runs more slots)
     cfg = json.load(open(os.path.join(draft_dir, "config.json")))
     if cfg.get("no_rope_layers"):                                     # DFlash2 with NoPE layers
         from qv_band.decode.dflash_nope_draft import build_nope_drafter
@@ -831,14 +832,15 @@ def build_dflash_drafter(model, draft_dir: str, device: str = "cuda",
     if cfg.get("num_target_layers", n_target) != n_target or max(d.capture_layers) >= n_target:
         raise ValueError(f"{draft_dir} was trained for a {cfg.get('num_target_layers')}-layer "
                          f"target, this model has {n_target} layers")
+    d.capture_layers[:] = slots_of_layers(model, d.capture_layers)     # checkpoint layer -> execution slot
     srcs = cfg.get("target_feature_sources")          # a drafter fed by more than layer outputs lists every source
     if srcs:
         if [x for x in srcs if not isinstance(x, int)] not in ([], ["final_postnorm"]) or "final_postnorm" in srcs[:-1]:
             raise ValueError(f"{draft_dir}: target_feature_sources {srcs}: only layer indices, then 'final_postnorm' last")
-        if [x for x in srcs if isinstance(x, int)] != list(d.capture_layers):
+        if slots_of_layers(model, [x for x in srcs if isinstance(x, int)]) != list(d.capture_layers):
             raise ValueError(f"{draft_dir}: target_feature_sources {srcs} differ from target_layer_ids {d.capture_layers}")
         if "final_postnorm" in srcs:
-            d.capture_layers.append(n_target)            # tap index one past the last layer = the final norm's output
+            d.capture_layers.append(model.config.num_hidden_layers)    # one past the last slot = the final norm's output
     if d.fc_in != len(d.capture_layers) * model.config.hidden_size:
         raise ValueError(f"{draft_dir} expects {d.fc_in // len(d.capture_layers)}-wide "
                          f"target hidden states, this model has {model.config.hidden_size}")

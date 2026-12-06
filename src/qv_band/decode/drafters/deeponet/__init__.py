@@ -10,6 +10,7 @@ import os
 
 NEEDS_CUDA = True
 NEEDS_DRAFT_MODEL = True
+TP = True                   # runs in the TP decoders, whole on every rank (no split_tp)
 
 
 def default_k(draft_model):

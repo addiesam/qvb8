@@ -39,6 +39,8 @@ import time
 from typing import Callable, NamedTuple
 
 import torch
+
+from qv_band.common.prefill_log import PrefillMeter
 from transformers import DynamicCache
 
 from qv_band.engine.spec import sample_token, verify_row
@@ -99,6 +101,41 @@ INTERLEAVE_CHUNK = int(os.environ.get("QV_BAND_INTERLEAVE_CHUNK", "1024"))
 HEARTBEAT_INTERVAL_S = float(os.environ.get("QV_BAND_HEARTBEAT_INTERVAL_S", "10.0"))
 
 
+_THINK_TAGS = ("<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>")
+
+
+def decode_text(tok, ids) -> str:
+    """tok.decode(ids, skip_special_tokens=True) that KEEPS the reasoning and tool-call tags. A tokenizer that marks <think> / </think>
+    as special tokens (Qwen4) would otherwise lose them, and the server could no longer split reasoning from the answer."""
+    keep = getattr(tok, "_qv_think_ids", None)
+    if keep is None:
+        keep = {}
+        try:
+            for t in _THINK_TAGS:
+                i = tok.convert_tokens_to_ids(t)
+                at = getattr(tok, "added_tokens_decoder", {}).get(i) if isinstance(i, int) else None
+                if at is not None and getattr(at, "special", False):                # only what skip_special_tokens would drop
+                    keep[i] = t
+        except Exception:
+            keep = {}
+        try:
+            tok._qv_think_ids = keep
+        except Exception:
+            pass
+    ids = list(ids)
+    if not keep or not any(i in keep for i in ids):
+        return tok.decode(ids, skip_special_tokens=True)
+    out, seg = [], []
+    for i in ids:
+        if i in keep:
+            out.append(tok.decode(seg, skip_special_tokens=True) if seg else "")
+            out.append(keep[i]); seg = []
+        else:
+            seg.append(i)
+    out.append(tok.decode(seg, skip_special_tokens=True) if seg else "")
+    return "".join(out)
+
+
 class IncStreamer:
     """Incremental detokeniser for stream=True. The naive approach does
     `tok.decode(out_ids)` EVERY step and prints the new suffix -- O(seq)
@@ -136,7 +173,7 @@ class IncStreamer:
         if not new_ids:
             return ""
         self._cache.extend(new_ids)
-        text = self._tok.decode(self._cache, skip_special_tokens=True)
+        text = decode_text(self._tok, self._cache)
         if text.endswith("�"):
             emit = text[self._printed:-1]          # hold the dangling half
             self._printed = len(text) - 1
@@ -152,7 +189,7 @@ class IncStreamer:
     def finish(self) -> str:
         if not self._cache:
             return ""
-        text = self._tok.decode(self._cache, skip_special_tokens=True)
+        text = decode_text(self._tok, self._cache)
         return text[self._printed:]                # emit whatever is held
 
 
@@ -1598,6 +1635,7 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
             # visible progress without flooding the log.
             _chunk_t0 = time.time()
             _last_print = _chunk_t0
+            _meter = PrefillMeter()                 # the one progress line (qv_band/common/prefill_log.py)
             _prof = os.environ.get("QV_PROFILE_PREFILL") == "1"
             if _prof:
                 qdev.synchronize()
@@ -1623,17 +1661,8 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
                 _heartbeat.tick()
                 _now = time.time()
                 if _now - _last_print >= 2.0:
-                    # sys.__stdout__, NOT print()/sys.stdout: callers that
-                    # stream generation swap sys.stdout for a shim that treats
-                    # every write() as generated model text.
                     _chunk_done = _done - _reused_len   # this prefill's own progress
-                    print(f"[prefill] req #{REQ_ID.get()} "
-                          f"(thread={threading.current_thread().name}) "
-                          f"{_chunk_done}/{n_prefill} tok "
-                          f"({100*_chunk_done/n_prefill:.0f}%) in "
-                          f"{_now - _chunk_t0:.1f}s "
-                          f"({_chunk_done/(_now - _chunk_t0):.0f} tok/s)",
-                          file=sys.__stdout__, flush=True)
+                    _meter.tick([(REQ_ID.get(), _done, n_prefill + _reused_len)], _chunk_done, force=True)
                     if os.environ.get("QV_MEM_DEBUG"):
                         print("[mem-debug] " + _mem_breakdown(past, drafter),
                               file=sys.__stdout__, flush=True)
@@ -1707,14 +1736,7 @@ def speculative_generate(model, drafter, tok, ids, *, k: int = 8,
                 # ...), never 100%, which reads as "did it actually
                 # finish?" from outside. One unconditional line once the
                 # loop is done removes that ambiguity for free.
-                _now = time.time()
-                _chunk_done = _done - _reused_len
-                print(f"[prefill] req #{REQ_ID.get()} "
-                      f"(thread={threading.current_thread().name}) "
-                      f"{_chunk_done}/{n_prefill} tok (100%) in "
-                      f"{_now - _chunk_t0:.1f}s "
-                      f"({_chunk_done/max(_now - _chunk_t0, 1e-9):.0f} tok/s)",
-                      file=sys.__stdout__, flush=True)
+                _meter.done([(REQ_ID.get(), _done, n_prefill + _reused_len)], _done - _reused_len)
         # Hand a CHUNKED prefill's cached blocks back to the driver before
         # decode. On a 16 GB card (V100) the allocator otherwise holds the last
         # free memory, and the decode-time Triton kernels (fused qvb8 KV
@@ -3895,6 +3917,7 @@ class ContinuousBatchEngine:
 
         pool = ThreadPoolExecutor(max_workers=gate.n, thread_name_prefix="prefill-card")
         futs, nxt, completed, cancelled, last_print = {}, 0, 0, False, t0
+        _meter = PrefillMeter()
         try:
             while completed < len(plan):
                 while not cancelled and not failed and nxt < len(plan) and nxt - completed < gate.n:
@@ -3934,9 +3957,7 @@ class ContinuousBatchEngine:
                 now = time.time()
                 if now - last_print >= 2.0:
                     tot = sum(done.values())
-                    parts = " ".join(f"#{slot[bi].req_id}:{hc[bi]}/{hc[bi] + totals[bi] - done[bi]}" for bi in work)
-                    print(f"[prefill] {parts} overlapped over {gate.n} cards -- {tot} tok in {now - t0:.1f}s "
-                          f"({tot / max(now - t0, 1e-9):.0f} tok/s)", file=sys.__stdout__, flush=True)
+                    _meter.tick([(slot[bi].req_id, hc[bi], hc[bi] + totals[bi] - done[bi]) for bi in work], tot, force=True)
                     last_print = now
                 self._heartbeat.tick()
                 if self.cancel_check is not None and (
@@ -4013,6 +4034,7 @@ class ContinuousBatchEngine:
             heads[bi] = max(heads[bi], c)
         t0 = time.time()
         last_print = t0
+        _meter = PrefillMeter()
         done = {bi: 0 for bi in work}
         gate = getattr(self.model, "_qv_stage_gate", None)
         if (gate is not None and gate.n > 1 and packed and not decoding
@@ -4096,14 +4118,7 @@ class ContinuousBatchEngine:
                 # 4096/49602, ... -- shrinking). Cached tokens / (cached + still to prefill) always grows.
                 cached = {bi: self._slot_len(bi) for bi in work}
                 whole = {bi: cached[bi] + totals[bi] - done[bi] for bi in work}
-                parts = " ".join(
-                    f"#{dict(live)[bi].req_id}:{cached[bi]}/{whole[bi]}"
-                    for bi in work)
-                print(f"[prefill] {parts} "
-                      f"(thread={threading.current_thread().name}) "
-                      f"{100 * sum(cached.values()) / max(sum(whole.values()), 1):.0f}% -- "
-                      f"{tot_done} tok in {now - t0:.1f}s ({tot_done / max(now - t0, 1e-9):.0f} tok/s)",
-                      file=sys.__stdout__, flush=True)
+                _meter.tick([(dict(live)[bi].req_id, cached[bi], whole[bi]) for bi in work], tot_done, force=True)
                 last_print = now
             self._heartbeat.tick()
             if self.cancel_check is not None and (
@@ -4139,13 +4154,8 @@ class ContinuousBatchEngine:
             # where this slot's first token gets sampled.
             self._pending_prompts[bi] = work[bi][:, heads[bi]:]
             dict(live)[bi]._history_len = self._slot_len(bi)
-        parts = " ".join(f"#{dict(live)[bi].req_id}:{done[bi]}/{totals[bi]}"
-                         for bi in work)
-        print(f"[prefill] {parts} done "
-              f"(thread={threading.current_thread().name}) "
-              f"in {dt:.1f}s ({tot_done / max(dt, 1e-9):.0f} tok/s) -- "
-              f"tails join the next batched step",
-              file=sys.__stdout__, flush=True)
+        _meter.done([(dict(live)[bi].req_id, done[bi], totals[bi]) for bi in work], tot_done,
+                    note=" -- tails join the next batched step")
         return False
     def _report_progress(self) -> None:
         """One throttled line describing what the batch is doing right

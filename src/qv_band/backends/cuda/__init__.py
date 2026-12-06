@@ -96,10 +96,16 @@ class CudaBackend(Backend):
 
     def expert_kernels(self):
         from qv_band.core import Kernel
-        from qv_band.formats.qvb8.backends_experts import run_fused
+        from qv_band.formats.qvb8.backends_experts import run_fused, run_grouped
         kernels = super().expert_kernels()
-        return kernels + [Kernel(kernels[0].key, "fused", run_fused, rows=(1, self.moe_fused_max_tokens), priority=1,
-                                 supports=lambda spec, info: info.facts["fused"])]
+        top = self.moe_fused_max_tokens if self.moe_grouped_min_rows or not self.moe_loop_rows else self.moe_loop_rows
+        out = kernels + [Kernel(kernels[0].key, "fused", run_fused, rows=(1, top), priority=1,
+                                supports=lambda spec, info: info.facts["fused"])]
+        if self.moe_grouped_min_rows:        # tensor-core grouped kernel: each distinct expert is read once for all its tokens
+            out.append(Kernel(kernels[0].key, "grouped", run_grouped, rows=(self.moe_grouped_min_rows, self.moe_fused_max_tokens),
+                              priority=2,
+                              supports=lambda spec, info: info.facts["fused"] and not info.facts.get("host") and spec.shape[2] % 128 == 0 and (spec.shape[1] // 2) % 128 == 0))   # (not with --expert-host)
+        return out
 
     def start(self):
         super().start()
@@ -245,12 +251,18 @@ class CudaBackend(Backend):
              "inkling.short_conv_r": (_C + "fused_short_conv", "short_conv_r"),
              "inkling.attention": (_C + "inkling_attention", "inkling_attention"),
              "dspark.fold_logits": (_C + "fold_logits", "fold_logits"),
-             "sensenova.mhc_route": (_C + "fused_sinkhorn", "mhc_route"), "tp.gdn_fused": (_C + "tp_gdn_fused", "gdn_fused"),
+             "sensenova.mhc_route": (_C + "fused_sinkhorn", "mhc_route"),
+             "loop.cross_mix": (_C + "fused_loop_mix", "cross_mix"), "tp.gdn_fused": (_C + "tp_gdn_fused", "gdn_fused"),
              "tp.row_deterministic_norms": (_C + "tp_rownorm", "install"),
              # KV caches and the attention over them
              "kv.window_move": (_C + "static_decode_kernels", "window_move"),
              "kv.seal": (_C + "static_decode_kernels", "seal"),
              "kv.conv_commit": (_C + "static_decode_kernels", "conv_commit"),
+             "kv.qvb8_gather": (_C + "static_decode_kernels", "qvb8_gather"),
+             # n-stream gated residual (layers/gated_residual.py): one pass each
+             "gated_residual.grouped_rms": (_C + "gated_residual_kernels", "grouped_rms"),
+             "gated_residual.mix_mean": (_C + "gated_residual_kernels", "mix_mean"),
+             "gated_residual.add_inject": (_C + "gated_residual_kernels", "add_inject"),
              "kv.qvb8_kernel_for": (_C + "qvb8_attn", "kernel_for"),
              "kv.qvb8_attention": (_C + "qvb8_attn", "qvb8_attention"),
              "kv.qvb8_plan_line": (_C + "qvb8_attn", "plan_line"),
@@ -288,6 +300,7 @@ class CudaSm80(CudaBackend):              # Ampere
     wmma_kernels, plain_conv1d, fused_max_query = False, False, 16
     mma_linear = flash_attention = qvb8r_split = qvbq_tensor_core = True
     moe_fused_max_tokens, attn_stages = 64, 2
+    moe_grouped_min_rows = 6              # measured on the dev GPU (cold weights): equal at 5 rows, -15% at 9, -42% at 16
 
 
 class CudaSm89(CudaSm80):                 # Ada, Hopper and newer

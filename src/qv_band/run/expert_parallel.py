@@ -23,6 +23,13 @@ def expert_range(n_experts: int, rank: int, world: int, weights=None) -> tuple[i
     return split_weighted(n_experts, tuple(weights) if weights else (1,) * world, rank)
 
 
+def ep_weights():
+    """QV_EP_WEIGHTS="3,1": experts in proportion to these weights, one per card (uneven cards); None: equal shares."""
+    import os
+    v = os.environ.get("QV_EP_WEIGHTS")
+    return [float(x) for x in v.split(",")] if v else None
+
+
 def expert_ranges(n_experts: int, world: int, weights=None) -> list[tuple[int, int]]:
     return [expert_range(n_experts, r, world, weights) for r in range(world)]
 

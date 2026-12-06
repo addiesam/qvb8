@@ -9,6 +9,8 @@ THE DRAFTER OBJECT (what the decode loops call):
     fork()                           a fresh copy for one more request (the batching scheduler; n-gram_with_<name>)
     capture_layers, observe_features(first_pos, feats)   only for drafters that read the target's hidden states
     export_state() / import_state(st)                     only for drafters whose state is saved with a prefix
+    whole_blocks = bool              optional: a caller that verifies only whole blocks (the TP graphs) sets it True;
+                                     propose() then returns k drafts or none, never a shorter block
 
 THE PLUG-IN (one module per drafter, listed in TABLE):
     NEEDS_CUDA = bool                the drafter has no CPU / XPU path
@@ -19,6 +21,8 @@ THE PLUG-IN (one module per drafter, listed in TABLE):
     optional: def default_k(draft_model) -> int|None  drafts per step when --draft is not given (else 8)
     optional: def build_with_ngram(target, opts)            its own "n-gram_with_<name>" (else the generic one below)
     optional: TP = True, def split_tp(drafter, tp, weights) it runs in the TP decoders (engine/tp_service.py)
+    optional: def for_tp(drafter, target)  the object the TP decoders drive, when the drafter's own interface is not
+                                     their block protocol (capture_layers, observe_features, pos, _ctx_end, block_size)
 
 "n-gram_with_<name>" works for every drafter: n-gram drafts first (copied spans cost nothing), the drafter fills the
 rest of the block. A new drafter = one module + one line in TABLE; no decode loop or server changes.
@@ -32,6 +36,7 @@ from types import SimpleNamespace
 TABLE = {
     "n-gram": "qv_band.decode.drafters.ngram",
     "dflash": "qv_band.decode.drafters.dflash",
+    "mtp": "qv_band.decode.drafters.mtp",
     "dspark": "qv_band.decode.drafters.dspark",
     "deeponet": "qv_band.decode.drafters.deeponet",
 }

@@ -48,11 +48,25 @@ class FormatSpec:
 
 
 _REGISTRY: dict[str, FormatSpec] = {}
+_LOCK = __import__("threading").Lock()
 
 
 def _build_registry() -> None:
-    if _REGISTRY:
+    """Fills _REGISTRY once. Loader threads call it at the same time: the lock keeps a second thread from reading a
+    half-filled registry (it saw qvb8 but not yet qvb8r)."""
+    global _BUILT
+    if _BUILT:
         return
+    with _LOCK:
+        if not _BUILT:
+            _fill()
+            _BUILT = True
+
+
+_BUILT = False
+
+
+def _fill() -> None:
     from qv_band.formats.qvb8.module import QVBandLinearV8
     from qv_band.formats.qvb8.embedding import QVBandEmbeddingV8
     def _decode_v8(lin):

@@ -474,13 +474,25 @@ __global__ void qvb8_splitk_combine(const float* __restrict__ part,
 // than the GPU needs to stay busy: ~2.2 waves on this part, and the last wave
 // is mostly idle. Splitting each row over S warps raises the warp count to
 // ~QVB8_SPLIT_WARPS. QVB8_SPLIT_WARPS=0 disables splitting.
+__device__ __forceinline__ void qv_put(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void qv_put(__half* p, float v) { *p = __float2half_rn(v); }
+
+template <typename T>
+__global__ void qvb8_splitk_combine_t(const float* __restrict__ part, T* __restrict__ out, int64_t n, int S) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float a = part[i];
+    for (int s = 1; s < S; ++s) a += part[(size_t)s * n + i];
+    qv_put(out + i, a);
+}
+
 static int qvb8_split_for(int64_t Q, int64_t P) {
     static int target = -1;
     if (target < 0) {
         const char* e = std::getenv("QVB8_SPLIT_WARPS");
         target = e ? std::atoi(e) : 20000;
     }
-    if (target <= 0 || P < 4096 || Q >= target) return 1;
+    if (target <= 0 || P < 2048 || Q >= target) return 1;
     int64_t s = (target + Q - 1) / Q;
     const int64_t max_by_p = (P / WARP) / (2 * QVB8_U);   // keep >= 2U iterations each
     if (s > max_by_p) s = max_by_p;
@@ -840,6 +852,26 @@ static torch::Tensor saturating_half(const torch::Tensor& X) {
     return out;
 }
 
+__global__ void cast_sat_float_bf16(const __nv_bfloat16* __restrict__ x, float* __restrict__ out, int64_t n) {
+    const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __half2float(sat_half(__bfloat162float(x[i])));
+}
+
+// The activation as fp32 holding the fp16-narrowed values (what the v3 GEMV and the MoE GEMV read): the same numbers
+// saturating_half(X).to(float) gives, but ONE kernel for a bf16 activation instead of two.
+static torch::Tensor saturating_float(const torch::Tensor& X) {
+    if (X.scalar_type() == torch::kBFloat16) {
+        auto Xb = X.contiguous();
+        auto out = torch::empty(Xb.sizes(), torch::dtype(torch::kFloat).device(Xb.device()));
+        const int64_t n = Xb.numel();
+        if (n > 0)
+            cast_sat_float_bf16<<<(int)((n + 255) / 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+                reinterpret_cast<const __nv_bfloat16*>(Xb.data_ptr<at::BFloat16>()), out.data_ptr<float>(), n);
+        return out;
+    }
+    return saturating_half(X).to(torch::kFloat).contiguous();
+}
+
 
 // ---------------------------------------------------------------------------
 // Fused MoE expert stack (decode: a handful of tokens, top-k experts each).
@@ -875,6 +907,10 @@ __global__ void __launch_bounds__(BW*WARP) qvb8_moe_gemv(
     const int lane = threadIdx.x % WARP;
     const int q = blockIdx.x * BW + warp;
     if (q >= Q) return;
+    if (e < 0) {                     // a skipped pair (a padding / idle row of a fixed-shape step): zero, no weight read
+        if (lane == 0) Y[(size_t)p * Q + q] = 0.f;
+        return;
+    }
 
     const float* Xr = X + (size_t)(x_by_pair ? p : p / topk) * P;
     const size_t mi = (size_t)e * Q + q;
@@ -994,7 +1030,7 @@ torch::Tensor qvb8_moe_experts_forward(
     const int64_t npairs = M * topk;
     auto idxc = idx.contiguous();
     auto wc = w.contiguous();
-    auto Xf = saturating_half(X).to(torch::kFloat).contiguous();
+    auto Xf = saturating_float(X);
     auto fopt = torch::dtype(torch::kFloat).device(X.device());
     auto Ygu = torch::empty({npairs, Qgu}, fopt);
     auto H = torch::empty({npairs, Pdn}, fopt);
@@ -1079,7 +1115,7 @@ torch::Tensor qvb8_moe_experts_relu2_forward(
     const int64_t npairs = M * topk;
     auto idxc = idx.contiguous();
     auto wc = w.contiguous();
-    auto Xf = saturating_half(X).to(torch::kFloat).contiguous();
+    auto Xf = saturating_float(X);
     auto fopt = torch::dtype(torch::kFloat).device(X.device());
     auto Yup = torch::empty({npairs, Qup}, fopt);
     auto H = torch::empty({npairs, Pdn}, fopt);
@@ -1135,7 +1171,7 @@ torch::Tensor qvb8_gemv_multi_forward(torch::Tensor X, torch::Tensor ids,
                                       torch::Tensor row_nbits,
                                       torch::Tensor row_bit_off, int64_t P,
                                       torch::Tensor tau_s, torch::Tensor esc_idx,
-                                      torch::Tensor esc_vals) {
+                                      torch::Tensor esc_vals, int64_t out_code = 0) {
     // Launch on the card the operands live on, not whichever is current:
     // a wrong current device reads another GPU's memory (Xid 31).
     const c10::cuda::OptionalCUDAGuard _qv_guard(device_of(X));
@@ -1153,14 +1189,18 @@ torch::Tensor qvb8_gemv_multi_forward(torch::Tensor X, torch::Tensor ids,
     TORCH_CHECK(M >= 1 && M <= 8, "qvb8 GEMV-multi: M=", M,
                 " is outside the instantiated range 1..8; callers above "
                 "this (qvb8_forward) route M>8 to decode+cuBLAS");
-    auto Xh = saturating_half(X);
     auto Y = torch::empty({M, Q},
         torch::dtype(torch::kFloat).device(X.device()));
     const int BW = 8;
     int blocks = (int)((Q + BW - 1) / BW);
     const int64_t ids_bytes = ids.numel();
     qvb8_check_ids_aligned(ids);
-    const bool v3 = qvb8_use_v3(ids, Xh, P);
+    // v3 reads a fresh fp32 copy of the activation (always aligned); the fp16 one is only for the v2 kernels and
+    // the escape fix.
+    const bool v3 = (P % 8) == 0 && (reinterpret_cast<uintptr_t>(ids.data_ptr<uint8_t>()) & 3u) == 0;
+    torch::Tensor Xf32, Xh;
+    if (v3) Xf32 = saturating_float(X);
+    if (!v3 || esc_idx.numel() > 0) Xh = saturating_half(X);
     const int S = qvb8_split_for(Q, P);
     torch::Tensor Ypart;
     float* ydst = Y.data_ptr<float>();
@@ -1172,8 +1212,6 @@ torch::Tensor qvb8_gemv_multi_forward(torch::Tensor X, torch::Tensor ids,
     // v3 reads the activation as fp32. Values are the fp16-narrowed ones (same
     // numbers the v2 kernels multiply), converted ONCE here instead of once per
     // output row inside the kernel.
-    torch::Tensor Xf32;
-    if (v3) Xf32 = Xh.to(torch::kFloat).contiguous();
     auto launch = [&](auto kern) {
         dim3 grid(blocks, S);
         kern<<<grid, BW*WARP, 0, at::cuda::getCurrentCUDAStream()>>>(
@@ -1215,9 +1253,21 @@ torch::Tensor qvb8_gemv_multi_forward(torch::Tensor X, torch::Tensor ids,
     }
     if (S > 1) {
         const int64_t n = M * Q;
-        qvb8_splitk_combine<<<(int)((n + 255) / 256), 256, 0,
-                              at::cuda::getCurrentCUDAStream()>>>(
-            ydst, Y.data_ptr<float>(), n, S);
+        const int nblk = (int)((n + 255) / 256);
+        auto stream = at::cuda::getCurrentCUDAStream();
+        if (esc_idx.numel() == 0 && out_code == 1) {        // the combine writes the caller's dtype: no cast kernel after
+            auto Yo = torch::empty({M, Q}, torch::dtype(torch::kBFloat16).device(X.device()));
+            qvb8_splitk_combine_t<__nv_bfloat16><<<nblk, 256, 0, stream>>>(
+                ydst, reinterpret_cast<__nv_bfloat16*>(Yo.data_ptr<at::BFloat16>()), n, S);
+            return Yo;
+        }
+        if (esc_idx.numel() == 0 && out_code == 2) {
+            auto Yo = torch::empty({M, Q}, torch::dtype(torch::kHalf).device(X.device()));
+            qvb8_splitk_combine_t<__half><<<nblk, 256, 0, stream>>>(
+                ydst, reinterpret_cast<__half*>(Yo.data_ptr<at::Half>()), n, S);
+            return Yo;
+        }
+        qvb8_splitk_combine<<<nblk, 256, 0, stream>>>(ydst, Y.data_ptr<float>(), n, S);
     }
 
     if (esc_idx.numel() > 0) {
@@ -1602,6 +1652,9 @@ static torch::Tensor qvb8_forward_impl(torch::Tensor X, torch::Tensor ids,
         // saturating, see sat_half -- keeps every caller from having to
         // know that, the same way the earlier format's wrapper owns its kernel's fp16
         // requirement.
+        if ((P % 8) == 0 && (reinterpret_cast<uintptr_t>(ids.data_ptr<uint8_t>()) & 3u) == 0)
+            return qvb8_gemv_multi_forward(X.reshape({1, P}), ids, min_s, row_nbits, row_bit_off, P, tau_s,
+                                           esc_idx, esc_vals);
         auto x1 = saturating_half(X.dim() == 1 ? X : X.reshape({-1}));
         return qvb8_gemv_forward(x1, ids, min_s, row_nbits, row_bit_off, P,
                                  tau_s, esc_idx, esc_vals);
@@ -1758,6 +1811,23 @@ torch::Tensor qvb8_forward(torch::Tensor X, torch::Tensor ids,
 
 // Same as forward, but the M > 8 GEMM stores fp16. M <= 8 paths still return
 // fp32 (their kernels accumulate and store in fp32); callers narrow those.
+// qvb8_forward whose result is already in the caller's dtype (out_code 1 = bf16, 2 = fp16, 0 = fp32): the GEMV path
+// writes it from its split-K combine, so no cast kernel follows.
+torch::Tensor qvb8_forward_out(torch::Tensor X, torch::Tensor ids, torch::Tensor min_s, torch::Tensor row_nbits,
+                               torch::Tensor row_bit_off, int64_t P, torch::Tensor tau_s, torch::Tensor esc_idx,
+                               torch::Tensor esc_vals, int64_t out_code) {
+    const c10::cuda::OptionalCUDAGuard _qv_guard(device_of(X));
+    const int64_t M = X.dim() == 1 ? 1 : X.size(0);
+    const bool v3 = (P % 8) == 0 && (reinterpret_cast<uintptr_t>(ids.data_ptr<uint8_t>()) & 3u) == 0;
+    torch::Tensor y;
+    if (v3 && X.dim() == 2 && (M == 1 || M <= qvb8_gemv_max_m()))
+        y = qvb8_gemv_multi_forward(X, ids, min_s, row_nbits, row_bit_off, P, tau_s, esc_idx, esc_vals, out_code);
+    else
+        y = qvb8_forward_impl(X, ids, min_s, row_nbits, row_bit_off, P, tau_s, esc_idx, esc_vals, false);
+    const auto want = out_code == 1 ? torch::kBFloat16 : out_code == 2 ? torch::kHalf : torch::kFloat;
+    return y.scalar_type() == want ? y : y.to(want);
+}
+
 torch::Tensor qvb8_forward_half(torch::Tensor X, torch::Tensor ids,
                                 torch::Tensor min_s, torch::Tensor row_nbits,
                                 torch::Tensor row_bit_off, int64_t P,
@@ -2744,12 +2814,204 @@ torch::Tensor qvb8_mma_multi_forward(torch::Tensor X, torch::Tensor ids, torch::
     return Y;
 }
 
+// ---- Grouped MoE GEMM for many tokens (prefill): the weights stay qvb8 in memory and are decoded in registers,
+// row tile by row tile, straight into the tensor-core mma (qvb8_mma_tile_n). No fp16 copy of any weight exists.
+// X: (n, P) fp16, the token rows sorted by expert. spans[s] = (expert, first token, token count, 0). One CTA row of
+// the grid (blockIdx.y) per span; a span has at most 8*NT tokens (the host splits bigger ones). Row tiles are
+// 16 rows in `perm` order (rows of one width together, so most tiles take the fixed-width path).
+template <int WARPS, int NT>
+__global__ void __launch_bounds__(WARPS * WARP) qvb8_moe_mma(
+    const half* __restrict__ X, const uint8_t* __restrict__ ids, const float* __restrict__ min_s,
+    const uint8_t* __restrict__ nbits, const int64_t* __restrict__ bit_off, const float* __restrict__ tau_s,
+    const int* __restrict__ perm, const int* __restrict__ tile_nb, const int4* __restrict__ spans,
+    float* __restrict__ Y, int P, int Q, int64_t ids_bytes) {
+    const int4 sp = spans[blockIdx.y];
+    const int e = sp.x, M = sp.z;
+    if (M <= 0) return;                                          // an expert nobody chose (device-built plans)
+    const int warp = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    const int g = lane >> 2, c = lane & 3;
+    const int tile = blockIdx.x * WARPS + warp;
+    const int q0 = tile * 16;
+    if (q0 >= Q) return;
+    const int ntiles = (Q + 15) / 16;
+    const int64_t rb0 = (int64_t)e * Q;
+    const int pa = q0 + g, pb = q0 + g + 8;
+    const bool va = pa < Q, vb = pb < Q;
+    const int last = perm[rb0 + Q - 1];
+    const int ra = va ? perm[rb0 + pa] : last, rb = vb ? perm[rb0 + pb] : last;
+    const int nba = nbits[rb0 + ra], nbb = nbits[rb0 + rb];
+    const int64_t baseA = bit_off[rb0 + ra] >> 3, baseB = bit_off[rb0 + rb] >> 3;
+    const float ma = min_s[rb0 + ra], mb = min_s[rb0 + rb], tsa = tau_s[rb0 + ra], tsb = tau_s[rb0 + rb];
+    const half* Xs = X + (int64_t)sp.y * P;
+    float* Ys = Y + (int64_t)sp.y * Q;
+    const int n_super = P / 128;
+#define QVB8_MOE_CALL(NBV) qvb8_mma_tile_n<NBV, NT, false>(Xs, ids, Ys, P, Q, M, g, c, va, vb, ra, rb, nba, nbb, \
+        baseA, baseB, ma, mb, tsa, tsb, 0, n_super, ids_bytes)
+    switch (tile_nb[(int64_t)e * ntiles + tile]) {              // warp-uniform
+        case 4: QVB8_MOE_CALL(4); break;
+        case 5: QVB8_MOE_CALL(5); break;
+        case 6: QVB8_MOE_CALL(6); break;
+        case 7: QVB8_MOE_CALL(7); break;
+        case 8: QVB8_MOE_CALL(8); break;
+        case 9: QVB8_MOE_CALL(9); break;
+        case 10: QVB8_MOE_CALL(10); break;
+        case 11: QVB8_MOE_CALL(11); break;
+        case 12: QVB8_MOE_CALL(12); break;
+        default: QVB8_MOE_CALL(0); break;
+    }
+#undef QVB8_MOE_CALL
+}
+
+// Escapes of the stack (esc_key = (expert * Q + q) * P + c, sorted): one block per escaped row, its threads walk
+// the expert's tokens. Adds x * (fp16(exact) - fp16(banded)), the same rounding the decoded matrix would give.
+__global__ void qvb8_moe_mma_escapes(
+    const half* __restrict__ X, const uint8_t* __restrict__ ids, const float* __restrict__ min_s,
+    const uint8_t* __restrict__ nbits, const int64_t* __restrict__ bit_off, const float* __restrict__ tau_s,
+    const int64_t* __restrict__ esc_key, const float* __restrict__ esc_vals, const int64_t* __restrict__ row_start,
+    const int2* __restrict__ expert_span, float* __restrict__ Y, int P, int Q) {
+    const int64_t r = blockIdx.x;
+    const int64_t e0 = row_start[r], e1 = row_start[r + 1];
+    const int64_t row = esc_key[e0] / P;                       // expert * Q + q
+    const int64_t ex = row / Q;
+    const int2 sp = expert_span[ex];
+    if (sp.y == 0) return;
+    const int nb = nbits[row];
+    const float tq = tau_s[row], mq = min_s[row];
+    for (int t = threadIdx.x; t < sp.y; t += blockDim.x) {
+        const half* xr = X + (int64_t)(sp.x + t) * P;
+        float a = 0.f;
+        for (int64_t k = e0; k < e1; ++k) {
+            const int cc = (int)(esc_key[k] - row * P);
+            const uint32_t id = load_field(ids, bit_off[row] + (int64_t)cc * nb, nb);
+            const float wb = __half2float(__float2half_rn(fmaf((float)id, tq, mq)));
+            const float we = __half2float(__float2half_rn(esc_vals[k]));
+            a = fmaf(__half2float(xr[cc]), we - wb, a);
+        }
+        Y[(int64_t)(sp.x + t) * Q + (row - ex * Q)] += a;
+    }
+}
+
+torch::Tensor qvb8_moe_grouped_forward(
+    torch::Tensor X, torch::Tensor ids, torch::Tensor min_s, torch::Tensor nbits, torch::Tensor bit_off,
+    torch::Tensor tau_s, torch::Tensor perm, torch::Tensor tile_nb, torch::Tensor spans, torch::Tensor esc_key,
+    torch::Tensor esc_vals, torch::Tensor esc_starts, torch::Tensor expert_span, int64_t P, int64_t Q, int64_t nt) {
+    const c10::cuda::OptionalCUDAGuard _g(device_of(X));
+    TORCH_CHECK(at::cuda::getCurrentDeviceProperties()->major >= 8, "qvb8 moe grouped mma: needs sm_80+");
+    TORCH_CHECK(P % 128 == 0 && (reinterpret_cast<uintptr_t>(ids.data_ptr<uint8_t>()) & 3u) == 0,
+                "qvb8 moe grouped mma: needs P%128==0 and 4-byte-aligned ids");
+    TORCH_CHECK(X.scalar_type() == torch::kHalf && X.is_contiguous() && X.size(1) == P, "X must be (n, P) fp16");
+    const int64_t n = X.size(0), S = spans.size(0);
+    auto Y = torch::zeros({n, Q}, torch::dtype(torch::kFloat).device(X.device()));
+    if (S == 0) return Y;
+    constexpr int WARPS = 4;
+    const dim3 grid((unsigned)((Q + 16 * WARPS - 1) / (16 * WARPS)), (unsigned)S);
+    auto st = at::cuda::getCurrentCUDAStream();
+    const int64_t ids_bytes = ids.numel();
+#define QVB8_MOE_RUN(NTV) qvb8_moe_mma<WARPS, NTV><<<grid, WARPS * WARP, 0, st>>>( \
+        (const half*)X.data_ptr(), ids.data_ptr<uint8_t>(), min_s.data_ptr<float>(), nbits.data_ptr<uint8_t>(), \
+        bit_off.data_ptr<int64_t>(), tau_s.data_ptr<float>(), perm.data_ptr<int>(), tile_nb.data_ptr<int>(), \
+        (const int4*)spans.data_ptr<int>(), Y.data_ptr<float>(), (int)P, (int)Q, ids_bytes)
+    switch (nt) {
+        case 1: QVB8_MOE_RUN(1); break;
+        case 2: QVB8_MOE_RUN(2); break;
+        case 4: QVB8_MOE_RUN(4); break;
+        case 8: QVB8_MOE_RUN(8); break;
+        case 12: QVB8_MOE_RUN(12); break;
+        case 16: QVB8_MOE_RUN(16); break;
+        default: TORCH_CHECK(false, "qvb8 moe grouped mma: nt must be 1, 2, 4, 8, 12 or 16");
+    }
+#undef QVB8_MOE_RUN
+    const int64_t n_rows = esc_starts.numel() - 1;
+    if (n_rows > 0) {
+        qvb8_moe_mma_escapes<<<(unsigned)n_rows, 128, 0, st>>>(
+            (const half*)X.data_ptr(), ids.data_ptr<uint8_t>(), min_s.data_ptr<float>(), nbits.data_ptr<uint8_t>(),
+            bit_off.data_ptr<int64_t>(), tau_s.data_ptr<float>(), esc_key.data_ptr<int64_t>(),
+            esc_vals.data_ptr<float>(), esc_starts.data_ptr<int64_t>(), (const int2*)expert_span.data_ptr<int>(),
+            Y.data_ptr<float>(), (int)P, (int)Q);
+    }
+    return Y;
+}
+
+// Glue of the grouped MoE path, one pass each (T = the model's activation dtype; every intermediate is rounded to T
+// like the per-expert linears did, so the result tracks the old path).
+template <typename T> __device__ __forceinline__ float qv_rnd(float v) { return float(T(v)); }
+
+template <typename T>
+__global__ void qvb8_moe_gather_k(const T* __restrict__ x, const int64_t* __restrict__ tok, half* __restrict__ out,
+                                  int H) {
+    const int64_t i = blockIdx.x;
+    const T* xr = x + tok[i] * H;
+    for (int c = threadIdx.x; c < H; c += blockDim.x)
+        out[i * H + c] = __float2half_rn(fminf(fmaxf((float)xr[c], -65504.f), 65504.f));
+}
+template <typename T>
+__global__ void qvb8_moe_act_k(const float* __restrict__ y, half* __restrict__ h, int64_t n, int I) {
+    const int64_t t = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n * I) return;
+    const int64_t i = t / I, c = t - i * I;
+    // the GEMM result goes through fp16 first (what the per-expert linears returned), then to the model's dtype
+    const float g = qv_rnd<T>(__half2float(__float2half_rn(y[i * 2 * I + c])));
+    const float u = qv_rnd<T>(__half2float(__float2half_rn(y[i * 2 * I + I + c])));
+    const float sg = qv_rnd<T>(g / (1.f + __expf(-g)));
+    h[t] = __float2half_rn(fminf(fmaxf(qv_rnd<T>(sg * u), -65504.f), 65504.f));
+}
+template <typename T>
+__global__ void qvb8_moe_combine_k(const float* __restrict__ y, const int64_t* __restrict__ inv,
+                                   const T* __restrict__ w, const int64_t* __restrict__ pair_expert,
+                                   T* __restrict__ out, int k, int H) {
+    const int64_t t = blockIdx.x;
+    for (int c = threadIdx.x; c < H; c += blockDim.x) {
+        float a = 0.f;
+        for (int j = 0; j < k; ++j)
+            if (pair_expert[t * k + j] >= 0)               // -1: an expert of another card (or a padding row): nothing
+                a += qv_rnd<T>(qv_rnd<T>(__half2float(__float2half_rn(y[inv[t * k + j] * H + c]))) * qv_rnd<T>((float)w[t * k + j]));
+        out[t * H + c] = T(a);
+    }
+}
+
+torch::Tensor qvb8_moe_gather_forward(torch::Tensor x, torch::Tensor tok) {
+    const c10::cuda::OptionalCUDAGuard _g(device_of(x));
+    auto out = torch::empty({tok.numel(), x.size(1)}, x.options().dtype(torch::kHalf));
+    if (tok.numel() == 0) return out;
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "qvb8_moe_gather", [&] {
+        qvb8_moe_gather_k<scalar_t><<<(unsigned)tok.numel(), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+            x.data_ptr<scalar_t>(), tok.data_ptr<int64_t>(), (half*)out.data_ptr(), (int)x.size(1)); });
+    return out;
+}
+torch::Tensor qvb8_moe_act_forward(torch::Tensor y, int64_t I, torch::Tensor like) {
+    const c10::cuda::OptionalCUDAGuard _g(device_of(y));
+    const int64_t n = y.size(0);
+    auto h = torch::empty({n, I}, y.options().dtype(torch::kHalf));
+    if (n == 0) return h;
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, like.scalar_type(), "qvb8_moe_act", [&] {
+        qvb8_moe_act_k<scalar_t><<<(unsigned)((n * I + 255) / 256), 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+            y.data_ptr<float>(), (half*)h.data_ptr(), n, (int)I); });
+    return h;
+}
+torch::Tensor qvb8_moe_combine_forward(torch::Tensor y, torch::Tensor inv, torch::Tensor w, torch::Tensor pair_expert,
+                                       int64_t T) {
+    const c10::cuda::OptionalCUDAGuard _g(device_of(y));
+    const int64_t H = y.size(1), k = w.numel() / T;
+    auto out = torch::empty({T, H}, y.options().dtype(w.scalar_type()));
+    if (T == 0) return out;
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, w.scalar_type(), "qvb8_moe_combine", [&] {
+        qvb8_moe_combine_k<scalar_t><<<(unsigned)T, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+            y.data_ptr<float>(), inv.data_ptr<int64_t>(), w.data_ptr<scalar_t>(), pair_expert.data_ptr<int64_t>(),
+            out.data_ptr<scalar_t>(), (int)k, (int)H); });
+    return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("mma_multi", &qvb8_mma_multi_forward, "QVB8 tensor-core multi-row GEMV (M<=48), bf16",
           py::arg("X"), py::arg("ids"), py::arg("min_s"), py::arg("row_nbits"), py::arg("row_bit_off"), py::arg("P"),
           py::arg("tau_s"), py::arg("esc_idx"), py::arg("esc_vals"), py::arg("perm"), py::arg("tile_nb"),
           py::arg("bf16") = false, py::arg("esc_starts") = py::none(), py::arg("general") = -1);
+    m.def("moe_grouped", &qvb8_moe_grouped_forward, "grouped MoE GEMM, weights decoded in registers (prefill)");
+    m.def("moe_gather", &qvb8_moe_gather_forward, "tokens sorted by expert, clamped, fp16");
+    m.def("moe_act", &qvb8_moe_act_forward, "silu(gate) * up of the grouped MoE path, fp16");
+    m.def("moe_combine", &qvb8_moe_combine_forward, "weighted sum of the k expert rows of each token");
     m.def("forward", &qvb8_forward, "QVB8 forward (any M)");
+    m.def("forward_out", &qvb8_forward_out, "QVB8 forward, result in the caller's dtype (1 bf16, 2 fp16, 0 fp32)");
     m.def("forward_half", &qvb8_forward_half,
           "QVB8 forward; the M>8 GEMM result is stored fp16");
     m.def("gemv", &qvb8_gemv_forward, "QVB8 GEMV (M=1)");

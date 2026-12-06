@@ -28,7 +28,7 @@ from qv_band.layers.bind import kernels
 from qv_band.engine.spec import SpecPlanner
 from qv_band.backends import device as qdev
 from qv_band.run.tp_batch import BatchService
-from qv_band.run.tp_graph import tap_features
+from qv_band.run.tp_graph import raw_last_tap, tap_features
 
 PACK_TAU = float(os.environ.get("QV_STATE_TAU", "0") or 0) or None
 
@@ -179,12 +179,13 @@ class SpecBatchDecoder:
         last = None
         if drafter is not None:
             drafter._reset_state()
+        raw_last_tap(self.model, self.caps)
         for p in range(0, n, chunk):
             out = self.model.model(input_ids=t[:, p:p + chunk], past_key_values=cache, use_cache=True,
                                    output_hidden_states=drafter is not None and bool(self.caps))
             last = out.last_hidden_state[:, -1:]
             if drafter is not None and self.caps:
-                drafter.observe_features(p, tap_features(out, self.caps))
+                drafter.observe_features(p, tap_features(out, self.caps, self.model))
         lg = self.model.lm_head(last)[0, -1]
         self.first_logits[b] = lg.float()
         tok = int(lg.argmax())

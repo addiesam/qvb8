@@ -757,7 +757,8 @@ class BatchScheduler:
             return self.model.make_engine(self.tok, self.prefill_chunk)
         if getattr(self.model, "_qv_batch_target", False):
             from qv_band.api import TargetBatchEngine
-            return TargetBatchEngine(self.model, self.tok, prefill_chunk=self.prefill_chunk)
+            return TargetBatchEngine(self.model, self.tok, prefill_chunk=self.prefill_chunk,
+                                     drafter_factory=self.drafter_factory)     # an observer (deeponet-record), if any
         from qv_band.api import ContinuousBatchEngine
         return ContinuousBatchEngine(
             self.model, self.tok, drafter_factory=self.drafter_factory,

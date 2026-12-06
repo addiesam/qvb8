@@ -26,7 +26,8 @@ import time
 
 import torch
 
-from qv_band.decode.spec_decode import Stats, IncStreamer
+from qv_band.common.prefill_log import PrefillMeter
+from qv_band.decode.spec_decode import REQ_ID, Stats, IncStreamer
 from qv_band.engine.spec import sampling_probs
 
 
@@ -148,6 +149,7 @@ def hybrid_generate(model, drafter, tok, ids, *, max_new: int = 40, stream: bool
 
     # ---- prefill (chunked; the drafter sees every position's captured features) ------------------------
     t0 = time.time()
+    _pm = PrefillMeter()
     last = None
     # the drafter only ever attends its last `ctx_keep` context positions (sliding window): features of earlier prompt
     # chunks would be projected and then dropped, so they are neither captured nor observed
@@ -167,9 +169,7 @@ def hybrid_generate(model, drafter, tok, ids, *, max_new: int = 40, stream: bool
             if c0 + chunk < n:
                 if on_heartbeat:
                     on_heartbeat()
-                if time.time() - t0 > 2.0:
-                    print(f"[prefill] {c0 + part.shape[1]}/{n} tok", file=sys.__stdout__, flush=True)
-                    t0 = time.time()
+                _pm.tick([(REQ_ID.get(), c0 + part.shape[1], n)], c0 + part.shape[1])
                 if abort_check is not None and abort_check():
                     return done()
     logits = model.lm_head(last).float()[0]

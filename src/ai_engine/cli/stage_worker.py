@@ -74,6 +74,11 @@ def main() -> None:
                                                         int(params.kv_residual), str(llm.model.dtype), args.stage_layers)
         os.environ.setdefault("QV_PREFIX_SHARED_NAME", "qv_prefix_" + os.path.basename(str(llm.bundle.pack).rstrip("/"))
                               + "_stage" + args.stage_layers.replace(":", "-"))
+    part = getattr(llm.model, "stage_part", None)
+    if part is not None:                         # a model with its own forward: its part over the target stage link
+        from qv_band.api import TargetStageHost
+        TargetStageHost(part, int(a), int(b)).serve(args.stage_port, args.stage_host)
+        return
     from qv_band.api import StageHost
     StageHost(llm.model, llm.tok, int(a), int(b), pack=str(llm.bundle.pack)).serve(args.stage_port, args.stage_host)
 

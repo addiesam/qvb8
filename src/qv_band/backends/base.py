@@ -71,6 +71,9 @@ class Backend:
     gdn_recurrence = False                # decode/gdn_recurrent.py (Triton): undo rejected drafts without a new forward
     fused_max_query = 16                  # longest query of the fused qvb8 KV attention (None = any)
     moe_fused_max_tokens = 8              # fused qvb8 MoE kernel
+    moe_loop_rows = 0                     # set by a model adapter: where there is no grouped kernel, the fused kernel serves rows up to this
+                                          # many instead of the host-bound per-expert loop (0: moe_fused_max_tokens). Depends on the model's experts.
+    moe_grouped_min_rows = 0              # first row count of the grouped tensor-core MoE kernel (0: not on this hardware)
     qvb8r_split = False                   # qvb8r: split _chunked calls on the tensor-core path
     qvb8r_chunk_mb = 512                  # qvb8r: decoded fp16 weight of one step when there are many rows
     qvbq_tensor_core = False              # qvbq: Triton dot kernels (else kernel_v100 / dequantised MoE)
@@ -168,7 +171,8 @@ class Backend:
     # name -> (module, function). Plain torch has only the installers of the hybrid layers; their own code decides
     # once, at load, what this hardware takes (causal conv1d package or torch, fla or the WMMA kernels or torch).
     NAMED = {"hybrid.conv1d": ("qv_band.layers.conv1d", "prepare"),
-             "hybrid.gdn_prefill": ("qv_band.kv.gdn_volta", "install")}
+             "hybrid.gdn_prefill": ("qv_band.kv.gdn_volta", "install"),
+             "loop.cross_mix": ("qv_band.layers.loop_mix", "cross_mix")}
 
     def named_kernels(self) -> list:
         """Kernels that a model or the framework calls by name, not through a module (layers/bind.kernels): name ->

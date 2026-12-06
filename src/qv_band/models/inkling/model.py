@@ -195,78 +195,7 @@ class StaticCtx:
 
 
 # ----------------------------------------------------------------------------------------- weights
-class Later(NamedTuple):
-    """A packed linear (or its TP share) that Weights.load_linears() will load."""
-    key: str
-    path: str
-    rows: tuple | None
-    cols: tuple | None
-
-
-class Weights:
-    """Pack reader by checkpoint name: dense bundle first, else the certified qvb8 restore. later: linear() only notes a
-    packed linear, so that load_linears() can check all of them before it loads the first one."""
-
-    def __init__(self, pack, device, dtype=torch.bfloat16, later=False):
-        self.pack, self.device, self.dt, self.later = pack, device, dtype, later
-        self.mani = json.load(open(os.path.join(pack, "manifest.json")))["tensors"]
-        self.bundle = safe_open(os.path.join(pack, "model.safetensors"), "pt", device=str(device))
-        self.bkeys = set(self.bundle.keys())
-
-    def dense(self, k, dtype=None, rows=None, cols=None):
-        """The tensor by name in `dtype` (default: the model's); rows / cols = (a, b): only that range of dim 0 / 1."""
-        dtype = dtype or self.dt
-        if k in self.bkeys:
-            w = self.bundle.get_tensor(k)
-        else:
-            _load_ext = qdev.HW.qvb8_kernels
-            from qv_band.formats.qvb8.module import QVBandLinearV8
-            lin = QVBandLinearV8.from_packfile(os.path.join(self.pack, self.mani[k]["pack"]), device=self.device)
-            if dtype == torch.bfloat16:      # certified bf16 restore: the fp32 band value rounded once
-                w = _load_ext().decode_bf16(lin.ids, lin.min_s, lin.nbits, lin.bit_off, lin.in_features,
-                                            lin.tau_s, lin.esc_idx_bf16, lin.esc_vals_bf16)
-            else:                            # fp32 band value (fp16: rounded once below)
-                from qv_band.common.formats import get_format
-                w = get_format("qvb8").decoder(lin).float()
-        if rows is not None:
-            w = w[rows[0]:rows[1]]
-        if cols is not None:
-            w = w[:, cols[0]:cols[1]]
-        return w.to(dtype).contiguous()
-
-    def linear(self, k, rows=None, cols=None):
-        """Matmul module: the qvb8 linear itself (never densified); rows / cols = (a, b): a TP share of it
-        (only the bits of those rows / columns)."""
-        if k in self.mani and self.mani[k].get("format") != "qvbq":
-            x = Later(k, os.path.join(self.pack, self.mani[k]["pack"]), rows, cols)
-            return x if self.later else self._load(x)
-        w = self.dense(k, rows=rows, cols=cols)
-        return lambda x: F.linear(x.to(w.dtype), w)
-
-    def _load(self, x: Later):
-        from qv_band.run.weight_load import load_weight           # the loader of every model: whole or a share
-        return load_weight(x.path, rows=x.rows, cols=x.cols, device=self.device)
-
-    def load_linears(self, holders, tp, others: dict) -> None:
-        """The start check of every linear that is an attribute of `holders`, then load them, several at once. others:
-        {what: bytes} that this card will hold too."""
-        from types import SimpleNamespace
-
-        from qv_band.parallel.check import check_ranks, share_of
-        from qv_band.parallel.weights import _in_features, _out_features
-        from qv_band.run.start_plan import check_shares
-        from qv_band.run.weight_load import load_parallel
-        todo = [(h, n, x) for h in holders for n, x in vars(h).items() if isinstance(x, Later)]
-        tp = tp or SimpleNamespace(rank=0, world=1)
-        cut = {x.key: x for _, _, x in todo if x.rows or x.cols}
-        kind = lambda x: "row" if x.cols else "col"
-        check_ranks(tp, {k: share_of(os.path.basename(x.path), _out_features(x.path), _in_features(x.path), kind(x),
-                                     x.cols or x.rows) for k, x in cut.items()})
-        check_shares(os.path.basename(os.path.normpath(self.pack)),
-                     {x.key: (x.path, kind(x), [x.cols or x.rows] if x.key in cut else None) for _, _, x in todo},
-                     self.dt, self.device, tp, others=others)
-        for (h, n, _), lin in zip(todo, load_parallel(lambda t: self._load(t[2]), todo)):
-            setattr(h, n, lin)
+from qv_band.run.pack_weights import Later, Weights  # noqa: E402,F401  (framework pack reader)
 
 
 def _lin(mod, x):
@@ -562,8 +491,8 @@ class InklingModel:
                 (c["kv_range"][1] - c["kv_range"][0]) * c["heads"]:
             raise ValueError(f"inkling TP: {world} cards do not split {c['heads']} q / {c['kv_heads']} KV heads "
                              "into whole GQA groups")
-        from qv_band.run.expert_parallel import expert_range
-        ep_w = [float(x) for x in os.environ["QV_EP_WEIGHTS"].split(",")] if os.environ.get("QV_EP_WEIGHTS") else None
+        from qv_band.run.expert_parallel import ep_weights, expert_range
+        ep_w = ep_weights()
         e0, e1 = expert_range(c["n_experts"], rank, world, ep_w)        # uneven cards: QV_EP_WEIGHTS=3,1
         self.device, self.dt, self.rd, self.tp = device, dtype, c["res_dtype"], tp
         W = Weights(pack, device, dtype, later=True)

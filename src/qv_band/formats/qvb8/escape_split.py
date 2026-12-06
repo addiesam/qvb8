@@ -13,7 +13,8 @@ def fp16_list_for(path: str | None):
     """The fp16 escape list of pack file `path` from its folder's escape_tables.json, or None (no file / no entry)."""
     if not path:
         return None
-    d = _os.path.abspath(_os.path.dirname(path))
+    from qv_band.common.pack_path import pack_root
+    d, rel = pack_root(path)
     if d not in _CACHE:
         f = _os.path.join(d, TABLES_FILE)
         try:
@@ -27,7 +28,7 @@ def fp16_list_for(path: str | None):
                 _CACHE[d] = {}
         except (OSError, ValueError, KeyError) as ex:
             raise EscapeTableError(f'{f}: unreadable ({ex}); {_rebuild_hint(d)}') from None
-    e = _CACHE[d].get(_os.path.basename(path))
+    e = _CACHE[d].get(rel)
     if e is None or e.get('restore') != 'fp16+bf16':
         return None
     if 'fp16' in e:

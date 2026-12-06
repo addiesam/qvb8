@@ -145,6 +145,22 @@ class ModelAdapter:
         return None
 
 
+# -- unrolled loops ------------------------------------------------------------------------------------
+def physical_layer_count(model) -> int:
+    """Decoder layers of the checkpoint. A model adapter that unrolls a loop (several execution slots per layer)
+    keeps it in config._qv_physical_layers; num_hidden_layers is then the slot count."""
+    cfg = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+    return int(getattr(cfg, "_qv_physical_layers", None) or cfg.num_hidden_layers)
+
+
+def slots_of_layers(model, layers) -> list:
+    """The execution slot of each checkpoint layer index: its FIRST visit (the one that equals the plain model's layer
+    when the loop starts with a plain pass), or the index itself for a model without a loop. For drafters trained on
+    the plain model's hidden states (capture layers in checkpoint numbering)."""
+    plan = getattr(model, "_qv_execution_plan", None)
+    return [plan.index(i) for i in layers] if plan else list(layers)
+
+
 # -- registry ------------------------------------------------------------------------------------------
 _REGISTRY: list[ModelAdapter] = []
 _ENTRY_POINTS_LOADED = False

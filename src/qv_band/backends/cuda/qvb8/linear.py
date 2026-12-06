@@ -55,8 +55,9 @@ def _passes(x, most):
 def general(mod, x, out_dtype):
     """ext.forward: GEMV up to 8 rows, above that decode once (fp16) and a GEMM with an fp32 result. It takes any
     dtype: a bf16 x is read directly (no fp32 copy), an fp16 one is not widened."""
-    y = ext().forward(x, mod.ids, mod.min_s, mod.nbits, mod.bit_off, mod.in_features, mod.tau_s,
-                      mod.esc_idx, mod.esc_vals)
+    code = 0 if mod.bias is not None else 1 if out_dtype == torch.bfloat16 else 2 if out_dtype == torch.float16 else 0   # a bias is added in fp32 first
+    y = ext().forward_out(x, mod.ids, mod.min_s, mod.nbits, mod.bit_off, mod.in_features, mod.tau_s,
+                          mod.esc_idx, mod.esc_vals, code)
     if mod.bias is not None:
         b = mod.bias.to(y.dtype)
         # y is a fresh kernel output, so an fp16 result takes the bias in place (no extra allocation and pass)

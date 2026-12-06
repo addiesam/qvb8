@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # QVB8 in five commands.        ./qvb8 list | get <model> | start <model> | chat | stop | status | log
-#   ./qvb8 get qwen-9b          download the model (and its drafter) into ./models
+#   ./qvb8 get qwen-9b          download the model (and its drafter) into ./models  (qwen-9b | qwen-27b | qwen4 | qwen4-2e-3)
 #   ./qvb8 start qwen-9b        start the server in the background, port 8080 (PORT=9090 ./qvb8 start qwen-9b)
 #   ./qvb8 chat                 chat in the terminal;  or any OpenAI client: http://localhost:8080/v1
 # Settings (environment): MODELS_DIR (default ./models), PORT (8080), PYTHON (default .venv/bin/python),
@@ -23,9 +23,12 @@ fi
 
 # name | Hugging Face repo of the model | its drafter repo | tokens drafted per step | download size | GPU memory needed
 preset() {
+  SERVER=""
   case "$1" in
     qwen-9b)  MODEL_REPO=Qwen3.5-9B_qvb8_1e-3_fp16;      DRAFT_REPO=Qwen3.5-9B-DFlash_qvb8_1e-3;            DRAFT_K=15; SIZE="9.0 GB"; NEED="16 GB" ;;
     qwen-27b) MODEL_REPO=Qwen3.8-27B_qvb8r_2e-3_fp16;    DRAFT_REPO=Qwen3.8-27B-DFlash2_qvb8r_5e-3_fp16;    DRAFT_K=7;  SIZE="15.1 GB"; NEED="16 GB" ;;
+    qwen4)    MODEL_REPO=Qwen4-35B-A3B_qvb8_1e-3_n-gram_5e-3; DRAFT_REPO="";  DRAFT_K=8;  SIZE="55.7 GB"; NEED="32 GB on the card + 22 GB host RAM (NGRAM_DEVICE=cuda: 56 GB on the card)"; SERVER=qwen4_server.sh ;;   # MTP drafter inside the pack
+    qwen4-2e-3) MODEL_REPO=Qwen4-35B-A3B_qvb8_1e-3_moe2e-3_n-gram_5e-3; DRAFT_REPO="";  DRAFT_K=3;  SIZE="51.5 GB"; NEED="two 16 GB cards: the README example (EXPERT_HOST, KV_HOST ...) + about 26 GB host RAM"; SERVER=qwen4_server.sh ;;   # the experts at tau 2e-3
     *) echo "unknown model '$1'. Run: ./qvb8 list" >&2; exit 1 ;;
   esac
 }
@@ -36,28 +39,35 @@ case "$cmd" in
   list)
     printf '%-10s %-12s %-14s %s\n' MODEL DOWNLOAD "GPU MEMORY" NOTE
     printf '%-10s %-12s %-14s %s\n' qwen-9b  "9.0 GB"  "16 GB" "Qwen3.5-9B, fast, good for a first try"
-    printf '%-10s %-12s %-14s %s\n' qwen-27b "15.1 GB" "16 GB" "Qwen3.8-27B, stronger: fits one 16 GB card (V100)" ;;
+    printf '%-10s %-12s %-14s %s\n' qwen-27b "15.1 GB" "16 GB" "Qwen3.8-27B, stronger: fits one 16 GB card (V100)"
+    printf '%-10s %-12s %-14s %s\n' qwen4    "55.7 GB" "32 GB" "Qwen4-35B-A3B + its MTP drafter, image input (+22 GB host RAM for the n-gram table)"
+    printf '%-10s %-12s %-14s %s\n' qwen4-2e-3 "51.5 GB" "2 x 16 GB" "Qwen4-35B-A3B with the experts at tau 2e-3: runs on two V100 16 GB with host-RAM experts and KV (see the README)" ;;
   get)
     need_install; preset "${1:-}"
     mkdir -p "$MODELS_DIR"
     echo "Downloading $1 ($SIZE) into $MODELS_DIR ..."
-    for r in "$MODEL_REPO" "$DRAFT_REPO"; do
+    for r in "$MODEL_REPO" $DRAFT_REPO; do                 # (a model with its drafter inside has no DRAFT_REPO)
       "$PYTHON" -c "from huggingface_hub import snapshot_download as s; s('addiesam/$r', local_dir='$MODELS_DIR/$r')" \
         || { echo "Download of addiesam/$r failed. Check the network and run the same command again: it resumes." >&2; exit 1; }
     done
     echo "Done. Next:  ./qvb8 start $1" ;;
   start)
     need_install; preset "${1:-}"
-    [ -d "$MODELS_DIR/$MODEL_REPO" ] && [ -d "$MODELS_DIR/$DRAFT_REPO" ] || { echo "Model not downloaded. Run: ./qvb8 get $1" >&2; exit 1; }
+    [ -d "$MODELS_DIR/$MODEL_REPO" ] && { [ -z "$DRAFT_REPO" ] || [ -d "$MODELS_DIR/$DRAFT_REPO" ]; } \
+      || { echo "Model not downloaded. Run: ./qvb8 get $1" >&2; exit 1; }
     echo "GPU memory needed: about $NEED. The first start takes a few minutes."
     EXTRA=()
     if [ "$1" = qwen-27b ] && [ -n "$GPU_MB" ] && [ "$GPU_MB" -lt 24000 ]; then   # 27B on a 16 GB card: small chunk, KV window, one request
       export MAX_LIVE="${MAX_LIVE_27B:-1}"; EXTRA=(--prefill-chunk 512 --kv-window 4096 --kv-cold-block 8192 --prefix-store host --vision-tower host)
       echo "16 GB card: the 27B runs with a small chunk (512), a KV window (4096), one live request, and saved prefixes and the vision tower in host RAM."
     fi
+    if [ -n "$SERVER" ]; then
+      MODEL="$MODELS_DIR/$MODEL_REPO" DRAFT_K=$DRAFT_K exec "scripts/$SERVER" start "${EXTRA[@]}"
+    fi
     MODEL="$MODELS_DIR/$MODEL_REPO" DRAFT="$MODELS_DIR/$DRAFT_REPO" DRAFT_K=$DRAFT_K exec scripts/qwen_server.sh start "${EXTRA[@]}" ;;
-  stop|status|log|startup)
-    exec scripts/qwen_server.sh "$cmd" ;;
+  stop|status|log|startup)                              # ./qvb8 stop [model]: the server that model starts
+    SERVER=""; [ -n "${1:-}" ] && preset "$1"
+    exec "scripts/${SERVER:-qwen_server.sh}" "$cmd" ;;
   chat)
     exec scripts/chat.sh "$@" ;;
   *)

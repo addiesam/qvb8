@@ -41,6 +41,7 @@ EXPORTS = {
     "drafters": "qv_band.decode.drafters",
     "chat_format": "qv_band.engine.chat_format",
     "StageHost": "qv_band.decode.remote_stage:StageHost",
+    "TargetStageHost": "qv_band.engine.target_stage:StageHost",     # stages of a model with its own forward
     "attach_from_env": "qv_band.decode.remote_stage:attach_from_env",
     "stage_report": "qv_band.decode.remote_stage:stage_report",
     "config_tag": "qv_band.decode.shared_prefix:config_tag",

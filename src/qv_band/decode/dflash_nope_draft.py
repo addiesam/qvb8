@@ -175,12 +175,14 @@ class NoPEDFlashDrafter(DFlashDrafter):
 def build_nope_drafter(model, draft_dir, device="cuda", pack_dir=None):
     """Bind a NoPE DFlash2 checkpoint to a loaded target (its embedding and lm_head)."""
     cfg = json.load(open(os.path.join(draft_dir, "config.json")))
-    n_target = model.config.num_hidden_layers
+    from qv_band.engine.adapter import physical_layer_count, slots_of_layers
+    n_target = physical_layer_count(model)              # checkpoint layers (a looped model runs more slots)
     d = NoPEDFlashDrafter(draft_dir, model.get_input_embeddings(), model.get_output_embeddings(),
                             device=device, pack_dir=pack_dir)
     if cfg.get("num_target_layers", n_target) != n_target or max(d.capture_layers) >= n_target:
         raise ValueError(f"{draft_dir} was trained for a {cfg.get('num_target_layers')}-layer target, "
                          f"this model has {n_target}")
+    d.capture_layers[:] = slots_of_layers(model, d.capture_layers)     # checkpoint layer -> execution slot
     if d.fc_in != len(d.capture_layers) * model.config.hidden_size:
         raise ValueError("draft/target hidden size mismatch")
     if os.environ.get("QV_DRAFT_EMBED_SCALE", "0") == "1":

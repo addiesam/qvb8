@@ -62,7 +62,8 @@ class QVBandEmbeddingV8(nn.Module):
                     "dense instead.")
             from qv_band.formats.qvb8.pack_container import unpack_formula
             from qv_band.formats.qvb8.escape_split import fp16_list_for
-            d = unpack_formula(blob, skip_bit_decode=True, fp16_list=fp16_list_for(path), where=str(path))
+            d = unpack_formula(blob, skip_bit_decode=True, fp16_list=fp16_list_for(path), where=str(path),
+                               view=not isinstance(blob, (bytes, bytearray)))      # a mapped file stays mapped
             min_s, tau_s, nb, bit_off, buf = (
                 d["min_s"], d["tau_s"], d["nbits"], d["bit_off"], d["buf"])
             Q, P = d["Q"], d["P"]

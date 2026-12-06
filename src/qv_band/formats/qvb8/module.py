@@ -176,8 +176,8 @@ class QVBandLinearV8(nn.Module):
         """binding: the functions the execution plan chose. `tau` is accepted for call-site compatibility (the loaders pass the
         manifest's) and ignored: every pack carries its own certified tau."""
         if blob is None:
-            with open(path, "rb") as fh:
-                blob = fh.read()
+            from qv_band.formats.qvb8.bundle import read_blob          # a file, or a member of a bundle
+            blob = read_blob(path)
         dev = torch.device(device)
         b = None
         esc_bf16 = (None, None)

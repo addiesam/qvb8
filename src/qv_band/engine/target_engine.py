@@ -23,6 +23,14 @@ The target owns the maths; this file only schedules: no model code, no kernels.
 ContinuousBatchEngine uses -- shared by every server on the machine, sent between machines by servers/pool_xfer, listed
 to the router by /v1/pool/state. The target turns its state into the pool's plain tree (export_state / import_state).
 A restore copies the entry onto the card, so its pool leases are released at once.
+
+Observers (drafter_factory, for a target that does not draft by itself): a plug-in that only WATCHES the committed
+stream, e.g. the DeepONet sample recorder (--drafter deeponet-record). Each request gets its own fork; the engine hands
+it what the HF engine hands a drafter: observe_features(first_pos, rows of its capture_layers), observe_codes(first_pos,
+int ids the target adds, e.g. Qwen4's n-gram hash ids), observe(first_pos, pre-head hidden) when it asks for it
+(ctx_window), reset(prompt) when the prompt is through, append(tok) for every
+emitted token. The target captures the layers (target.set_capture); decoding stays eager (the slot graphs capture
+nothing). An observer never drafts here: its propose() is not called.
 """
 from __future__ import annotations
 from qv_band.backends import device as qdev
@@ -31,6 +39,8 @@ import os
 import time
 
 import torch
+
+from qv_band.common.prefill_log import PrefillMeter
 
 
 class _Slot:
@@ -50,6 +60,7 @@ class _Slot:
         self.reused = reused
         self.next_logits = None
         self.static_slot = None                          # engine/static_decode slot once the prompt is through
+        self.obs = None                                  # its observer (drafter_factory), if any
 
 
 class TargetBatchEngine:
@@ -59,8 +70,16 @@ class TargetBatchEngine:
         return True
 
     def __init__(self, target, tok, *, prefill_chunk: int = 2048, prefix_budget_gb: float | None = None,
-                 block: int = 1024, **_):
+                 block: int = 1024, drafter_factory=None, **_):
         self.t = target
+        self._obs_factory = None
+        if (drafter_factory is not None and getattr(target, "spec_propose", None) is None
+                and hasattr(target, "set_capture")):     # (a target without it has no observers: as before)
+            proto = drafter_factory()
+            layers = list(getattr(proto, "capture_layers", ()) or ())
+            target.set_capture(layers)
+            self._obs_factory = getattr(proto, "fork", None) or drafter_factory
+            print(f"[target] observer {type(proto).__name__}: layers {layers}, eager decoding", flush=True)
         self.tok = tok
         self.prefill_chunk = int(prefill_chunk or 2048)
         self.block = int(block)                          # = servers/pool_keys.BLOCK (prefix keys are whole blocks)
@@ -86,7 +105,8 @@ class TargetBatchEngine:
         # A target opts in with static_init/static_load/static_step; QV_STATIC_DECODE=0 turns it off.
         self.static = None
         self._static_ok = ((hasattr(target, "static_init") or hasattr(target, "static_stepper"))
-                           and os.environ.get("QV_STATIC_DECODE", "1") != "0")
+                           and os.environ.get("QV_STATIC_DECODE", "1") != "0"
+                           and self._obs_factory is None)       # an observer: eager (the slot graphs capture nothing)
         old = getattr(target, "_qv_static_stepper", None)
         if self._static_ok and old is not None:          # rebuilt after a failed step: the same slots and graphs, all
             self.static = old                            # of them free again (the failed requests held some)
@@ -121,6 +141,9 @@ class TargetBatchEngine:
         s = _Slot(req_id, ids, max_new, temperature, top_k, top_p, on_token, state, reused)
         s.next_logits = logits                           # whole prompt restored: the first token needs no forward
         s.stats.n_prefill = len(s.todo)
+        s.meter = PrefillMeter() if s.todo else None
+        if self._obs_factory is not None:
+            s.obs = self._obs_factory()
         self.slots.append(s)
         self._reindex()
         print(f"[target] req #{req_id}: prompt {len(ids)} tok, prefix reused {reused}, to prefill {len(s.todo)}",
@@ -148,6 +171,7 @@ class TargetBatchEngine:
                 lg, s.next_logits = s.next_logits, None
                 s.t_prefill_end = time.time()
                 s.stats.t_prefill = s.t_prefill_end - s.t0
+                self._obs_prompt(s)
                 self._emit(s, self._sample(lg, s), emitted)
                 self._to_static(s)
         live = [s for s in live if not s.done]
@@ -198,10 +222,16 @@ class TargetBatchEngine:
         if not rows:
             return emitted
         logits = self.t.forward(rows)                     # [len(rows), vocab] fp32: last token of each row
+        if self._obs_factory is not None:
+            self._obs_rows(rows, owners)
         for i, s in enumerate(owners):
             n_in = len(rows[i][1])
             if s.todo:                                    # this row was (part of) the prompt
                 s.todo = s.todo[n_in:]
+                if s.meter is not None:
+                    _it = [(s.req_id, len(s.prompt) - len(s.todo), len(s.prompt))]
+                    _tok = len(s.prompt) - len(s.todo) - s.reused
+                    s.meter.tick(_it, _tok) if s.todo else s.meter.done(_it, _tok)
                 if s.todo:
                     done_n = len(s.prompt) - len(s.todo)
                     if done_n == len(s.prompt) // self.block * self.block and done_n > s.reused:
@@ -210,13 +240,33 @@ class TargetBatchEngine:
                 s.t_prefill_end = time.time()
                 s.stats.t_prefill = s.t_prefill_end - s.t0
                 self._save_prefix(s, logits=logits[i])
+                self._obs_prompt(s)
                 self._emit(s, self._sample(logits[i], s), emitted)
                 self._to_static(s)
                 continue
             self._emit(s, self._sample(logits[i], s), emitted)
         return emitted
 
+    def _obs_rows(self, rows, owners):
+        """The observers' view of one forward: each row's captured layers and pre-head hidden (target.captured)."""
+        for (st, ids), s in zip(rows, owners):
+            if s.obs is None:
+                continue
+            first, feats, hidden, codes = self.t.captured(st, len(ids))
+            s.obs.observe_features(first, feats)
+            if codes is not None and hasattr(s.obs, "observe_codes"):    # e.g. Qwen4's n-gram hash ids
+                s.obs.observe_codes(first, codes)
+            if getattr(s.obs, "ctx_window", 0):
+                s.obs.observe(first, hidden)
+
+    @staticmethod
+    def _obs_prompt(s):
+        if s.obs is not None:
+            s.obs.reset(s.prompt)
+
     def _emit(self, s, tok, emitted):
+        if s.obs is not None:
+            s.obs.append(tok)
         s.out_ids.append(tok)
         s.stats.emitted = len(s.out_ids)
         if s.on_token is not None:

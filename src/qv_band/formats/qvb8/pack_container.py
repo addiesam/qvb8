@@ -46,7 +46,7 @@ def calc_method_of(blob: bytes) -> int:
     check for a legacy table pack without parsing twice."""
     return _unpack_header(blob)[5]
 
-def unpack_formula(blob: bytes, *, skip_bit_decode: bool=False, fp16_list=None, where: str='') -> dict:
+def unpack_formula(blob: bytes, *, skip_bit_decode: bool=False, fp16_list=None, where: str='', view: bool=False) -> dict:
     """Inverse of pack_formula. Returns a dict with Q, P, tau, max_err,
     source, min_s, tau_s, codes (Q,P) int64, esc_idx, esc_vals -- the
     latter two already MERGE the esc32 and esc8 pools back into one
@@ -63,6 +63,9 @@ def unpack_formula(blob: bytes, *, skip_bit_decode: bool=False, fp16_list=None, 
     `skip_bit_decode=True` skips the CPU unpack_bits_rows call and
     returns `codes=None` -- use only when the caller is about to decode
     on GPU from the raw fields instead.
+
+    `view=True`: `buf` is a read-only view of `blob`, not a copy (the blob, e.g. a memory-mapped file, must outlive it):
+    a table that stays in its file (n-gram "disk") then holds no second copy of its packed rows in RAM.
     """
     Q, P, tau, max_err, source, calc_method, restore = _unpack_header(blob)
     if calc_method != _CALC_FORMULA:
@@ -77,7 +80,9 @@ def unpack_formula(blob: bytes, *, skip_bit_decode: bool=False, fp16_list=None, 
     check_nbits(nbits, where)
     bit_off = _bit_offsets_from_nbits(nbits, P)
     payload_bytes = _bits_payload_bytes(nbits, P)
-    buf = np.frombuffer(blob, np.uint8, count=payload_bytes + 8, offset=cur).copy()
+    buf = np.frombuffer(blob, np.uint8, count=payload_bytes + 8, offset=cur)
+    if not view:
+        buf = buf.copy()
     codes = None if skip_bit_decode else unpack_bits_rows(buf, nbits, bit_off, Q, P)
     cur += payload_bytes + 8
     n_esc_total, n8 = struct.unpack_from('<QQ', blob, cur)

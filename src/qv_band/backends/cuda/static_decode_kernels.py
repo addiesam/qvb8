@@ -1,4 +1,5 @@
 """The Triton kernels of engine/static_decode.py: KV window move, qvb8 block seal, conv-state commit."""
+import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
@@ -73,3 +74,40 @@ def conv_commit(state, scratch, keep) -> None:
     S, K1, C = state.shape
     with qdev.device_ctx(state.device):
         _conv_commit_kernel[(S, -(-C // 512))](state, scratch, keep, scratch.shape[1], C, K1=K1, BC=512, num_warps=4)
+
+
+@triton.jit
+def _qvb8_gather_kernel(ids_ptr, mn_ptr, st_ptr, t_ptr, lc_ptr, slot_ptr, idx_ptr, out_ptr,
+                        S, H, CAP, NB, BT, B, D: tl.constexpr):
+    """Row r, pick i, head h: the key / value at token position idx[r, i] of slot slot[r] -> out[r, i, h, :]; ids below
+    the slot's closed length lc (min + id * step of its block), the dense tail above it; idx -1 -> zeros."""
+    ri, h = tl.program_id(0), tl.program_id(1)
+    r = ri // S
+    p = tl.load(idx_ptr + ri)
+    s = tl.load(slot_ptr + r).to(tl.int64)
+    d = tl.arange(0, D)
+    o = out_ptr + (ri.to(tl.int64) * H + h) * D + d
+    if p < 0:
+        tl.store(o, tl.zeros([D], dtype=tl.float32).to(out_ptr.dtype.element_ty))
+    else:
+        lc = tl.load(lc_ptr + s)
+        if p < lc:
+            q = tl.load(ids_ptr + ((s * H + h) * CAP + p) * D + d).to(tl.float32)
+            m = ((s * NB + p // B) * H + h) * D + d
+            x = tl.load(mn_ptr + m) + q * tl.load(st_ptr + m)
+        else:
+            x = tl.load(t_ptr + ((s * H + h) * BT + (p - lc)) * D + d).to(tl.float32)
+        tl.store(o, x.to(out_ptr.dtype.element_ty))
+
+
+def qvb8_gather(ids, mn, step, tail, lc, slot, idx, block):
+    """Selected tokens of a qvb8 KV store (engine/static_decode.StaticQKV layout: ids [S, H, cap, D] uint8, min / step
+    [S, nb, H, D] fp32, tail [S, H, Bt, D], lc [S] closed tokens): rows r of slot slot[r] at positions idx [R, P]
+    (-1 = none) -> [R, P, H, D] in the tail's dtype. Read once, dequantized as read (no dense copy of the store)."""
+    S_, H, CAP, D = ids.shape
+    R, P = idx.shape
+    out = torch.empty(R, P, H, D, dtype=tail.dtype, device=tail.device)
+    if R * P:
+        _qvb8_gather_kernel[(R * P, H)](ids, mn, step, tail, lc, slot.contiguous(), idx.contiguous(), out,
+                                        P, H, CAP, mn.shape[1], tail.shape[2], block, D=D, num_warps=2)
+    return out

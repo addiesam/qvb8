@@ -294,6 +294,9 @@ class StaticDecoder:
                 if i in self.caps:
                     caps[i] = h[0]
                 continue
+            pre = getattr(layer, "qv_pre", None)
+            if pre is not None:
+                h = pre(h)
             self._r("h_in", h[0])
             x = layer.input_layernorm(h)
             self._r("in_norm", x[0])
@@ -309,6 +312,9 @@ class StaticDecoder:
             mo = layer.mlp(pn)
             self._r("mlp_out", mo[0])
             h = h + mo
+            post = getattr(layer, "qv_post", None)
+            if post is not None:
+                h = post(h)
             if i in self.caps:
                 caps[i] = h[0]
         hn = self.model.model.norm(h) if self.pp_last else None
@@ -426,6 +432,9 @@ class StaticDecoder:
             o = self.ob[:, :, :T].to(self.hb.dtype).transpose(1, 2).reshape(1, T, -1) * torch.sigmoid(self.gb[:, :T])
             h = self.hb[:, :T] + layer.self_attn.o_proj(o)
             h = h + layer.mlp(layer.post_attention_layernorm(h))
+            post = getattr(layer, "qv_post", None)          # the layer's hooks (run/tp_common.layer_step)
+            if post is not None:
+                h = post(h)
             self._cap(li, h, T)
             lo = li + 1
         hi = A[j] if j < len(A) else len(self.layers)
@@ -435,6 +444,9 @@ class StaticDecoder:
         if j < len(A):
             li = A[j]
             layer, st = self.layers[li], self.state[li]
+            pre = getattr(layer, "qv_pre", None)
+            if pre is not None:
+                h = pre(h)
             posR = posT + self.rope_delta
             cos, sin = self.model.model.rotary_emb(h, posR.view(1, 1, T).expand(3, 1, T))
             self.hb[:, :T].copy_(h)
@@ -646,15 +658,30 @@ class PrefixCache:
                    for part in ("conv", "rec") for t in c[part].values())
 
 
-def tap_features(out, caps):
+def tap_features(out, caps, model=None):
     """Drafter features [T, len(caps) * H] from an HF forward run with output_hidden_states. HF records each layer's
     INPUT, then the final norm's output: hidden_states[i + 1] = output of layer i (i < NL - 1), hidden_states[NL] =
-    last_hidden_state = tap NL ("final_postnorm"). The raw output of the last layer is not recorded."""
+    last_hidden_state = tap NL ("final_postnorm"). The raw output of the last layer (tap NL - 1: an MTP head's input)
+    is not recorded there: with `model`, a forward hook on the last layer keeps it (raw_last_tap)."""
     hs = out.hidden_states
     NL = len(hs) - 1
     if NL - 1 in caps:
-        raise ValueError(f"drafter tap {NL - 1} (the last layer's raw output) is not in the HF hidden_states")
+        raw = getattr(model, "_qv_raw_last", None) if model is not None else None
+        if raw is None:
+            raise ValueError(f"drafter tap {NL - 1} (the last layer's raw output) is not in the HF hidden_states")
+        return torch.cat([raw[0] if i == NL - 1 else hs[min(i + 1, NL)][0] for i in caps], dim=-1)
     return torch.cat([hs[min(i + 1, NL)][0] for i in caps], dim=-1)
+
+
+def raw_last_tap(model, caps) -> None:
+    """Keep the last decoder layer's raw output of each HF forward in model._qv_raw_last when a drafter taps it."""
+    layers = model.model.layers
+    if len(layers) - 1 not in caps or getattr(model, "_qv_raw_last_hook", None) is not None:
+        return
+
+    def keep(_m, _i, o):
+        model._qv_raw_last = o[0] if isinstance(o, tuple) else o
+    model._qv_raw_last_hook = layers[-1].register_forward_hook(keep)
 
 
 @torch.no_grad()
@@ -665,6 +692,7 @@ def prefill_hf(dec, ids, drafter=None, chunk=int(os.environ.get("QV_TP_PREFILL_C
     Returns the first generated token (greedy; the same on every card)."""
     from transformers import DynamicCache
     model, caps, pc = dec.model, dec.caps, getattr(dec, "prefix", None)
+    raw_last_tap(model, caps)
     start = pc.best(ids) if pc is not None else 0
     cache = DynamicCache(config=model.config)
     if start > 0:                                            # seed the HF cache from the static KV + the checkpoint
@@ -700,7 +728,7 @@ def prefill_hf(dec, ids, drafter=None, chunk=int(os.environ.get("QV_TP_PREFILL_C
         out = model.model(input_ids=t[:, p:e], past_key_values=cache, use_cache=True, output_hidden_states=bool(caps))
         last = out.last_hidden_state[:, -1:]
         if drafter is not None and caps:
-            drafter.observe_features(p, tap_features(out, caps))
+            drafter.observe_features(p, tap_features(out, caps, model))
         p = e
         if pc is not None and pc.point(p, len(ids)):
             pc.save(p, cache, drafter)
@@ -733,6 +761,7 @@ def prefill_vis(dec, ids, emb, pos, delta, drafter=None, chunk=int(os.environ.ge
     ids are the same for every picture, so an id-keyed prefix would match a different image."""
     from transformers import DynamicCache
     model, caps, pc = dec.model, dec.caps, getattr(dec, "prefix", None)
+    raw_last_tap(model, caps)
     n = len(ids)
     if n > dec.W:
         raise ValueError(f"an image prompt of {n} tokens is longer than the VRAM KV window ({dec.W})")
@@ -752,7 +781,7 @@ def prefill_vis(dec, ids, emb, pos, delta, drafter=None, chunk=int(os.environ.ge
                           past_key_values=cache, use_cache=True, output_hidden_states=bool(caps))
         last = out.last_hidden_state[:, -1:]
         if drafter is not None and caps:
-            drafter.observe_features(p, tap_features(out, caps))
+            drafter.observe_features(p, tap_features(out, caps, model))
         p = e
     tok = _first(dec, model.lm_head(last)[0, -1])
     for li, st in enumerate(dec.state):
@@ -778,6 +807,7 @@ def prefill_off(dec, ids, drafter=None, chunk=int(os.environ.get("QV_TP_PREFILL_
     goes straight into the decoder's hot window; older positions spill to host RAM. Prefix cache as prefill_hf."""
     from transformers import DynamicCache
     model, caps, pc = dec.model, dec.caps, getattr(dec, "prefix", None)
+    raw_last_tap(model, caps)
     start = pc.best(ids) if pc is not None else 0
     cache = DynamicCache(config=model.config)
     if start > 0:
@@ -817,6 +847,9 @@ def prefill_off(dec, ids, drafter=None, chunk=int(os.environ.get("QV_TP_PREFILL_
         cos, sin = model.model.rotary_emb(h, posT.view(1, 1, T).expand(3, 1, T))
         feats = []
         for i, (layer, st) in enumerate(zip(dec.layers, dec.state)):
+            pre, post = getattr(layer, "qv_pre", None), getattr(layer, "qv_post", None)   # the layer's hooks
+            if pre is not None:
+                h = pre(h)
             x = layer.input_layernorm(h)
             if st[0] == "gdn":
                 o = layer.linear_attn(hidden_states=x, cache_params=cache, attention_mask=None)
@@ -834,6 +867,8 @@ def prefill_off(dec, ids, drafter=None, chunk=int(os.environ.get("QV_TP_PREFILL_
                 o = m.o_proj(o)
             h = h + o
             h = h + layer.mlp(layer.post_attention_layernorm(h))
+            if post is not None:
+                h = post(h)
             if i in caps:
                 feats.append(h[0])
         last = h[:, -1:]
