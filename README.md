@@ -1,6 +1,6 @@
 # QVB8 Inference Engine
 
-**Run models on a new foundation: big models, small operating VRAM, certified.**
+**Run big models in small operating VRAM, with mathematically certified L∞ error control.**
 
 > 💖 **Free and open. [Sponsor Dr. Addie Sam on GitHub](https://github.com/sponsors/addiesam) to unlock the next models and tests.**
 
