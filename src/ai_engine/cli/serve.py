@@ -17,6 +17,28 @@ KINDS = {
 }
 
 
+def _model_kinds() -> dict:
+    """kind -> (task module, help) of every model package with a task.py declaring SERVE_KIND / SERVE_HELP (read from the
+    source: listing the kinds imports no model)."""
+    import ast
+    import os
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pipelines", "models")
+    out = {}
+    for d in sorted(os.listdir(root)) if os.path.isdir(root) else ():
+        f = os.path.join(root, d, "task.py")
+        if not os.path.isfile(f):
+            continue
+        for n in ast.parse(open(f).read()).body:
+            if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Tuple) and \
+                    [t.id for t in n.targets[0].elts] == ["SERVE_KIND", "SERVE_HELP"]:
+                kind, text = (c.value for c in n.value.elts)
+                out[kind] = (f"ai_engine.pipelines.models.{d}.task", text)
+    return out
+
+
+KINDS.update(_model_kinds())             # the model kinds, from their own task.py (complete at import)
+
+
 def main() -> None:
     kind = sys.argv[1] if len(sys.argv) > 1 else ""
     if kind not in KINDS:

@@ -12,7 +12,7 @@ the touched part of the stream (no symbol written) and 32 start states per new t
 
 Limits: c0 a multiple of 64 (a symbol pair: lane j holds columns 32 s + j, renormalised once per pair) and the share
 width a multiple of 128 (every kernel's P). Anything else returns (None, reason) and the caller falls back.
-Used by every Tensor Parallel loader (LLM parallel/build.py, DiT run/tp_dit.py, ...) through
+Used by every Tensor Parallel loader (parallel/build.py) through
 QVBandLinearV8R.from_packfile(path, rows=..., cols=...)."""
 from __future__ import annotations
 

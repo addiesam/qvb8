@@ -17,7 +17,7 @@ launch() {
   export QV_INKLING_EFFORT="${EFFORT-low}"
   exec "${PYTHON:-python}" -m ai_engine.cli.serve llm "$MODEL" \
     --host 0.0.0.0 --port "$PORT" --device cuda --max-memory-gb "${MAX_MEM:-64}" ${CTX:+--ctx-size "$CTX"} \
-    --kv-cache qvb8 --kv-shadow 0 --prefill-chunk 2048 --drafter dspark --draft 7 --vision on --think \
+    --kv-cache qvb8 --kv-tau-threshold 0.2 --kv-shadow 0 --prefill-chunk 2048 --drafter dspark --draft 7 --vision on --think \
     --max-live "${MAX_LIVE:-4}" --max-queue "${MAX_QUEUE:-32}" --queue-wait "${QUEUE_WAIT:-600}" \
     --dtype fp16 "${EXTRA[@]}"
 }

@@ -20,7 +20,7 @@ import torch.nn.functional as F
 
 from qv_band.layers.bind import kernels
 
-KERNELS = ("gated_residual.grouped_rms", "gated_residual.mix_mean", "gated_residual.add_inject")
+KERNELS = ("gated_residual.grouped_rms", "gated_residual.mix_mean", "gated_residual.add_inject", "gated_residual.gate_post")
 
 
 def fused(dtype):
@@ -41,20 +41,23 @@ class GatedResidual:
         self.w1 = 1.0 + W.dense(prefix + "hc_norm.weight", torch.float32)
         # dense: thin matrices (rank x n*hidden) run faster as dense GEMMs than as qvb8 GEMVs (measured: +27 us per
         # call packed), and they are small
-        self.down = W.dense(prefix + "input_mix_weight_down.weight")
+        down = W.dense(prefix + "input_mix_weight_down.weight")
         self.up = W.dense(prefix + "input_mix_weight_up.weight")
-        self.inject = W.dense(prefix + "block_inject_weight.weight") if inject else None
+        self.inject = bool(inject)
+        # down and inject both read hn: ONE matrix [rank + n, n*H], with the reference's "/ n" folded into it (exact for
+        # n a power of two: the GEMM's rounding commutes with it)
+        self.r = down.shape[0]
+        dj = torch.cat([down, W.dense(prefix + "block_inject_weight.weight")]) if inject else down
+        self.dj = (dj.float() / self.n).to(dj.dtype)
 
     def mix(self, h: torch.Tensor):
         """h [T, n*H] -> (x [T, H], inj [T, n] or None)."""
         n, H = self.n, self.H
         k = fused(h.dtype)
         hn = k.grouped_rms(h, self.w1, H, self.eps)
-        u = F.linear(F.silu(F.linear(hn, self.down) / n), self.up)              # the gate, before its sigmoid
-        x = k.mix_mean(u, hn, n)                                               # mean_s sigmoid(u_s) * hn_s
-        if self.inject is None:
-            return x, None
-        return x, 2 * torch.sigmoid(F.linear(hn, self.inject) / n)
+        a, inj = k.gate_post(F.linear(hn, self.dj), self.r)                    # silu(down hn / n), 2 sigmoid(inject hn / n)
+        x = k.mix_mean(F.linear(a, self.up), hn, n)                            # mean_s sigmoid(u_s) * hn_s
+        return x, (inj if self.inject else None)
 
     @staticmethod
     def add(h: torch.Tensor, y: torch.Tensor, inj: torch.Tensor) -> torch.Tensor:
@@ -62,5 +65,5 @@ class GatedResidual:
         return fused(h.dtype).add_inject(h, y.to(h.dtype), inj)
 
     def nbytes(self) -> int:
-        ts = [self.w1, self.down, self.up] + ([self.inject] if self.inject is not None else [])
+        ts = [self.w1, self.dj, self.up]
         return sum(t.numel() * t.element_size() for t in ts)

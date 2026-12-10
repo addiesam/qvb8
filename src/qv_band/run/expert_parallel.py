@@ -7,7 +7,7 @@ weights for unequal cards). Per MoE layer every card:
   3. adds its share of any shared / dense branch (a column / row split of that branch);
   4. ONE reduce (all-reduce) over the cards: the sum is routed experts + shared branch.
 A model plugs in only what differs: its router, its local experts (qvb8 per-expert tables, a qvbq stack, host experts ...),
-its shared branch and the reduce. Used by Qwen3.5/3.6 MoE (run/tp_moe.py, tp_graph) and Inkling (models/inkling).
+its shared branch and the reduce. Used by Qwen4 (models/qwen4) and Inkling (models/inkling).
 """
 from __future__ import annotations
 

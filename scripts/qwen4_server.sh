@@ -21,18 +21,20 @@
 #   STATIC_CTX=262144         tokens per CUDA-graph slot (default 32768; a longer context decodes eagerly)
 #   PREFIX_STORE=host         saved prefixes in host RAM;  PREFIX_BUDGET_GB=3  their size (--prefix-shared-gb)
 #   DTYPE=fp16                the model dtype (default bf16; a V100 needs fp16)
+#   DRAFT_VOCAB=98304         the MTP head drafts from the 98,304 most likely tokens (0: the whole vocabulary)
+#   KV_POOL_BITS=7            card KV pages sized for this mean width (6..16 bits; the measured mean is about 6.2)
 # Env: MODEL (required for start), DRAFTER (default n-gram_with_mtp: copied drafts extend the MTP's; mtp with
-#      DRAFT_K=3 is a little faster on new prose), DRAFT_K (drafts per step, default 8), MAX_MEM (GB, default 80), CTX (default:
+#      DRAFT_K=3 is a little faster on new prose), DRAFT_K (drafts per step, default 3), MAX_MEM (GB, default 80), CTX (default:
 #      the model's context), MAX_LIVE (4), MAX_QUEUE (32), QUEUE_WAIT (600), PORT, PYTHON (default: python)
 
 NAME=Qwen4; DEF_PORT=8080
 launch() {
   : "${MODEL:?set MODEL to the Qwen4-35B-A3B qvb8 pack dir}"
   export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True HF_HUB_OFFLINE=1
-  export QV_NGRAM_DEVICE="${NGRAM_DEVICE:-cpu}"
+  export QV_NGRAM_DEVICE="${NGRAM_DEVICE:-cpu}" QV_KV_POOL_BITS="${KV_POOL_BITS:-7}" QV_DRAFT_VOCAB="${DRAFT_VOCAB:-98304}"
   exec "${PYTHON:-python}" -m ai_engine.cli.serve llm "$MODEL" \
     --host 0.0.0.0 --port "$PORT" --device cuda --max-memory-gb "${MAX_MEM:-80}" ${CTX:+--ctx-size "$CTX"} \
-    --kv-cache qvb8 --kv-shadow 0 --prefill-chunk 4096 --prefill-linear qvb8 --drafter "${DRAFTER:-n-gram_with_mtp}" --draft "${DRAFT_K:-8}" \
+    --kv-cache qvb8 --kv-tau-threshold 0.2 --kv-shadow 0 --prefill-chunk 12288 --prefill-linear qvb8 --drafter "${DRAFTER:-n-gram_with_mtp}" --draft "${DRAFT_K:-3}" \
     --vision on --think \
     --max-live "${MAX_LIVE:-4}" --max-queue "${MAX_QUEUE:-32}" --queue-wait "${QUEUE_WAIT:-600}" \
     ${EXPERT_HOST:+--expert-host "$EXPERT_HOST"} ${KV_HOST:+--kv-host} ${STATIC_CTX:+--static-ctx "$STATIC_CTX"} \

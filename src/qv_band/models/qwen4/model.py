@@ -8,7 +8,7 @@ Mechanisms (framework kinds):
   gated residual     layers/gated_residual.py
   sparse attention   layers/sparse_attention.py (indexer: blocks of 4, top 512 blocks = 2048 tokens + unfinished block)
   n-gram embedding   layers/ngram_embedding.py (one packed table, one gather)
-  Gated-DeltaNet     fla chunk / recurrent kernels (decode/gdn_recurrent.py names the recurrent one)
+  Gated-DeltaNet     fla chunk / recurrent kernels
   linears, experts   formats/qvb8 (QVBandLinearV8, QVBandExpertsV8: fused kernel for small token counts)
   weights            run/pack_weights.Weights (checkpoint names; dense bundle or the certified qvb8 restore)
 
@@ -129,6 +129,8 @@ class GDN:
         kdF = HkF * self.Dk
         Dk, Dv = self.Dk, self.Dv
         chans = [(k0 * Dk, k1 * Dk), (kdF + k0 * Dk, kdF + k1 * Dk), (2 * kdF + v0 * Dv, 2 * kdF + v1 * Dv)]
+        self.g_chans, self.g_conv = chans, 2 * kdF + HvF * Dv              # this card's global places (parallel/shares.py)
+        self.g_v, self.g_HvF = (v0, v1), HvF
         if w == 1:
             self.in_qkv, self.in_q = W.linear(a + "in_proj_qkv.weight"), None
         else:                                      # q, k, v rows of this card: three row ranges of in_proj_qkv
@@ -151,6 +153,17 @@ class GDN:
         if self.in_q is None:
             return _lin(self.in_qkv, x)
         return torch.cat([_lin(self.in_q, x), _lin(self.in_k, x), _lin(self.in_v, x)], -1)
+
+    def mark(self, tree):
+        """export: this card's state with its global places (any card count restores it, parallel/shares.py)."""
+        from qv_band.parallel.shares import part
+        return {"conv": part(tree["conv"], 0, self.g_chans, self.g_conv), "rec": part(tree["rec"], 0, [self.g_v], self.g_HvF)}
+
+    def unmark(self, tree):
+        from qv_band.parallel.shares import take
+        if not isinstance(tree.get("conv"), dict):
+            return tree
+        return {"conv": take(tree["conv"], self.g_chans), "rec": take(tree["rec"], [self.g_v])}
 
     def new_state(self, dt, dev):
         return {"conv": torch.zeros(self.conv_dim, self.K - 1, dtype=dt, device=dev),
@@ -261,6 +274,7 @@ class QSA:
         h0, h1 = split_even(HF, w, r)
         g0, g1 = h0 // g, (h1 - 1) // g + 1
         self.H, self.Hk = h1 - h0, g1 - g0
+        self.g_kv = (g0, g1)                                               # this card's global KV heads (parallel/shares.py)
         if self.H % self.Hk or (self.H // self.Hk != g and self.Hk != 1):
             raise ValueError(f"Qwen4 TP: {w} cards do not split {HF} query / {HkF} KV heads into whole groups")
         D = self.D
@@ -277,6 +291,37 @@ class QSA:
         self.scale = self.D ** -0.5
         self.kv_kind = c.get("kv_cache", "bf16")                         # bf16: KVBuf; qvb8: kv/block_qkv.BlockQKV
         self.dt, self.dev = c["dtype"], c["device"]
+
+    def mark(self, tree):
+        """export: the KV per GLOBAL head (qvb8: each head's blocks in the wire format, kv/pages.py; bf16: its rows), so
+        any card count restores it (parallel/shares.py); the indexer state is the same on every card."""
+        from qv_band.parallel.shares import heads
+        kv, g0 = tree["kv"], self.g_kv[0]
+        if "_kvq8" in kv:
+            from qv_band.kv.pages import wire_heads
+            per = [wire_heads(w) for w in kv["blocks"]] if kv["blocks"] else None
+            one = lambda t, i: None if t is None else t[i:i + 1]
+            hs = {g0 + i: {"_kvq8": kv["_kvq8"], "H": 1, "D": kv["D"], "tk": one(kv["tk"], i), "tv": one(kv["tv"], i),
+                           "blocks": [per[0][i], per[1][i]] if per else []} for i in range(kv["H"])}
+        else:
+            one = lambda t, i: None if t is None else t[i:i + 1]
+            hs = {g0 + i: {"_kv16": kv["_kv16"], "k": one(kv["k"], i), "v": one(kv["v"], i)} for i in range(self.Hk)}
+        return {"kv": heads(hs), "ix": tree["ix"]}
+
+    def unmark(self, tree):
+        from qv_band.parallel.shares import take_heads
+        kv = tree["kv"]
+        if "_heads" not in kv:
+            return tree
+        hs = take_heads(kv, *self.g_kv)
+        cat = lambda key: None if hs[0][key] is None else torch.cat([h[key] for h in hs], 0)
+        if "_kvq8" in hs[0]:
+            from qv_band.kv.pages import wire_join
+            blocks = [wire_join([h["blocks"][j] for h in hs]) for j in range(2)] if hs[0]["blocks"] else []
+            kv = {"_kvq8": hs[0]["_kvq8"], "H": len(hs), "D": hs[0]["D"], "tk": cat("tk"), "tv": cat("tv"), "blocks": blocks}
+        else:
+            kv = {"_kv16": hs[0]["_kv16"], "k": cat("k"), "v": cat("v")}
+        return {"kv": kv, "ix": tree["ix"]}
 
     def new_state(self):
         if self.kv_kind == "qvb8":
@@ -315,6 +360,20 @@ class QSA:
                               None if ix.raw is None else ix.raw.clone(), iraw[sl], p0)
             self.ix.extend(st["ix"], iraw[sl], p0, rp)
             kv.append(kk.transpose(0, 1), v[sl].transpose(0, 1))
+            if self.kv_kind == "qvb8" and T > 16:                          # (Volta: the WMMA twin of the kernel)
+                # a prompt chunk on the qvb8 store: attention on the ids (paper II), the selection as a block bitmap; no
+                # dense or gathered copy of the context (backends/cuda/sel_ids_attn)
+                sb = self.ix.select_bits(st["ix"], iqq, pos)
+                if sb is None:
+                    K, V = kv.dense()
+                    o = causal_attention(qq, K, V, self.scale)            # (context <= the indexer budget: all keys)
+                else:
+                    from qv_band.layers.bind import kernels
+                    o = kernels("sparse attention prefill", ["attn.selected_ids"], qq.dtype).selected_ids(
+                        qq, kv, sb[0], sb[1], pos, self.scale, self.ix.ratio)
+                outs.append(o.reshape(T, -1))
+                a += T
+                continue
             sel = self.ix.select(st["ix"], iqq, pos)
             # a prompt chunk: the selection as a mask on tensor cores; a few rows (decode / verify): gather the selection
             if sel is not None and T <= 16:
@@ -367,19 +426,15 @@ class MoE:
 
     def __call__(self, x, active=None):
         """active [N] bool (static slots: padding / idle rows False): those rows use no expert (index -1, weight 0)."""
-        shared = _lin(self.sd, F.silu(_lin(self.sg, x)) * _lin(self.su, x))
+        from qv_band.layers.bind import kernels
+        fk = kernels("MoE router", ["moe.route_topk", "moe.silu_mul", "moe.shared_add"], x.dtype)
+        shared = _lin(self.sd, fk.silu_mul(_lin(self.sg, x), _lin(self.su, x)))
         logits = F.linear(x, self.router)
-        prob = torch.softmax(logits, dim=-1, dtype=torch.float)
-        w, idx = torch.topk(prob, self.topk, dim=-1)
-        w = (w / w.sum(-1, keepdim=True)).to(logits.dtype)
-        # expert -1 = a skipped pair (both expert paths pass over it): experts of other cards, idle / padding rows
-        keep = (idx >= self.e0) & (idx < self.e1)
-        if active is not None:
-            keep = keep & active.view(-1, 1)
-        idx = torch.where(keep, idx - self.e0, -1)
-        w = torch.where(keep, w, torch.zeros_like(w))
-        y = self.experts(x, idx, w).to(x.dtype)
-        return _reduce(self.tp, y + torch.sigmoid(_lin(self.sgate, x)) * shared)
+        # softmax, top-k, renormalise; expert -1 = a skipped pair (both expert paths pass over it): experts of other
+        # cards, idle / padding rows. One kernel (backends: moe.route_topk)
+        w, idx = fk.route_topk(logits, self.topk, self.e0, self.e1, active)
+        y = self.experts(x, idx, w)
+        return _reduce(self.tp, fk.shared_add(y, _lin(self.sgate, x), shared))     # y + sigmoid(gate) * shared
 
 
 class Layer:
@@ -440,10 +495,9 @@ class Qwen4Model(StaticMixin):
         # Gated-DeltaNet prefill kernels of this hardware (fla's chunk kernels spill and reserve ~4 GB on sm70): the same
         # installer the hybrid HF models use (backends/base.py NAMED "hybrid.gdn_prefill")
         import types
-        from qv_band.kv import fused_attn
         from qv_band.layers.bind import kernels
         with qdev.device_ctx(device):
-            fused_attn.load_kernels([device])
+            qdev.HW.load_kernels([device])
             kernels("hybrid layers", ["hybrid.gdn_prefill"], dtype).gdn_prefill(
                 types.SimpleNamespace(linear_key_head_dim=c["lin_k_dim"], linear_value_head_dim=c["lin_v_dim"]), dtype)
         W = Weights(pack, device, dtype, later=True)
@@ -525,9 +579,28 @@ class Qwen4Model(StaticMixin):
             # tok/s at 2048 rows. Set on the backend of THIS layer's card (the one its experts plan will open).
             from qv_band.backends import open as _open_backend
             _open_backend(L.dev).moe_loop_rows = 4096
-            L.moe.experts = QVBandExpertsV8.from_packfiles({e - e0: f["gate_up_proj"][e] for e in range(e0, e1)},
-                                                           {e - e0: f["down_proj"][e] for e in range(e0, e1)},
-                                                           num_experts=e1 - e0, device=L.dev, first_expert=e0)
+            # The expert stack's own file extension picks the reader (the same idea as
+            # run_inference's mixed-pack path): a .qvbq stack is NVFP4 (QVBQExperts,
+            # in-kernel E2M1 decode), a .qvband stack is qvb8 (QVBandExpertsV8). qwen4's
+            # MoE hands the experts card-local ids (idx - e0), which QVBQExperts matches
+            # only when it holds expert 0 of the whole model, so NVFP4 experts run
+            # single-card (every expert resident on one card).
+            _gu0 = f["gate_up_proj"].get(e0) or next(iter(f["gate_up_proj"].values()))
+            if os.path.splitext(_gu0)[1].lstrip(".") == "qvbq":
+                from qv_band.formats.qvbq import QVBQExperts
+                if e0 != 0 or e1 != c["n_experts"]:
+                    raise NotImplementedError(
+                        f"qwen4: NVFP4 (qvbq) experts are wired for single-card use only "
+                        f"(this card would hold experts [{e0}, {e1}) of {c['n_experts']}); "
+                        f"run without expert parallel, or repack the experts as qvb8")
+                L.moe.experts = QVBQExperts.from_packfiles(
+                    f["gate_up_proj"], f["down_proj"], num_experts=c["n_experts"],
+                    act_fn=None, device=L.dev, experts=None, dtype=dtype)
+            else:
+                L.moe.experts = QVBandExpertsV8.from_packfiles(
+                    {e - e0: f["gate_up_proj"][e] for e in range(e0, e1)},
+                    {e - e0: f["down_proj"][e] for e in range(e0, e1)},
+                    num_experts=e1 - e0, device=L.dev, first_expert=e0)
         ek = LM + "embed_tokens.weight"
         if self.only:
             self.embed = None
@@ -585,11 +658,7 @@ class Qwen4Model(StaticMixin):
         if isinstance(v, KVBuf):
             return {"_kv16": v.n, "k": None if v.k is None else v.k[:, : v.n], "v": None if v.v is None else v.v[:, : v.n]}
         if isinstance(v, BlockQKV):
-            lc, nc = v.lc, v.nc
-            return {"_kvq8": nc, "H": v.H, "D": v.D, "tk": v.tk, "tv": v.tv,
-                    "ids": None if v.ids is None else [x[:, :, :lc] for x in v.ids],
-                    "mn": None if v.mn is None else [x[:, :nc] for x in v.mn],
-                    "st": None if v.st is None else [x[:, :nc] for x in v.st]}
+            return {"_kvq8": v.nc, "H": v.H, "D": v.D, "tk": v.tk, "tv": v.tv, "blocks": v.export_closed()}
         if isinstance(v, IndexState):
             return {"_ix": 1, "blocks": v.blocks, "raw": v.raw}
         if isinstance(v, PLEState):
@@ -605,13 +674,7 @@ class Qwen4Model(StaticMixin):
                 return KVBuf(t(v["k"]), t(v["v"]), v["_kv16"])
             if "_kvq8" in v:
                 b = BlockQKV(v["H"], v["D"], self.dt, dev)
-                b.nc = v["_kvq8"]
-                if v["ids"] is not None:
-                    b._grow(max(1, b.nc))
-                    for j in range(2):
-                        b.ids[j][:, :, : b.lc].copy_(v["ids"][j])
-                        b.mn[j][:, : b.nc].copy_(v["mn"][j])
-                        b.st[j][:, : b.nc].copy_(v["st"][j])
+                b.import_closed([{k: t(x) for k, x in w.items()} for w in v["blocks"]])
                 b.tk, b.tv = t(v["tk"]), t(v["tv"])
                 return b
             if "_ix" in v:
@@ -625,7 +688,11 @@ class Qwen4Model(StaticMixin):
         if self.stages:
             raise RuntimeError("--prefix-store shared with layers on another machine: not supported (the stage's part "
                                "of a prefix stays there); use the default prefix store")
-        return {k: self._to_tree(v) for k, v in st.items() if k not in ("h", "fed")}     # (the last forward's rows)
+        def one(k, v):
+            t = self._to_tree(v)
+            mx = getattr(self.L.get(k), "mixer", None) if isinstance(k, int) else None
+            return mx.mark(t) if hasattr(mx, "mark") else t
+        return {k: one(k, v) for k, v in st.items() if k not in ("h", "fed")}     # (the last forward's rows)
 
     def import_state(self, tree, device=None):
         """The pool's tree -> a live state on this process's cards (each layer's part on its own card)."""
@@ -635,7 +702,10 @@ class Qwen4Model(StaticMixin):
             if isinstance(k, tuple) and k[0] == "ple":
                 return self.L[k[1]].dev
             return self.device
-        st = {k: self._from_tree(v, dev_of(k)) for k, v in tree.items()}
+        def one(k, v):
+            mx = getattr(self.L.get(k), "mixer", None) if isinstance(k, int) else None
+            return self._from_tree(mx.unmark(v) if hasattr(mx, "unmark") else v, dev_of(k))
+        st = {k: one(k, v) for k, v in tree.items()}
         st.setdefault("h", None)
         return st
 

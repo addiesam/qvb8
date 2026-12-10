@@ -61,7 +61,7 @@ from ai_engine.generation.gen_core import add_generation_args, params_from_args
 from ai_engine.generation.gen_core import run_generate  # noqa: F401  (llm_server_stream reads it here)
 from ai_engine.runtime.memlimit import vram_abort_check  # noqa: F401
 from ai_engine.servers.llm_runtime import (  # noqa: F401  (llm_server_stream and the tests read them here)
-    Limits, MODEL_ID, Overloaded, STATE, _batch_paused, _maybe_empty_cache, _next_req_id, _set_scheduler, _ts,
+    Limits, MODEL_ID, Overloaded, STATE, _batch_paused, _maybe_empty_cache, _next_req_id, _ts,
     BatchScheduler, _PendingRequest, _enter_home)
 from ai_engine.servers.llm_model import (  # noqa: F401
     _ClientGone, _chat_format, _denormalise_tool_calls, _model_family, _stages, _stop_list, _strip_think, _timings_str, _truncate_at_stop, build_prompt, generate, load, parse_tool_calls, warm_up,
@@ -490,19 +490,13 @@ def main():
     ap.add_argument("--greedy", action="store_true",
                     help="plain greedy/deterministic decoding (== "
                          "--temperature 0).")
-    ap.add_argument("--vision", choices=("on", "off"), default=os.environ.get("LLM_VISION", "on").lower(),
+    ap.add_argument("--vision", choices=("on", "off"), default="on",
                     help="image input (image_url chat content). on (default): the vision tower is built lazily on "
                          "the first image request, so a text-only workload pays no memory for it; off: such "
-                         "requests are refused with 400 and nothing vision-related is ever loaded. (Env: LLM_VISION.)")
+                         "requests are refused with 400 and nothing vision-related is ever loaded.")
     ap.add_argument("--vision-tower", choices=("gpu", "host", "cpu"), default=None,
                     help="where the vision tower waits between image requests: gpu (default) or pinned host RAM, moved to "
                          "the card only while it encodes a picture (a full 16 GB card: 27B on one V100). (Env: LLM_VISION_TOWER.)")
-    ap.add_argument("--no-scheduler", dest="scheduler", action="store_false",
-                    default=True,
-                    help="do not start the continuous-batching scheduler; "
-                         "serve requests one at a time behind a lock (slower "
-                         "with several users). Works on every machine; decided "
-                         "once at start-up. (Env: QV_NO_SCHEDULER=1.)")
     ap.add_argument("--max-live", type=int, default=0, metavar="N",
                     help="admission: at most N requests in the live batch (0 = no limit); the others wait in order")
     ap.add_argument("--max-live-tokens", type=int, default=0, metavar="T",
@@ -527,7 +521,6 @@ def main():
     warm_sizes = [int(x) for x in args.warm_up.split(",") if x.strip()]
     STATE["limits"] = Limits(max(0, args.max_live), max(0, args.max_live_tokens), max(0, args.max_queue),
                              max(0.0, args.queue_wait), max(0, args.clip_max_new_tokens))
-    _set_scheduler(args.scheduler)
 
     args.temperature, args.top_k, args.top_p = resolve_sampling(
         args.think, args.greedy, args.temperature, args.top_k, args.top_p)

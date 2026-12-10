@@ -52,31 +52,36 @@ __device__ __forceinline__ void load_tile(half* dst, const T* ids, long s_n, int
     }
 }
 
-// The static store's closed blocks (engine/static_decode.StaticQKV): ids of a QBLK-key block are 8 bits (a byte each) or 6 bits
-// (4 ids in 3 bytes, LSB first: kv/codec.py) inside the block's QBLK * D byte slot. `blk` = the slot's first byte, rows
-// from `start` (a tile lies inside one block). bits = 6 | 8.
+// The static store's closed blocks (engine/static_decode.StaticQKV, kv/pages.py): the ids of one (block, head) are ONE
+// LSB-first stream of `bits` (6..16) bits per element over the pages listed in pg[0..15] (each 1 << pb_shift bytes of
+// `pool`); element e = row * D + channel at bit e * bits, so at most 3 bytes.
+__device__ __forceinline__ unsigned pg_byte(const uint8_t* __restrict__ pool, const int* __restrict__ pg, int pb_shift, long b) {
+    return pool[((long)pg[b >> pb_shift] << pb_shift) + (b & ((1L << pb_shift) - 1))];
+}
+
+__device__ __forceinline__ float pg_id(const uint8_t* __restrict__ pool, const int* __restrict__ pg, int pb_shift, int bits, long e) {
+    const long bit = e * bits, by = bit >> 3, end = (long)bits << pb_shift;
+    unsigned w = pg_byte(pool, pg, pb_shift, by);
+    if (by + 1 < end) w |= pg_byte(pool, pg, pb_shift, by + 1) << 8;
+    if (by + 2 < end) w |= pg_byte(pool, pg, pb_shift, by + 2) << 16;
+    return (float)((w >> (bit & 7)) & ((1u << bits) - 1));
+}
+
 template <int D>
-__device__ __forceinline__ void load_tile_bw(half* dst, const uint8_t* blk, int bits, int row0, int nlen,
-                                             const float* mid, const float* step) {
+__device__ __forceinline__ void load_tile_pg(half* dst, const uint8_t* pool, const int* pg, int pb_shift, int bits, int row0,
+                                             int nlen, const float* mid, const float* step) {
     constexpr int LDK = Smem<D>::LDK;
     for (int idx = threadIdx.x; idx < BN * D / 4; idx += NT) {
         int n = idx / (D / 4), c4 = (idx % (D / 4)) * 4;
         half2* out = reinterpret_cast<half2*>(dst + n * LDK + c4);
         if (n < nlen) {
             long e = (long)(row0 + n) * D + c4;                            // element index inside the block
-            float a0, a1, a2, a3;
-            if (bits == 8) {
-                uchar4 v = *reinterpret_cast<const uchar4*>(blk + e);
-                a0 = v.x; a1 = v.y; a2 = v.z; a3 = v.w;
-            } else {
-                const uint8_t* g = blk + (e >> 2) * 3;                     // e is a multiple of 4: 3 bytes
-                unsigned w = (unsigned)g[0] | ((unsigned)g[1] << 8) | ((unsigned)g[2] << 16);
-                a0 = w & 63; a1 = (w >> 6) & 63; a2 = (w >> 12) & 63; a3 = (w >> 18) & 63;
-            }
+            float a0 = pg_id(pool, pg, pb_shift, bits, e), a1 = pg_id(pool, pg, pb_shift, bits, e + 1);
+            float a2 = pg_id(pool, pg, pb_shift, bits, e + 2), a3 = pg_id(pool, pg, pb_shift, bits, e + 3);
             float4 md = *reinterpret_cast<const float4*>(mid + c4);
             float4 sp = *reinterpret_cast<const float4*>(step + c4);
-            out[0] = __floats2half2_rn(md.x + sp.x * a0, md.y + sp.y * a1);
-            out[1] = __floats2half2_rn(md.z + sp.z * a2, md.w + sp.w * a3);
+            out[0] = __floats2half2_rn(__fadd_rn(md.x, __fmul_rn(a0, sp.x)), __fadd_rn(md.y, __fmul_rn(a1, sp.y)));   // = kv/codec decode (no FMA)
+            out[1] = __floats2half2_rn(__fadd_rn(md.z, __fmul_rn(a2, sp.z)), __fadd_rn(md.w, __fmul_rn(a3, sp.w)));
         } else {
             out[0] = out[1] = __floats2half2_rn(0.f, 0.f);
         }
@@ -444,7 +449,7 @@ __device__ __forceinline__ void tile_body(const half* Qs, half* KVs, float* Ss, 
 template <int D>
 __global__ void __launch_bounds__(NT) qvattn_static(
     const half* __restrict__ Q, long sq_s, long sq_h, long sq_t,
-    const uint8_t* __restrict__ KI, const uint8_t* __restrict__ VI, long si_s, long si_h,
+    const uint8_t* __restrict__ POOL, const int* __restrict__ KPG, const int* __restrict__ VPG, int pb_shift,
     const float* __restrict__ KMIN, const float* __restrict__ KSTEP,
     const float* __restrict__ VMIN, const float* __restrict__ VSTEP, long p_s,
     const uint8_t* __restrict__ KBW, const uint8_t* __restrict__ VBW, long bw_s,
@@ -484,10 +489,8 @@ __global__ void __launch_bounds__(NT) qvattn_static(
     for (int f = 0; f < NFC; ++f) wmma::fill_fragment(acc[f], 0.f);
     __syncthreads();
 
-    if (sp < NSP) {                                            // closed blocks: 8-bit ids, every key below lc visible
+    if (sp < NSP) {                                            // closed blocks: paged ids, every key below lc visible
         const int lc = (int)LC[slot];
-        const uint8_t* ki = KI + slot * si_s + h * si_h;
-        const uint8_t* vi = VI + slot * si_s + h * si_h;
         const int a = sp * tps * BN, b = min(a + tps * BN, lc);
         for (int start = a; start < b; start += BN) {
             const int nlen = min(BN, b - start);
@@ -495,14 +498,14 @@ __global__ void __launch_bounds__(NT) qvattn_static(
             const int blkn = start / QBLK;
             const long bwi = slot * bw_s + (long)blkn * NHKV + h;
             const int kbits = KBW[bwi], vbits = VBW[bwi];
-            const uint8_t* kblk = ki + (long)blkn * QBLK * D;
-            const uint8_t* vblk = vi + (long)blkn * QBLK * D;
+            const int* kpg = KPG + bwi * 16;                       // (page table [S, nb, Hkv, 16]: the bits' index * 16)
+            const int* vpg = VPG + bwi * 16;
             const int r0 = start - blkn * QBLK;
-            load_tile_bw<D>(KVs, kblk, kbits, r0, nlen, KMIN + pb, KSTEP + pb);
+            load_tile_pg<D>(KVs, POOL, kpg, pb_shift, kbits, r0, nlen, KMIN + pb, KSTEP + pb);
             __syncthreads();
             tile_body<D>(Qs, KVs, Ss, Ps, scr, m_s, l_s, a_s, acc, scale,
                          [&](int r, int n) { return row0 + r < n_rows && n < nlen; },
-                         [&]() { load_tile_bw<D>(KVs, vblk, vbits, r0, nlen, VMIN + pb, VSTEP + pb); });
+                         [&]() { load_tile_pg<D>(KVs, POOL, vpg, pb_shift, vbits, r0, nlen, VMIN + pb, VSTEP + pb); });
         }
     } else {                                                   // the dense tail: causal per query
         const int last = min(row0 + BM, n_rows) - 1 - row0;
@@ -535,6 +538,142 @@ __global__ void __launch_bounds__(NT) qvattn_static(
     }
 }
 
+// S4 on Volta (backends/cuda/sel_ids_attn.py): one stripe of keys J0 .. J0+NS, decoded ONCE from the qvb8 ids into
+// K / V [NS, Hk, D] fp16, for one kv head x BM query rows (row = t*G + g). Query t sees key j iff j < nbq[t]*R and bit
+// (j - 32*(j/32))/R of bits[t, j/32] is set (the indexer's chosen blocks), or nbq[t]*R <= j <= pos[t] (its own
+// unfinished block). A 32-key tile no row chose is skipped (one byte per row). The online-softmax state (acc [T, Hq, D],
+// m / l [T, Hq] fp32) is read at the start and written at the end: stripes carry it; the caller divides acc by l.
+template <int D>
+__global__ void __launch_bounds__(NT) qvattn_sel_stripe(
+    const half* __restrict__ Q, long sq_t, long sq_h, const half* __restrict__ K, const half* __restrict__ V, long sk_j,
+    long sk_h, const uint8_t* __restrict__ BITS, int W, const long* __restrict__ NBQ, const long* __restrict__ POS,
+    float* __restrict__ ACC, float* __restrict__ MM, float* __restrict__ LL, int T, int G, int NHKV, int J0, int NS,
+    int R, float scale) {
+    using S = Smem<D>;
+    constexpr int NFC = D / 16 / 2;
+    extern __shared__ __align__(128) unsigned char sm[];
+    __shared__ int s_pos[BM], s_nbr[BM], s_byte[BM], s_jend;
+    half* Qs = reinterpret_cast<half*>(sm + S::q);
+    half* KVs = reinterpret_cast<half*>(sm + S::kv);
+    float* Ss = reinterpret_cast<float*>(sm + S::s);
+    half* Ps = reinterpret_cast<half*>(sm + S::p);
+    const int tid = threadIdx.x, warp = tid / 32, fr = warp / 2, fc0 = (warp % 2) * NFC;
+    float* scr = reinterpret_cast<float*>(sm + S::scr) + warp * 256;
+    float* m_s = reinterpret_cast<float*>(sm + S::st);
+    float* l_s = m_s + BM;
+    float* a_s = l_s + BM;
+    const int h = blockIdx.x, row0 = blockIdx.y * BM, n_rows = T * G, Hq = NHKV * G;
+    auto sidx = [&](int row) { return (long)(row / G) * Hq + h * G + row % G; };   // state index of a row
+
+    for (int idx = tid; idx < BM * D; idx += NT) {
+        int r = idx / D, c = idx % D, row = row0 + r;
+        half v = __float2half(0.f);
+        if (row < n_rows) v = Q[(long)(row / G) * sq_t + (long)(h * G + row % G) * sq_h + c];
+        Qs[r * S::LDQ + c] = v;
+    }
+    if (tid == 0) s_jend = J0;
+    __syncthreads();
+    if (tid < BM) {
+        int row = row0 + tid;
+        bool ok = row < n_rows;
+        s_pos[tid] = ok ? (int)POS[row / G] : -1;
+        s_nbr[tid] = ok ? (int)NBQ[row / G] * R : 0;
+        m_s[tid] = ok ? MM[sidx(row)] : -INFINITY;
+        l_s[tid] = ok ? LL[sidx(row)] : 0.f;
+        if (ok) atomicMax(&s_jend, min(J0 + NS, s_pos[tid] + 1));
+    }
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[NFC];
+#pragma unroll
+    for (int f = 0; f < NFC; ++f) {                            // the carried accumulator
+        for (int e = threadIdx.x % 32; e < 256; e += 32) {
+            int row = row0 + fr * 16 + e / 16;
+            scr[e] = row < n_rows ? ACC[sidx(row) * D + (fc0 + f) * 16 + e % 16] : 0.f;
+        }
+        __syncwarp();
+        wmma::load_matrix_sync(acc[f], scr, 16, wmma::mem_row_major);
+        __syncwarp();
+    }
+    __syncthreads();
+    const int jend = s_jend;
+    for (int j0 = J0; j0 < jend; j0 += BN) {
+        bool want = false;
+        if (tid < BM) {
+            int row = row0 + tid, b = 0;
+            if (row < n_rows) {
+                if (j0 < s_nbr[tid]) b = BITS[(long)(row / G) * W + j0 / BN];
+                want = b != 0 || (j0 + BN > s_nbr[tid] && j0 <= s_pos[tid]);
+            }
+            s_byte[tid] = b;
+        }
+        if (!__syncthreads_or(want)) continue;                 // no row chose a key of this tile
+        const int nlen = min(BN, J0 + NS - j0);
+        auto load = [&](const half* src) {
+            for (int idx = threadIdx.x; idx < BN * D / 8; idx += NT) {
+                int n = idx / (D / 8), c8 = (idx % (D / 8)) * 8;
+                float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (n < nlen) v = *reinterpret_cast<const float4*>(src + (long)(j0 - J0 + n) * sk_j + (long)h * sk_h + c8);
+                *reinterpret_cast<float4*>(KVs + n * S::LDK + c8) = v;
+            }
+        };
+        load(K);
+        __syncthreads();
+        tile_body<D>(Qs, KVs, Ss, Ps, scr, m_s, l_s, a_s, acc, scale,
+                     [&](int r, int n) {
+                         if (row0 + r >= n_rows || n >= nlen) return false;
+                         int j = j0 + n;
+                         return j < s_nbr[r] ? ((s_byte[r] >> (n / R)) & 1) != 0 : j <= s_pos[r];
+                     },
+                     [&]() { load(V); });
+    }
+#pragma unroll
+    for (int f = 0; f < NFC; ++f) {
+        wmma::store_matrix_sync(scr, acc[f], 16, wmma::mem_row_major);
+        __syncwarp();
+        for (int e = threadIdx.x % 32; e < 256; e += 32) {
+            int row = row0 + fr * 16 + e / 16;
+            if (row < n_rows) ACC[sidx(row) * D + (fc0 + f) * 16 + e % 16] = scr[e];
+        }
+        __syncwarp();
+    }
+    __syncthreads();
+    if (tid < BM && row0 + tid < n_rows) {
+        MM[sidx(row0 + tid)] = m_s[tid];
+        LL[sidx(row0 + tid)] = l_s[tid];
+    }
+}
+
+// q (T, Hq, D) fp16 (D contiguous); k / v (NS, Hk, D) fp16 contiguous (one decoded stripe); bits (T, W) uint8;
+// nbq / pos (T) int64; acc (T, Hq, D), m / l (T, Hq) fp32 contiguous, carried across stripes
+void sel_stripe(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bits, torch::Tensor nbq, torch::Tensor pos,
+                torch::Tensor acc, torch::Tensor m, torch::Tensor l, int64_t j0, int64_t ratio, double scale) {
+    const c10::cuda::OptionalCUDAGuard _g(device_of(q));
+    TORCH_CHECK(q.scalar_type() == at::kHalf && q.stride(2) == 1, "q fp16, D contiguous");
+    TORCH_CHECK(k.scalar_type() == at::kHalf && v.scalar_type() == at::kHalf && k.sizes() == v.sizes() && k.strides() == v.strides()
+                && k.stride(2) == 1 && k.stride(0) % 8 == 0 && k.stride(1) % 8 == 0
+                && reinterpret_cast<uintptr_t>(k.data_ptr()) % 16 == 0 && reinterpret_cast<uintptr_t>(v.data_ptr()) % 16 == 0,
+                "k / v (NS, Hk, D) fp16, D contiguous, 16-byte rows");
+    TORCH_CHECK(bits.scalar_type() == at::kByte && bits.is_contiguous(), "bits (T, W) uint8");
+    TORCH_CHECK(nbq.scalar_type() == at::kLong && pos.scalar_type() == at::kLong, "nbq / pos int64");
+    TORCH_CHECK(acc.is_contiguous() && m.is_contiguous() && l.is_contiguous(), "state");
+    TORCH_CHECK(32 % ratio == 0 && 32 / ratio <= 8, "one bitmap byte = one 32-key tile");
+    const int T = q.size(0), Hq = q.size(1), d = q.size(2), Hk = k.size(1), G = Hq / Hk, NS = k.size(0);
+    auto st = c10::cuda::getCurrentCUDAStream();
+    dim3 grid(Hk, (T * G + BM - 1) / BM);
+    auto go = [&](auto kern, size_t smem) {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+        kern<<<grid, NT, smem, st>>>(
+            reinterpret_cast<const half*>(q.data_ptr<at::Half>()), q.stride(0), q.stride(1),
+            reinterpret_cast<const half*>(k.data_ptr<at::Half>()), reinterpret_cast<const half*>(v.data_ptr<at::Half>()),
+            k.stride(0), k.stride(1), bits.data_ptr<uint8_t>(), (int)bits.size(1), nbq.data_ptr<int64_t>(),
+            pos.data_ptr<int64_t>(), acc.data_ptr<float>(), m.data_ptr<float>(), l.data_ptr<float>(), T, G, Hk, (int)j0,
+            NS, (int)ratio, (float)scale);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    };
+    if (d == 256) go(qvattn_sel_stripe<256>, Smem<256>::bytes);
+    else if (d == 128) go(qvattn_sel_stripe<128>, Smem<128>::bytes);
+    else TORCH_CHECK(false, "head_dim must be 128 or 256");
+}
+
 // the splits of one (slot, kv head, row) -> out (S, Hq, T, D) fp32 normalised, lse (S, Hq, T)
 __global__ void qvstatic_combine(const float* __restrict__ O, const float* __restrict__ M, const float* __restrict__ L,
                                  float* __restrict__ OUT, float* __restrict__ LSE, int NSP1, int NHKV, int n_rows,
@@ -560,11 +699,13 @@ __global__ void qvstatic_combine(const float* __restrict__ O, const float* __res
 }
 
 template <int D>
-static void launch_static(torch::Tensor q, torch::Tensor ki, torch::Tensor vi, torch::Tensor kmin,
+static void launch_static(torch::Tensor q, torch::Tensor pool, torch::Tensor kpg, torch::Tensor vpg, torch::Tensor kmin,
                           torch::Tensor kstep, torch::Tensor vmin, torch::Tensor vstep, torch::Tensor kbw, torch::Tensor vbw,
                           torch::Tensor tk, torch::Tensor tv, torch::Tensor lc, torch::Tensor vis, torch::Tensor o, torch::Tensor m,
                           torch::Tensor l, torch::Tensor out, torch::Tensor lse, int tps, int qblk, double scale) {
-    const int S = q.size(0), Hq = q.size(1), T = q.size(2), nhkv = ki.size(1), G = Hq / nhkv, n_rows = T * G;
+    const int S = q.size(0), Hq = q.size(1), T = q.size(2), nhkv = kmin.size(2), G = Hq / nhkv, n_rows = T * G;
+    int pb_shift = 0;
+    while ((1L << pb_shift) < pool.size(1)) ++pb_shift;
     const int nsp1 = o.size(1);
     const size_t smem = Smem<D>::bytes;
     static bool attr[64] = {};
@@ -577,7 +718,7 @@ static void launch_static(torch::Tensor q, torch::Tensor ki, torch::Tensor vi, t
     dim3 grid(S * nhkv, nsp1, (n_rows + BM - 1) / BM);
     qvattn_static<D><<<grid, NT, smem, st>>>(
         reinterpret_cast<const half*>(q.data_ptr<at::Half>()), q.stride(0), q.stride(1), q.stride(2),
-        ki.data_ptr<uint8_t>(), vi.data_ptr<uint8_t>(), ki.stride(0), ki.stride(1),
+        pool.data_ptr<uint8_t>(), kpg.data_ptr<int>(), vpg.data_ptr<int>(), pb_shift,
         kmin.data_ptr<float>(), kstep.data_ptr<float>(), vmin.data_ptr<float>(), vstep.data_ptr<float>(), kmin.stride(0),
         kbw.data_ptr<uint8_t>(), vbw.data_ptr<uint8_t>(), kbw.stride(0),
         reinterpret_cast<const half*>(tk.data_ptr<at::Half>()), reinterpret_cast<const half*>(tv.data_ptr<at::Half>()),
@@ -592,14 +733,16 @@ static void launch_static(torch::Tensor q, torch::Tensor ki, torch::Tensor vi, t
 
 // q (S, Hq, T, D) fp16 (D contiguous); o (S, NSP+1, Hkv, T*G, D), m / l (S, NSP+1, Hkv, T*G) fp32 scratch;
 // out (S, Hq, T, D) fp32, lse (S, Hq, T) fp32 contiguous
-void fwd_static(torch::Tensor q, torch::Tensor ki, torch::Tensor vi, torch::Tensor kmin, torch::Tensor kstep,
+void fwd_static(torch::Tensor q, torch::Tensor pool, torch::Tensor kpg, torch::Tensor vpg, torch::Tensor kmin, torch::Tensor kstep,
                 torch::Tensor vmin, torch::Tensor vstep, torch::Tensor kbw, torch::Tensor vbw, torch::Tensor tk,
                 torch::Tensor tv, torch::Tensor lc, torch::Tensor vis, torch::Tensor o, torch::Tensor m, torch::Tensor l, torch::Tensor out,
                 torch::Tensor lse, int64_t tps, int64_t qblk, double scale) {
     const c10::cuda::OptionalCUDAGuard _g(device_of(q));
     TORCH_CHECK(q.scalar_type() == at::kHalf && q.stride(3) == 1, "q must be fp16, contiguous in D");
-    TORCH_CHECK(ki.scalar_type() == at::kByte && ki.stride(3) == 1 && ki.stride(2) == ki.size(3)
-                && ki.strides() == vi.strides(), "ids (S, Hkv, cap, D)");
+    TORCH_CHECK(pool.scalar_type() == at::kByte && pool.is_contiguous() && (pool.size(1) & (pool.size(1) - 1)) == 0,
+                "page pool (NP, PB) uint8, PB a power of two (kv/pages.py)");
+    TORCH_CHECK(kpg.scalar_type() == at::kInt && vpg.scalar_type() == at::kInt && kpg.is_contiguous() && vpg.is_contiguous()
+                && kpg.size(3) == 16, "page tables (S, nb, Hkv, 16) int32");
     TORCH_CHECK(kmin.stride(3) == 1 && kmin.stride(2) == kmin.size(3) && kmin.stride(1) == kmin.size(2) * kmin.size(3)
                 && kmin.strides() == kstep.strides() && kmin.strides() == vmin.strides()
                 && kmin.strides() == vstep.strides(), "params (S, nb, Hkv, D)");
@@ -610,8 +753,8 @@ void fwd_static(torch::Tensor q, torch::Tensor ki, torch::Tensor vi, torch::Tens
     TORCH_CHECK(o.is_contiguous() && m.is_contiguous() && l.is_contiguous() && out.is_contiguous()
                 && lse.is_contiguous(), "outputs");
     const int d = q.size(3);
-    if (d == 256) launch_static<256>(q, ki, vi, kmin, kstep, vmin, vstep, kbw, vbw, tk, tv, lc, vis, o, m, l, out, lse, tps, qblk, scale);
-    else if (d == 128) launch_static<128>(q, ki, vi, kmin, kstep, vmin, vstep, kbw, vbw, tk, tv, lc, vis, o, m, l, out, lse, tps, qblk, scale);
+    if (d == 256) launch_static<256>(q, pool, kpg, vpg, kmin, kstep, vmin, vstep, kbw, vbw, tk, tv, lc, vis, o, m, l, out, lse, tps, qblk, scale);
+    else if (d == 128) launch_static<128>(q, pool, kpg, vpg, kmin, kstep, vmin, vstep, kbw, vbw, tk, tv, lc, vis, o, m, l, out, lse, tps, qblk, scale);
     else TORCH_CHECK(false, "head_dim must be 128 or 256");
 }
 
@@ -921,6 +1064,7 @@ void gdn_o(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor h, t
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     mod.def("fwd", &fwd);
     mod.def("fwd_static", &fwd_static);
+    mod.def("sel_stripe", &sel_stripe);
     mod.def("gdn_h", &gdn_h);
     mod.def("gdn_o", &gdn_o);
 }

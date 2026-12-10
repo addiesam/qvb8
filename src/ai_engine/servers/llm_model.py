@@ -16,11 +16,11 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from ai_engine.runtime.memlimit import rss_gb
-from qv_band.decode.spec_decode import decode_text
+from qv_band.api import decode_text
 from ai_engine.generation.gen_core import GenParams, build_drafter, run_generate
 from ai_engine.generation.loader import load_qvb8_llm
 from ai_engine.servers import llm_runtime as _rt
-from ai_engine.servers.llm_runtime import (STATE, BatchScheduler, _REST_TRIM, _enter_home, _maybe_empty_cache,
+from ai_engine.servers.llm_runtime import (STATE, BatchScheduler, _enter_home, _maybe_empty_cache,
                                           _rest_trim, _ts)
 
 def load(model_dir: str, think: bool, params: "GenParams"):
@@ -55,7 +55,7 @@ def load(model_dir: str, think: bool, params: "GenParams"):
         # loose keys kept for /health JSON + backward-compatible reads
         ctx_size=params.ctx_size, max_memory_gb=params.max_memory_gb,
         kv_cache=params.kv_cache, kv_tau=params.effective_kv_tau,
-        int8_kv=params.int8_kv, **shadow,
+        **shadow,
         temperature=params.temperature, top_k=params.top_k, top_p=params.top_p)
 
     # Continuous-batching scheduler (real multi-request parallel serving)
@@ -69,18 +69,15 @@ def load(model_dir: str, think: bool, params: "GenParams"):
     # (build_drafter called again on demand), not the single shared
     # drafter_obj every other path reuses.
     STATE["scheduler"] = None
-    # Pipeline placement over N cards (QV_PIPELINE, --pipeline) is served by the scheduler too: every per-slot cache
-    # tensor lives on its layer's card (BandedKVLayer._adopt_device / add_slot) and drafter taps are gathered on the
-    # main card (unified_scheduler.md section 4).
-    _pipeline = bool(os.environ.get("QV_PIPELINE", "").strip())      # N-card placement: served by the scheduler too
     if getattr(bundle.model, "_qv_batch_target", False):
         # engine/target_engine runs the model whole on one card (its prefixes do use the machine pool):
         # N-card placement and remote stages are BandedKVCache features.
         for _env, _flag in (("QV_PIPELINE", "--pipeline"), ("QV_STAGES", "--pipeline HOST:PORT")):
             if os.environ.get(_env, "").strip():
                 raise SystemExit(f"{_flag}: not supported for a model adapter target ({type(bundle.model).__name__})")
-    if params.qvb8_resident and not _rt._SCHEDULER_OFF:
+    if params.qvb8_resident:
         from qv_band.api import ckpt_every_for
+        from qv_band.api import kv_format_tag as _kv_format
         try:
             ckpt_every_for(int(params.prefill_chunk))
         except ValueError as e:
@@ -105,15 +102,16 @@ def load(model_dir: str, think: bool, params: "GenParams"):
     if os.environ.get("QV_PREFIX_STORE") == "shared":
         # One pool per machine for every server with the SAME configuration (decode/shared_prefix.py): its name comes
         # from everything that decides a saved slot's bytes.
-        if not (params.qvb8_resident and not _rt._SCHEDULER_OFF):
-            raise SystemExit("--prefix-store shared needs the scheduler (--kv-cache qvb8, no --no-scheduler)")
+        if not params.qvb8_resident:
+            raise SystemExit("--prefix-store shared needs the scheduler (--kv-cache qvb8)")
         # A split model (remote stages): this pool holds the layers that run HERE, each stage worker keeps its layers in
         # its own machine's pool (start it with --prefix-store shared too). The pool's fingerprint and the transfer
         # signature carry the split, so a whole-model server never meets these partial entries.
         # ... and the tensor-parallel processes (engine/proc_tp): an entry then holds one share per rank, never readable by a
         # server with another rank count
         _split = (os.environ.get("QV_STAGES", "").strip(), os.environ.get("QV_LAYERS_HERE", "").strip(),
-                  *((f"tp{os.environ['WORLD_SIZE']}",) if int(os.environ.get("WORLD_SIZE", "1")) > 1 else ()))
+                  *((f"tp{os.environ['WORLD_SIZE']}",) if int(os.environ.get("WORLD_SIZE", "1")) > 1
+                    and not getattr(bundle.model, "canonical_state", False) else ()))   # (canonical: any card count, parallel/shares.py)
         from qv_band.api import config_tag, pack_signature
         from qv_band.api import ckpt_every_for
         _dm = str(getattr(params, "draft_model", "") or "")
@@ -121,13 +119,14 @@ def load(model_dir: str, think: bool, params: "GenParams"):
             pack_signature(str(bundle.pack)), os.environ.get("QV_PREFIX_STATE_TAU"), params.effective_kv_tau, int(params.kv_residual),
             int(params.prefill_chunk), ckpt_every_for(int(params.prefill_chunk)), str(getattr(bundle.model, "dtype", "")),
             os.environ.get("QV_PIPELINE", ""), params.drafter, pack_signature(_dm) if _dm else "",
-            int(params.draft_ctx), int(params.draft_k), _split)
+            int(params.draft_ctx), int(params.draft_k), _split, _kv_format(), str(getattr(bundle.model, "state_layout", "")))
         # Between MACHINES only what decides a saved prefix's bytes must match: not the prefill chunk (checkpoints sit
         # on the grid, the same positions for 512 and 12288) nor the card layout.
         _xparts = (pack_signature(str(bundle.pack)), os.environ.get("QV_PREFIX_STATE_TAU"), params.effective_kv_tau,
                    int(params.kv_residual), ckpt_every_for(int(params.prefill_chunk)),
                    params.drafter,                   # (model dtype: cast at restore, shared_prefix.get)
                    pack_signature(_dm) if _dm else "",      # (drafter context length: speed only)
+                   _kv_format(), str(getattr(bundle.model, "state_layout", "")),   # (the saved tree's own layout)
                    *((_split,) if any(_split) else ()))
         os.environ["QV_PREFIX_XFER_SIG"] = config_tag(*_xparts)
         print(f"[prefix] transfer signature {os.environ['QV_PREFIX_XFER_SIG']} = {_xparts}", flush=True)
@@ -149,17 +148,16 @@ def load(model_dir: str, think: bool, params: "GenParams"):
             start_backup_watch(os.environ["QV_PREFIX_BACKUP"])
     if os.environ.get("QV_STAGES", "").strip():
         # Layers on another machine (--pipeline HOST:PORT,local): the scheduler is the only path that serves them.
-        if not (params.qvb8_resident and not _rt._SCHEDULER_OFF):
-            raise SystemExit("--pipeline with a remote stage needs the scheduler (--kv-cache qvb8, no --no-scheduler)")
-        from qv_band.api import attach_from_env
-        attach_from_env(bundle.model)
+        if not params.qvb8_resident:
+            raise SystemExit("--pipeline with a remote stage needs the scheduler (--kv-cache qvb8)")
+        if not getattr(bundle.model, "_qv_batch_target", False):
+            raise SystemExit("--pipeline HOST:PORT: only a model with its own forward splits over machines (its target "
+                             "stages); the TP decoder uses --pp")
     _target = bool(getattr(bundle.model, "_qv_batch_target", False))     # adapter with its own forward
-    if _target and _rt._SCHEDULER_OFF:
-        raise SystemExit("--no-scheduler: this model runs its own forward, and only the scheduler serves it")
     if STATE.get("vision") and not getattr(bundle.model, "takes_pictures", True):
-        print("[serve] pictures: off, this TP mode does not take them (--tp-slots 1 without --pp does)", flush=True)
+        print("[serve] pictures: off, this TP mode does not take them (one request at a time without --pp does)", flush=True)
         STATE["vision"] = False
-    if (params.qvb8_resident or _target) and not _rt._SCHEDULER_OFF:
+    if params.qvb8_resident or _target:
         # A DFlash drafter carries gigabytes of weights: every slot gets a
         # fork() of the one already built (shared weights, own context)
         # instead of loading the draft model once per concurrent request.
@@ -188,15 +186,8 @@ def load(model_dir: str, think: bool, params: "GenParams"):
               f"({type(bundle.model).__name__ + ', its own forward' if _target else 'qvb8_resident'}): "
               + ("one request at a time" if most == 1 else "concurrent requests share batched forward passes"), flush=True)
     else:
-        # Serialised path: one request at a time behind STATE["lock"], using
-        # the stock attention implementation. Chosen by --no-scheduler, or
-        # forced when the config does not support the batched engine
-        # (non-resident KV cache).
-        print("[serve] continuous-batching scheduler NOT active "
-              f"(qvb8_resident={params.qvb8_resident}, "
-              f"pipeline={_pipeline}, disabled={_rt._SCHEDULER_OFF}) "
-              "-- requests are serialised behind STATE[\"lock\"]",
-              flush=True)
+        raise SystemExit("this model is not served by the scheduler (its own forward or --kv-cache qvb8 serves it); "
+                         "the one-request-at-a-time path is removed")
 
     # QV_EXPANDABLE_AFTER_LOAD=1 (with PYTORCH_CUDA_ALLOC_CONF=
     # expandable_segments:False at launch): load into plain segments, then
@@ -211,7 +202,7 @@ def load(model_dir: str, think: bool, params: "GenParams"):
 
     # Start at rest: return what loading left cached (decoded temporaries,
     # the drafter build) -- the same trim every request ends with.
-    if bundle.use_cuda and _REST_TRIM:
+    if bundle.use_cuda:
         _rest_trim()
         if os.environ.get("QV_MEM_DEBUG"):
             import torch
@@ -399,8 +390,8 @@ def _stages() -> list:
     model = STATE.get("model")
     if model is None:
         return []
-    from qv_band.api import stage_report
-    return stage_report(model)
+    report = getattr(model, "stage_report", None)      # a target with stages on other machines reports them itself
+    return report() if report is not None else []
 
 
 def _model_family() -> str:
@@ -434,7 +425,6 @@ def generate(text: str, max_tokens: int, draft: int, on_token=None,
     ids = tok(text, return_tensors="pt").input_ids
     if bundle.use_gpu:
         ids = ids.to(bundle.gpu_dev)
-    drafter = STATE["drafter_obj"] if draft > 0 else None
 
     # Drafting is not tied to greedy: speculative_generate does real
     # speculative sampling whenever temperature > 0. The one KV-mode ->
@@ -492,47 +482,7 @@ def generate(text: str, max_tokens: int, draft: int, on_token=None,
             "timings": _timings(st, len(out), dt, int(ids.shape[1])) if st else {},
         }
 
-    with STATE["lock"]:
-        t0 = time.time()
-        prefix_cache_in = STATE["prefix_cache"]
-        try:
-            # Invalidate up front -- see _stream's identical guard for why:
-            # an exception here means the cache object was mutated in
-            # place past what the OLD handle's token_ids can account for,
-            # so that handle must never be reused again. A clean return
-            # overwrites this with the fresh handle on the next line.
-            STATE["prefix_cache"] = None
-            out, st, STATE["prefix_cache"] = run_generate(
-                bundle, drafter, ids, rp, stream=False,
-                prefix_cache=prefix_cache_in, return_cache=True)
-        finally:
-            # Trim the allocator only if it is genuinely fragmented -- an
-            # unconditional empty_cache() per request serialised the server
-            # (see _maybe_empty_cache).
-            _maybe_empty_cache(bundle)
-        dt = time.time() - t0
-
-    STATE["served"] += 1
-    STATE["tokens"] += len(out)
-    _decoded = decode_text(tok, out)
-    line = (f"[serve] {_ts()} req #{req_id} done: {len(out)} tok in {dt:.1f}s "
-            f"({len(out)/dt:.2f} tok/s)")
-    tm = _timings(st, len(out), dt, int(ids.shape[1]))
-    if _timings_str(tm):
-        line += "  |  " + _timings_str(tm)
-    if st.proposed:
-        line += (f"  |  drafted {st.proposed}, accepted {st.accepted} "
-                 f"({st.acceptance:.0%}), {st.steps} steps, draft {st.t_draft:.1f}s verify {st.t_verify:.1f}s")
-    print(line, file=sys.__stdout__, flush=True)
-    return {
-        "text": _strip_think(_decoded) if think else _decoded,
-        "prompt_tokens": int(ids.shape[1]),
-        "completion_tokens": len(out),
-        "seconds": round(dt, 2),
-        "tokens_per_second": round(len(out) / dt, 3) if dt else None,
-        "accepted": st.accepted, "proposed": st.proposed,
-        "timings": tm,
-    }
+    raise RuntimeError("no scheduler: every model is served by the scheduler")
 
 
 

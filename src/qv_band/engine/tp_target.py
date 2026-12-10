@@ -18,12 +18,10 @@ from qv_band.backends import device as qdev
 
 import os
 import threading
-import time
 
 import torch
 
 
-_CPROF = os.environ.get("QV_TP_CPROF") == "1"
 
 
 class TPTarget(torch.nn.Module):
@@ -105,10 +103,20 @@ class TPTarget(torch.nn.Module):
     def state_nbytes(self, state):
         return sum(r.state_nbytes(s) for r, s in zip(self._ranks, state))
 
+    @property
+    def canonical_state(self):
+        return bool(getattr(self._ranks[0], "canonical_state", False))
+
     def export_state(self, state):
-        return {"tp": [r.export_state(s) for r, s in zip(self._ranks, state)]}
+        shares = [r.export_state(s) for r, s in zip(self._ranks, state)]
+        if self.canonical_state:                          # one whole, any card count restores it (parallel/shares.py)
+            from qv_band.parallel.shares import merge
+            return merge(shares)
+        return {"tp": shares}
 
     def import_state(self, tree, device=None):
+        if "tp" not in tree:
+            return [r.import_state(tree, d) for r, d in zip(self._ranks, self.devices)]
         parts = tree["tp"]
         if len(parts) != self.world:
             raise ValueError(f"a prefix saved over {len(parts)} cards cannot restore over {self.world}")
@@ -117,32 +125,21 @@ class TPTarget(torch.nn.Module):
     # -- forward: every card at once -----------------------------------------------------------------
     @torch.no_grad()
     def forward(self, rows):
-        t_fwd = time.perf_counter()
         outs, errs = [None] * self.world, [None] * self.world
         # image features: through host memory once (a card-to-card copy made on another card's stream read zeros on the V100:
         # the source was not finished yet; .cpu() waits for it) -- every card then copies its own
         rows = [(row[0], row[1], (row[2][0], row[2][1].detach().cpu())) if len(row) > 2 and row[2] is not None else row
                 for row in rows]
 
-        prof_now = (_CPROF and len(rows) == 1 and len(rows[0][1]) == 1
-                    and getattr(self, "_cp_n", 0) == 25)
-        self._cp_n = getattr(self, "_cp_n", 0) + (1 if len(rows) == 1 and len(rows[0][1]) == 1 else 0)
 
         def run(r):
             try:
-                if prof_now and r == 0:
-                    import cProfile, pstats, io
-                    cp = cProfile.Profile(); cp.enable()
                 qdev.set_device(self.devices[r])
                 dev = self.devices[r]
                 outs[r] = self._ranks[r].forward([(row[0][r], row[1]) + (
                     ((row[2][0], row[2][1].to(dev)),) if len(row) > 2 and row[2] is not None else ())
                     for row in rows])
                 qdev.current_stream(self.devices[r]).synchronize()
-                if prof_now and r == 0:
-                    cp.disable(); buf = io.StringIO()
-                    pstats.Stats(cp, stream=buf).sort_stats("tottime").print_stats(28)
-                    print("[tp-cprof] rank 0, one decode step:\n" + buf.getvalue()[:6000], flush=True)
             except BaseException as e:                                   # noqa: BLE001
                 errs[r] = e
                 self.hub.bar.abort()                                     # the others leave their all-reduce
@@ -157,17 +154,4 @@ class TPTarget(torch.nn.Module):
             self.hub.reset()
             real = [e for e in errs if e is not None and not isinstance(e, threading.BrokenBarrierError)]
             raise (real or [e for e in errs if e is not None])[0]
-        if self.hub.prof:
-            dt = time.perf_counter() - t_fwd
-            self._pn = getattr(self, "_pn", 0) + 1
-            self._pt = getattr(self, "_pt", 0.0) + dt
-            if self._pn % 10 == 0 and len(rows) == 1:
-                h = self.hub
-                n = max(1, h.n_reduce - getattr(self, "_pr", 0))
-                self._pr = h.n_reduce
-                print(f"[tp-prof] step {dt*1e3:.0f} ms | all-reduces {n} | rank0: sync-before {h.t_comp[0]*1e3/10:.0f} ms, "
-                      f"reduce total {h.t_all[0]*1e3/10:.0f} ms (of which barrier wait {h.t_wait[0]*1e3/10:.0f}) | rank1: "
-                      f"sync-before {h.t_comp[1]*1e3/10:.0f}, reduce {h.t_all[1]*1e3/10:.0f} (wait {h.t_wait[1]*1e3/10:.0f}) "
-                      f"via_host={h.via_host}", flush=True)
-                h.t_all = [0.0] * h.world; h.t_wait = [0.0] * h.world; h.t_comp = [0.0] * h.world
         return outs[0]

@@ -17,10 +17,9 @@ WHAT THIS IS, AND WHY IT IS NOT IN qv_band
 This is the GLUE that turns qv_band's parts into something a server can
 serve -- it defines no codec, no pack reader and no weight format. qv_band
 supplies the pieces it assembles (run.run_inference for the pack reader,
-decode.spec_decode for generation, decode.ngram_draft / dspark_draft for
+decode.ngram_draft and the drafter plug-ins (decode/drafters) for
 the drafters, kv.codec for the codec tolerances) and
 ai_engine.runtime supplies the device and memory decisions, which are
-modality-agnostic and shared with the image, lip-sync and TTS paths.
 
 It has lived in three places -- engine.gen_core, then qv_band.engine, then
 here. The current home is the one that removes a cycle: qv_band needs
@@ -47,8 +46,7 @@ Typical use::
 
 Nothing here prints a UI, owns a socket, or parses argv/JSON. An
 interface may also build a GenParams by hand instead of via
-params_from_args(); GenParams.__post_init__ validates it either way.
-"""
+params_from_args(); GenParams.__post_init__ validates it either way."""
 from __future__ import annotations
 
 import dataclasses
@@ -72,26 +70,10 @@ class DEFAULTS:
 
     MEMORY_LIMIT_GB = None       # no cap: only a launcher sets one (--max-memory-gb)
 
-    # KV-cache method -- ONE named preset, not a pile of independent flags.
-    # See KV_CACHE_PRESETS for the full menu.
-    #
-    # int8 is the default: per-token per-head quantization, cheap
-    # elementwise dequant (multiply, not a codebook gather/decode), ~1.0
-    # B/elem -- real VRAM saving over bf16 with a much smaller per-step
-    # decode cost than the banded codec. Measured on the real 9B
-    # (4646-token prompt, the dev GPU): bf16 5.64 tok/s vs banded KV 1.56 tok/s --
-    # the banded codec pays a real reconstruction cost every decode step
-    # (see kv_cache_qvb8.py's module docstring: "Attention still receives a
-    # DENSE tensor... The saving is in what stays resident BETWEEN calls,
-    # not in what attention reads during one") that dominated decode time
-    # on this hardware. int8 was picked as the default over bf16 for the
-    # VRAM saving without paying that codec tax; pass --kv-cache qvb8
-    # explicitly when VRAM is tight enough to be worth the extra decode
-    # cost, or --kv-cache bf16 for the fastest possible decode when VRAM
-    # is not the constraint.
-    KV_CACHE = "int8"
+    # KV cache: qvb8 = the certified store (kv/codec.py, per block and head 6..16 bits within tau); bf16 = dense
+    KV_CACHE = "qvb8"
 
-    KV_TAU = 0.1
+    KV_TAU = 0.2                    # rules: KV tau 0.2 on every machine (machines exchange prefixes)
 
     # Tokens kept dense in the KV cache before a bulk flush (band or
     # quantize) -- shared by BOTH the int8 cache and the qvb8 preset
@@ -138,13 +120,9 @@ class DEFAULTS:
     # the size the context needs: tokens * 4 KB. 0 keeps none (least VRAM, slower decode).
     KV_SHADOW = "512MB"
 
-    # Chunked-prefill size (qv_band/spec_decode.py's PREFILL_CHUNK): a long
-    # prompt is fed through the model this many tokens at a time so peak
-    # prefill VRAM is bounded by one chunk, not the whole prompt. 512
-    # matches llama.cpp server's default n_ubatch. QV_BAND_PREFILL_CHUNK
-    # (spec_decode.py's own env fallback) still applies when neither this
-    # default nor --prefill-chunk is what the caller wants changed.
-    PREFILL_CHUNK = int(os.environ.get("QV_BAND_PREFILL_CHUNK", "512"))
+    # Chunked-prefill size (--prefill-chunk): a long prompt is fed through the model this many tokens at a time so
+    # peak prefill memory is bounded by one chunk, not the whole prompt. 512 matches llama.cpp server's n_ubatch.
+    PREFILL_CHUNK = 512
 
     # Speculative draft tokens proposed per step. 0 disables drafting.
     # DRAFT_K is the default of a drafter whose plug-in has no default_k (n-gram, mtp ...); a block drafter (dflash,
@@ -179,6 +157,13 @@ class DEFAULTS:
     # forces it; "dense" forces the plain checkpoint.
     DRAFT_PACK = "dense"
     DRAFT_CTX = 4               # n-gram / n-gram_with_mtp lookup window
+    # NGRAM_MIN_MATCH: the SHORTEST n-gram context a copy proposal may match on
+    # (Infernix's --ngram-min-match, 2..64; their measured best on copy-heavy
+    # text is 8, their default 12). None (the default) keeps the longest-only
+    # behaviour the drafter was measured with on CPU: an exact --draft-ctx
+    # match or nothing. Setting it turns on longest-first fallback down to the
+    # value -- see qv_band.decode.ngram_draft.make_ngram_drafter.
+    NGRAM_MIN_MATCH = None
 
     # Greedy by default; interfaces layer their own sampling presets on top
     # (resolve_sampling) before building a GenParams.
@@ -217,10 +202,9 @@ class DEFAULTS:
 KV_CACHE_PRESETS: dict[str, str] = {
     # name                 -> kv_mode
     "bf16":                "bf16",
-    "int8":                "int8",
     "qvb8":                "qvb8-resident",
 }
-KV_CACHE_CHOICES = tuple(k for k in KV_CACHE_PRESETS if k != "int8")   # the int8 KV baseline is not in the release
+KV_CACHE_CHOICES = tuple(KV_CACHE_PRESETS)
 
 
 # Drafters are plug-ins (qv_band.decode.drafters: one interface, one table). Tools that are not part of the engine add
@@ -333,7 +317,7 @@ def apply_kv_shadow(model_dir: str, params: "GenParams") -> tuple[dict, str]:
     try:
         with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
             raw = json.load(f)
-        cfg = raw.get("text_config") or raw.get("llm_config") or raw   # llm_config: Nemotron-H Omni
+        cfg = raw.get("text_config") or raw
         kv_heads = int(cfg.get("num_key_value_heads") or 0)
         head_dim = int(cfg.get("head_dim")
                        or (cfg.get("hidden_size", 0)
@@ -349,9 +333,7 @@ def apply_kv_shadow(model_dir: str, params: "GenParams") -> tuple[dict, str]:
                 types = _ex
         except Exception:                                    # noqa: BLE001 - an adapter needing a full config: as is
             pass
-        if cfg.get("layers_block_type"):                     # Nemotron-H: mamba / moe / attention
-            n_full = sum(1 for t in cfg["layers_block_type"] if t == "attention")
-        elif types:
+        if types:
             n_full = sum(1 for t in types if t == "full_attention")
         elif cfg.get("local_layer_ids") is not None:        # Inkling: the sliding layers are listed
             n_full = int(cfg.get("num_hidden_layers") or 0) - len(cfg["local_layer_ids"])
@@ -405,7 +387,7 @@ class GenParams:
     the prompt. Built by an interface from argv, a JSON body, or by hand.
 
     kv_cache is ONE named preset (KV_CACHE_CHOICES). The flags
-    speculative_generate() actually takes -- kv_mode, int8_kv,
+    speculative_generate() actually takes -- kv_mode,
     qvb8_resident, kv_tau -- are all derived from it (via
     KV_CACHE_PRESETS) in to_speculative_kwargs(), nowhere else.
 
@@ -433,7 +415,7 @@ class GenParams:
     kv_tau: float = DEFAULTS.KV_TAU
     kv_residual: int = DEFAULTS.KV_RESIDUAL
     prefill_chunk: int = DEFAULTS.PREFILL_CHUNK
-    # Prefill linears: "qvb8" (certified, default) or "int8" (opt-in, int8 tensor cores on the pack's own ids; see generation/int8_prefill.py)
+    # Prefill linears: qvb8 (certified) -- the only kind
     prefill_linear: str = "qvb8"
 
     # drafting
@@ -442,6 +424,9 @@ class GenParams:
     draft_ctx: int = DEFAULTS.DRAFT_CTX
     draft_model: str = DEFAULTS.DRAFT_MODEL
     draft_pack: str = DEFAULTS.DRAFT_PACK
+    # n-gram drafter only: the shortest context a copy proposal may match on
+    # (Infernix's --ngram-min-match). None = longest-only (exact --draft-ctx).
+    ngram_min_match: int | None = DEFAULTS.NGRAM_MIN_MATCH
 
     # process
     device: str = "auto"
@@ -486,6 +471,21 @@ class GenParams:
             self.draft_k = _drafters.default_k(self.drafter, self.draft_model, EXTRA_DRAFTERS) or DEFAULTS.DRAFT_K
         if self.draft_k < 0:
             raise ValueError(f"draft_k must be >= 0, got {self.draft_k}")
+        if self.ngram_min_match is not None:
+            if not (2 <= self.ngram_min_match <= 64):
+                raise ValueError(
+                    f"ngram_min_match must be 2..64 (Infernix's range for "
+                    f"--ngram-min-match), got {self.ngram_min_match}")
+            if self.ngram_min_match > self.draft_ctx:
+                raise ValueError(
+                    f"ngram_min_match ({self.ngram_min_match}) cannot exceed --draft-ctx "
+                    f"({self.draft_ctx}): the match window is the longest context looked up, "
+                    f"so a shorter minimum can never apply")
+            if self.draft_k != 0 and "n-gram" not in self.drafter:
+                # The flag would do nothing: refuse it instead of silently ignoring it.
+                raise ValueError(
+                    f"ngram_min_match only applies to n-gram drafters (drafter={self.drafter!r}); "
+                    "drop the flag or use --drafter n-gram / n-gram_with_<name>")
         if self.prefill_chunk < 1:
             raise ValueError(
                 f"prefill_chunk must be >= 1, got {self.prefill_chunk}")
@@ -547,10 +547,6 @@ class GenParams:
         return self.kv_mode == "qvb8-resident"
 
     @property
-    def int8_kv(self) -> bool:
-        return self.kv_mode == "int8"
-
-    @property
     def effective_kv_tau(self) -> float:
         """tau is meaningful only for the qvb8 preset; the codec is off
         (0.0) for bf16 and int8."""
@@ -568,7 +564,6 @@ class GenParams:
             top_k=self.top_k,
             top_p=self.top_p,
             kv_tau=self.effective_kv_tau,
-            int8_kv=self.int8_kv,
             int8_residual_length=self.kv_residual,   # engine kwarg name; shared by every preset
             qvb8_resident=self.qvb8_resident,
             prefill_chunk=self.prefill_chunk,
@@ -579,8 +574,6 @@ class GenParams:
         if self.qvb8_resident:
             return (f"{self.kv_cache}  (per-channel min_s + id*tau_s, "
                     f"certified |err|<={self.kv_tau:g}, no escapes)")
-        if self.int8_kv:
-            return f"{self.kv_cache}  (int8 per-token per-head)"
         return f"{self.kv_cache}  (dense fp16, no compression)"
 
     # -- decode-accelerator shadow budget ---------------------------------
@@ -624,6 +617,7 @@ _ARG_FIELDS = (
     ("draft_ctx",         "draft_ctx",         DEFAULTS.DRAFT_CTX),
     ("draft_model",       "draft_model",       DEFAULTS.DRAFT_MODEL),
     ("draft_pack",        "draft_pack",        DEFAULTS.DRAFT_PACK),
+    ("ngram_min_match",   "ngram_min_match",   None),   # None = longest-only (Infernix min-match off)
     ("temperature",       "temperature",       DEFAULTS.TEMPERATURE),
     ("top_k",             "top_k",             DEFAULTS.TOP_K),
     ("top_p",             "top_p",             DEFAULTS.TOP_P),
@@ -658,11 +652,9 @@ def add_generation_args(ap, *, include_device_mem: bool = True) -> None:
     ap.add_argument(
         "--kv-cache", choices=list(KV_CACHE_CHOICES), default=DEFAULTS.KV_CACHE,
         help="KV-cache method, one named preset (default: %(default)s). "
-             "bf16 = dense, no compression. int8 = per-token per-head "
-             "quantized (~1.0 B/elem, cheap decode). qvb8 = virtual-band "
-             "(fixed-tau closed-form codec, ~0.24 B/elem) -- each segment "
-             "decodes to dense on demand, cached per segment so an "
-             "unchanged segment is only decoded once.")
+             "bf16 = dense, no compression. qvb8 = certified paged ids: each "
+             "(block, head) at the fewest bits (6..16) that keep every value "
+             "within --kv-tau-threshold; attention reads the ids directly.")
     ap.add_argument(
         "--kv-shadow", dest="kv_shadow", default=DEFAULTS.KV_SHADOW, type=_kv_shadow_arg,
         metavar="SIZE",
@@ -694,31 +686,23 @@ def add_generation_args(ap, *, include_device_mem: bool = True) -> None:
              "prefill VRAM is bounded by one chunk, not the whole prompt. "
              "Larger values raise prefill throughput at the cost of a "
              "higher peak-VRAM chunk; smaller values lower peak VRAM at "
-             "the cost of more forward-pass overhead. (Previously "
-             "QV_BAND_PREFILL_CHUNK env var only; still respected as the "
-             "default when this flag is not passed.)")
+             "the cost of more forward-pass overhead.")
     ap.add_argument(
         "--dtype", dest="dtype", choices=("bf16", "fp16"), default=None,
         help="compute dtype of the model (default: the model's own, from its config). fp16 for a GPU without bf16 "
              "(V100); an fp16+bf16 pack then needs its escape_tables.json. Never chosen automatically.")
     ap.add_argument(
         "--prefill-linear", dest="prefill_linear", choices=("qvb8",), default="qvb8",
-        help="prefill linears: qvb8, the pack's own certified kernels (the only choice in this release)")
+        help="Prefill linears: qvb8 (certified; the only kind).")
     ap.add_argument(
         "--draft", dest="draft_k", type=int, default=None,
         metavar="N",
         help=f"speculative draft tokens proposed per step (default: a block drafter's whole block from its config -- "
              f"DFlash block_size-1, DeepONet K; {DEFAULTS.DRAFT_K} for the "
              f"other drafters; 0 disables drafting).")
-    _dd = DEFAULTS.DRAFTER
-    if os.environ.get("QV_USE_DSPARK"):
-        _dd = "dspark"
-    elif os.environ.get("QV_USE_MTP"):
-        _dd = "mtp"
     ap.add_argument(
-        "--drafter", choices=list(DRAFTER_CHOICES), default=_dd,
-        help="speculative drafter, mutually exclusive (default: %(default)s, "
-             "or QV_USE_DSPARK=1 / QV_USE_MTP=1). dflash: the model's own "
+        "--drafter", choices=list(DRAFTER_CHOICES), default=DEFAULTS.DRAFTER,
+        help="speculative drafter, mutually exclusive (default: %(default)s). dflash: the model's own "
              "trained DFlash/DFlash 2 block drafter (--draft-model DIR is "
              "REQUIRED; without it the launch stops with an error). "
              "n-gram: prompt-lookup, "
@@ -745,6 +729,15 @@ def add_generation_args(ap, *, include_device_mem: bool = True) -> None:
         "--draft-ctx", dest="draft_ctx", type=int, default=DEFAULTS.DRAFT_CTX,
         metavar="N",
         help="n-gram / n-gram_with_mtp lookup window (default %(default)s).")
+    ap.add_argument(
+        "--ngram-min-match", dest="ngram_min_match", type=int, default=None,
+        metavar="N",
+        help="n-gram drafter: the SHORTEST context a copy proposal may match on "
+             "(2..64; Infernix's --ngram-min-match, measured best at 8 on copy-heavy "
+             "text, their default 12). Proposals try the longest match first and fall "
+             "back to shorter ones down to N -- without this flag the drafter matches "
+             "on exactly --draft-ctx tokens only. Must be <= --draft-ctx; only applies "
+             "to n-gram / n-gram_with_<name> drafters.")
     if include_device_mem:
         ap.add_argument(
             "--device", default="auto", choices=list(DEVICE_CHOICES),
@@ -821,10 +814,8 @@ def resolve_device(device: str) -> tuple[str | None, bool, bool]:
     callers have always used.
 
     The logic itself moved to engine.runtime, which is also what the
-    image, sonic, lipsync and TTS paths use, so one device value means one
     thing across every modality. See runtime.resolve_device for the accepted
-    values ("auto" / "all" / "cuda" / "cuda:<int>" / "xpu" / "cpu").
-    """
+    values ("auto" / "all" / "cuda" / "cuda:<int>" / "xpu" / "cpu")."""
     from ai_engine.runtime.device import resolve_device as _resolve
     plan = _resolve(device)
     return plan.gpu_dev, plan.use_gpu, plan.use_cuda
@@ -885,6 +876,7 @@ def load_model(model_dir: str, params: GenParams, *, verbose: bool = True
         os.environ["QV_KV_TAU"] = str(params.kv_tau)
         os.environ["QV_DRAFTER"] = params.drafter or ""       # an adapter that drafts by itself reads them
         os.environ["QV_DRAFT"] = str(params.draft_k)
+        os.environ["QV_DRAFT_MODEL"] = str(getattr(params, "draft_model", "") or "")
         model, tok = load_qv_model(model_dir, None if dense else pack, device=gpu_dev, dtype=params.dtype,
                                     tp=params.tp)
         from qv_band.api import bind_loaded, enable_bf16_gemm
@@ -896,13 +888,8 @@ def load_model(model_dir: str, params: GenParams, *, verbose: bool = True
                       f"is not used", flush=True)
             else:
                 print(f"[load] bf16 GEMM on {n_bf16}/{n_lin} QVB8 linears", flush=True)
-        if params.prefill_linear == "int8" and not dense and not getattr(model, "_qv_batch_target", False):
-            from ai_engine.generation.int8_prefill import install as _install_int8_prefill
-            _install_int8_prefill(model, pack, verbose=verbose)
     else:
-        from qv_band.api import bind_loaded, load_qv_model_cpu
-        model, tok = load_qv_model_cpu(model_dir, pack, verbose=verbose)
-        bind_loaded()                              # the plan binds its packed linears (and prints the plan)
+        raise SystemExit("an LLM on the CPU ran the HF decode path, which is removed: use a GPU (own forward / TP decoder)")
     load_seconds = time.time() - t0
     if use_cuda:
         # the device WITH its index (the pipeline's main card): "cuda" alone is each thread's own current device
@@ -943,7 +930,8 @@ def build_drafter(kind: str, bundle: ModelBundle, *,
     target = SimpleNamespace(model=bundle.model, pack=bundle.pack, tok=bundle.tok, use_cuda=bundle.use_cuda,
                              device=bundle.gpu_dev)
     opts = SimpleNamespace(draft_model=getattr(params, "draft_model", DEFAULTS.DRAFT_MODEL),
-                           draft_pack=getattr(params, "draft_pack", DEFAULTS.DRAFT_PACK), max_ctx=max_ctx)
+                           draft_pack=getattr(params, "draft_pack", DEFAULTS.DRAFT_PACK), max_ctx=max_ctx,
+                           min_match=getattr(params, "ngram_min_match", None))
     return _drafters.build(kind, target, opts, EXTRA_DRAFTERS)
 
 
@@ -974,48 +962,43 @@ def encode_prompt(bundle: ModelBundle, text: str, *, chat: bool,
 def run_generate(bundle: ModelBundle, drafter, ids, params: GenParams, *,
                  stream: bool = False,
                  abort_check: Callable[[], bool] | None = None,
-                 kv_stats: dict | None = None,
-                 skip_special_tokens: bool = True,
-                 prefix_cache=None,
-                 return_cache: bool = False,
-                 on_heartbeat: Callable[[], None] | None = None,
                  on_text: Callable[[str], None] | None = None):
-    """The one speculative_generate() call. `on_text(piece)`: the streamed text (stream=True) goes there instead of
-    stdout -- a server writes it straight to its client, no process-wide stdout swap. Every KV-cache mode and every
-    drafter reaches the model through here; the KV-cache preset -> kwargs mapping
-    is GenParams.to_speculative_kwargs() and lives nowhere else.
-
-    `abort_check`: a zero-arg predicate polled once per decode step; True
-    stops generation cleanly. None (the default) uses the --max-memory-gb
-    VRAM-ceiling poll.
-
-    `prefix_cache` / `return_cache`: single-conversation KV-cache reuse
-    (see qv_band.decode.spec_decode.PrefixCache) -- pass back a cache saved from a
-    prior call (return_cache=True there) to skip re-prefilling whatever
-    prompt text is identical, exact-prefix only (see PrefixCache's
-    docstring for why a partial/cropped match is never attempted: the
-    linear-attention layers' recurrent state cannot be rolled back). A
-    stale or mismatched cache is silently ignored, never an error.
-
-    Returns speculative_generate's own (out_ids, stats) tuple, or
-    (out_ids, stats, PrefixCache | None) when return_cache=True.
-    speculative_generate is already @torch.no_grad(), so no grad guard is
-    added here.
-    """
-    from qv_band.api import speculative_generate
-    _adapter = getattr(bundle.model, "_qv_adapter", None)
-    _own_loop = _adapter.generate_fn() if _adapter is not None else None
-    if _own_loop is not None:                 # a model whose stack needs another loop kind (decode/hybrid_generate)
-        speculative_generate = _own_loop
-
-    if abort_check is None:
-        from ai_engine.runtime.memlimit import vram_abort_check
-        abort_check = vram_abort_check
-
-    return speculative_generate(
-        bundle.model, drafter, bundle.tok, ids,
-        stream=stream, kv_stats=kv_stats, abort_check=abort_check,
-        skip_special_tokens=skip_special_tokens,
-        prefix_cache=prefix_cache, return_cache=return_cache,
-        on_heartbeat=on_heartbeat, on_text=on_text,
-        **params.to_speculative_kwargs())
+    """One request in this process, through the same scheduler a server runs (one per loaded model, started on the
+    first call): the model's own forward or the TP decoder. ids [1, n]. Returns (generated token ids, stats).
+    stream: the text is printed as it comes; on_text(piece) gets it too. abort_check() True ends the request.
+    `drafter` is the server's: a drafter with fork() gives every slot its own (a target that drafts by itself, the
+    TP service included, ignores it)."""
+    import itertools
+    import queue as _queue
+    from ai_engine.servers.llm_runtime import BatchScheduler, _StreamDone
+    from qv_band.api import IncStreamer
+    sched = getattr(bundle, "_scheduler", None)
+    if sched is None:
+        factory = drafter.fork if drafter is not None and hasattr(drafter, "fork") else None
+        sched = BatchScheduler(bundle.model, bundle.tok, factory, params.draft_k if factory else 0,
+                               params.effective_kv_tau, params.kv_residual, prefill_chunk=params.prefill_chunk)
+        sched.start()
+        bundle._scheduler = sched
+        bundle._req_ids = itertools.count(1)
+    rid = next(bundle._req_ids)
+    q = sched.submit(ids.reshape(1, -1), params.max_output_tokens, params.temperature, params.top_k, params.top_p, rid)
+    out, text = [], IncStreamer(bundle.tok) if (stream or on_text) else None
+    while True:
+        try:
+            item = q.get(timeout=0.5)
+        except _queue.Empty:
+            if abort_check is not None and abort_check():
+                sched.cancel(rid)
+            continue
+        if isinstance(item, _StreamDone):
+            return out, item.stats
+        if isinstance(item, BaseException):
+            raise item
+        out.append(int(item))
+        if text is not None:
+            piece = text.feed([int(item)])
+            if piece:
+                if stream:
+                    print(piece, end="", flush=True)
+                if on_text is not None:
+                    on_text(piece)

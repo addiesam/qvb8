@@ -12,7 +12,6 @@ from qv_band.parallel.group import TPGroup, split_ceil, split_weighted
 
 class TPPlan:
     """One rank's cut. Subclasses fill in __init__(cfg, tp, weights) and linear(); the rest has defaults."""
-    moe = 0                                   # number of experts (0 = dense); experts go whole to one rank
 
     # -- before the plan exists
     @staticmethod
@@ -48,13 +47,6 @@ class TPPlan:
     # -- the skeleton and the finished model
     def fix_heads(self, model) -> None:
         """Set this rank's head counts on the skeleton."""
-
-    def moe_bytes(self, pack, manifest, cfg, weights, keep=None) -> int:
-        """About how much memory this rank's expert blocks need (for the start check)."""
-        return 0
-
-    def build_moe(self, model, pack, manifest, cfg, device, weights, verbose, keep=None) -> None:
-        raise NotImplementedError(f"{type(self).__name__}: expert blocks")
 
     def rebuild_buffers(self, model, cfg, device) -> None:
         """Buffers a module computes in __init__ (rotary tables) are on meta: make those modules again on the device."""

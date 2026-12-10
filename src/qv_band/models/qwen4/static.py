@@ -24,7 +24,7 @@ import torch.nn.functional as F
 
 from qv_band.backends import device as qdev
 from qv_band.layers.gated_residual import GatedResidual, grouped_rms
-from qv_band.layers.sparse_attention import rms1, rope_partial
+from qv_band.layers.sparse_attention import rms1
 
 
 def _shift(buf, keep, n):
@@ -66,55 +66,45 @@ class GDNStatic:
         self.xin = torch.zeros(S, Wmax, m.conv_dim, dtype=dt, device=dev)       # the last forward's conv inputs
         self.g = torch.zeros(S, Wmax, m.Hv, dtype=torch.float32, device=dev)
         self.beta = torch.zeros(S, Wmax, m.Hv, dtype=dt, device=dev)
+        from qv_band.layers.bind import kernels
+        self.fk = kernels("Gated DeltaNet step", ["gdn.conv", "gdn.gates", "gdn.out", "gdn.recurrent"], dt)
 
     def _qkv(self, xin, W):
+        """silu(short conv over [conv state | xin]) split into q, k (heads repeated to Hv) and v: one kernel (gdn.conv)."""
         m = self.m
-        ctx = torch.cat([self.conv, xin], 1)                                          # [S, K-1+W, C]
-        w = m.conv_w.view(m.conv_dim, m.K).float()
-        y = F.silu((ctx.float().unfold(1, m.K, 1) * w).sum(-1)).to(xin.dtype)        # [S, W, C]
-        S = y.shape[0]
-        q, k, v = torch.split(y, [m.kd, m.kd, m.vd], -1)
-        rep = m.Hv // m.Hk
-        q = q.reshape(S, W, m.Hk, m.Dk).repeat_interleave(rep, 2)
-        k = k.reshape(S, W, m.Hk, m.Dk).repeat_interleave(rep, 2)
-        return q, k, v.reshape(S, W, m.Hv, m.Dv)
+        return self.fk.conv(self.conv, xin, m.conv_w.view(m.conv_dim, m.K), m.kd, m.vd, m.Hk, m.Hv, m.Dk, m.Dv)
 
     def forward(self, x, rows):
-        from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
         from qv_band.models.qwen4.model import _lin
         m, W = self.m, rows.W
         qkv, z = m.proj_qkv(x), _lin(m.in_z, x)
-        beta = torch.sigmoid(_lin(m.in_b, x))
-        g = m.A * F.softplus(_lin(m.in_a, x).float() + m.dt_bias)
+        beta, g = self.fk.gates(_lin(m.in_b, x), _lin(m.in_a, x), m.A, m.dt_bias)    # sigmoid(b), A softplus(a + dt)
         xin, gg, bb = rows.grid(qkv), rows.grid(g), rows.grid(beta)
         self.xin[:, :W].copy_(xin)
         self.g[:, :W].copy_(gg)
         self.beta[:, :W].copy_(bb)
         q, k, v = self._qkv(xin, W)
         adv = rows.advance                                                            # plain step: keep it now
-        o, rec = fused_recurrent_gated_delta_rule(q, k, v, g=gg, beta=bb, initial_state=self.rec,
-                                                  output_final_state=adv is not None, use_qk_l2norm_in_kernel=True)
+        # cells per slot: a slot without rows runs none, so its recurrent state is not read (gdn.recurrent)
+        S = self.rec.shape[0]
         if adv is not None:                                                           # W == 1: one token per slot
-            a = adv.view(-1, 1, 1, 1)
-            self.rec.copy_(torch.where(a, rec, self.rec))
+            n = adv.to(torch.int32)
+        else:
+            n = torch.zeros(S, dtype=torch.int32, device=x.device).scatter_reduce_(
+                0, rows.slot, (rows.j + 1).to(torch.int32), "amax")
+        o = self.fk.recurrent(q, k, v, gg, bb, self.rec, n, store_o=True, store_h=adv is not None)
+        if adv is not None:
             self.conv.copy_(torch.where(adv.view(-1, 1, 1), torch.cat([self.conv[:, 1:], xin], 1), self.conv))
-        o = rows.rows(o)                                                              # [R, Hv, Dv]
-        of = o.float()
-        of = of * torch.rsqrt(of.pow(2).mean(-1, keepdim=True) + m.eps)
-        o = (m.norm_w * of.to(x.dtype)) * torch.sigmoid(z.view_as(o).float())
+        o = self.fk.out(rows.rows(o), z, m.norm_w, m.eps, x.dtype)                     # RMSNorm * w * sigmoid(z)
         from qv_band.models.qwen4.model import _reduce
-        return _reduce(m.tp, _lin(m.out, o.to(x.dtype).reshape(x.shape[0], -1)))
+        return _reduce(m.tp, _lin(m.out, o))
 
     def commit(self, keep, W):
-        from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
         xin = self.xin[:, :W]
         q, k, v = self._qkv(xin, W)
-        mask = (torch.arange(W, device=keep.device).view(1, W) < keep.view(-1, 1)).unsqueeze(-1)   # [S, W, 1]
-        g = torch.where(mask, self.g[:, :W], 0.0)
-        b = torch.where(mask, self.beta[:, :W], torch.zeros_like(self.beta[:, :W]))
-        _, rec = fused_recurrent_gated_delta_rule(q, k, v, g=g, beta=b, initial_state=self.rec,
-                                                  output_final_state=True, use_qk_l2norm_in_kernel=True)
-        self.rec.copy_(rec)
+        # the first keep[s] cells of each slot (the same state as the grid with the later cells' gates at identity);
+        # keep 0: the state is not touched
+        self.fk.recurrent(q, k, v, self.g[:, :W], self.beta[:, :W], self.rec, keep, store_o=False, store_h=True)
         self.conv.copy_(_shift(torch.cat([self.conv, xin], 1), keep, self.conv.shape[1]))
 
     def load(self, slot, st):
@@ -141,6 +131,10 @@ class QSAStatic:
             self.k = torch.zeros(S, qsa.Hk, cap, qsa.D, dtype=dt, device=dev)
             self.v = torch.zeros_like(self.k)
         self.nbcap = cap // ix.ratio + 2
+        from qv_band.layers.bind import kernels
+        self.fk = kernels("sparse attention step", ["attn.rms_rope", "attn.masked_softmax", "attn.gate_mul",
+                                                    "attn.index_scores", "attn.select_idx"], dt)
+        self.rms_rope = self.fk.rms_rope
         if os.environ.get("QV_KV_HOST") == "1" and torch.device(dev).type == "cuda":      # --kv-host: the indexer's keys too
             from qv_band.common.host_alias import host_tensor
             self.blocks = host_tensor((S, self.nbcap, ix.Di), dt, dev)
@@ -156,17 +150,16 @@ class QSAStatic:
         a, ix = self.a, self.a.ix
         R, r = x.shape[0], ix.ratio
         qg = _lin(a.q, x).view(R, a.H, 2 * a.D)
-        q, gate = qg[..., : a.D], qg[..., a.D:].reshape(R, -1)
-        q = rms1(q, a.qn, a.eps)
-        k = rms1(_lin(a.k, x).view(R, a.Hk, a.D), a.kn, a.eps)
+        q = qg[..., : a.D]                                                            # (the gate: qg[..., D:], read by gate_mul)
         v = _lin(a.v, x).view(R, a.Hk, a.D)
         iqk = _lin(a.ix_proj, x)
-        iq = rms1(iqk[:, : ix.Hi * ix.Di].view(R, ix.Hi, ix.Di), ix.q_w1, a.eps)
         iraw = iqk[:, ix.Hi * ix.Di:]
         p = rows.pos
         cos, sin = rope(p + delta.index_select(0, rows.slot))
-        q, k = rope_partial(q, cos[:, None], sin[:, None]), rope_partial(k, cos[:, None], sin[:, None])
-        iq = rope_partial(iq, cos[:, None], sin[:, None])
+        rr = self.rms_rope                                                            # rope_partial(rms1(.)): one kernel
+        q = rr(q, a.qn, a.eps, cos, sin)
+        k = rr(_lin(a.k, x).view(R, a.Hk, a.D), a.kn, a.eps, cos, sin)
+        iq = rr(iqk[:, : ix.Hi * ix.Di].view(R, ix.Hi, ix.Di), ix.q_w1, a.eps, cos, sin)
         sl = rows.slot
         if self.q8 is not None:
             self.q8.write_rows(k, v, sl, rows.j)                                     # at its count + j: = p
@@ -179,43 +172,33 @@ class QSAStatic:
         self.raw[sl, (nraw[sl] + rows.j).clamp(max=self.raw.shape[1] - 1)] = iraw
         S = self.raw.shape[0]
         grp = self.raw.view(S, self.G, r, ix.Di)
-        pooled = rms1(grp.float().mean(2).to(x.dtype), ix.k_w1, a.eps)              # [S, G, Di]
         bpos = (pos0 // r).view(S, 1) + torch.arange(self.G, device=x.device).view(1, -1)   # block index
         bc, bs = rope((bpos * r + delta.view(S, 1)).reshape(-1))
-        keys = rope_partial(pooled.reshape(S * self.G, ix.Di), bc, bs).view(S, self.G, ix.Di)
+        keys = self.rms_rope(grp.float().mean(2).to(x.dtype).reshape(S * self.G, ix.Di), ix.k_w1, a.eps,
+                             bc, bs).view(S, self.G, ix.Di)
         bi = bpos.clamp(max=self.nbcap - 1)
         self.blocks.scatter_(1, bi.unsqueeze(-1).expand(S, self.G, ix.Di), keys)
         # selection: top blocks among the complete ones (all of them while there are <= top) + the unfinished block
         nbq = (p + 1) // r
-        iqf = iq.float()
-        TB = 4096                    # the blocks in tiles: a context of any length needs no [R, NB, Di] copy (fp32 twice) on the card
-        sc = torch.cat([torch.relu(torch.einsum("rhd,rbd->rhb", iqf, self.blocks[:, b0: b0 + TB].index_select(0, sl).float())).sum(1)
-                        for b0 in range(0, self.nbcap, TB)], 1) / math.sqrt(ix.Di)
-        b = torch.arange(self.nbcap, device=x.device)
-        sc = sc.masked_fill(b.view(1, -1) >= nbq.view(-1, 1), float("-inf"))
-        top = min(ix.top, self.nbcap)
-        val, sel = sc.topk(top, dim=-1)
-        tok = (sel.unsqueeze(-1) * r + torch.arange(r, device=x.device)).view(R, -1)
-        tok = torch.where((val > float("-inf")).repeat_interleave(r, 1), tok, -1)
-        tail = nbq.view(-1, 1) * r + torch.arange(r - 1, device=x.device).view(1, -1)
-        tail = torch.where(tail <= p.view(-1, 1), tail, -1)
-        idx = torch.cat([tok, tail], 1)                                               # [R, span]
+        # scores of every block (one kernel, no [R, NB, Di] copy), the top ones, their tokens + the unfinished block's
+        sc = self.fk.index_scores(iq, self.blocks, sl, nbq)
+        val, sel = sc.topk(min(ix.top, self.nbcap), dim=-1)
+        idx = self.fk.select_idx(val, sel, nbq, p, r)                                 # [R, span], -1: no token
         valid = idx >= 0
         if self.q8 is not None:
             q8 = self.q8
-            Ks = self._gather(q8.kid, q8.kmin, q8.kstep, q8.kbw, q8.kt, q8.lc, sl, idx, q8.block)   # [R, span, Hk, D]
-            Vs = self._gather(q8.vid, q8.vmin, q8.vstep, q8.vbw, q8.vt, q8.lc, sl, idx, q8.block)
+            Ks = self._gather(q8.pool.pool, q8.kpg, q8.kmin, q8.kstep, q8.kbw, q8.kt, q8.lc, sl, idx, q8.block)   # [R, span, Hk, D]
+            Vs = self._gather(q8.pool.pool, q8.vpg, q8.vmin, q8.vstep, q8.vbw, q8.vt, q8.lc, sl, idx, q8.block)
         else:
             ic = idx.clamp(min=0, max=self.cap - 1)
             Ks = self.k[sl.view(-1, 1), :, ic]                                        # [R, span, Hk, D]
             Vs = self.v[sl.view(-1, 1), :, ic]
         g = a.H // a.Hk
         qq = q.view(R, a.Hk, g, a.D)
-        s = torch.einsum("rkgd,rskd->rkgs", qq, Ks).float() * a.scale
-        s = s.masked_fill(~valid.view(R, 1, 1, -1), float("-inf"))
-        o = torch.einsum("rkgs,rskd->rkgd", torch.softmax(s, -1).to(q.dtype), Vs).reshape(R, -1)
+        pr = self.fk.masked_softmax(torch.einsum("rkgd,rskd->rkgs", qq, Ks), valid, a.scale, q.dtype)
+        o = torch.einsum("rkgs,rskd->rkgd", pr, Vs).reshape(R, -1)
         from qv_band.models.qwen4.model import _reduce
-        return _reduce(a.tp, _lin(a.o, o * torch.sigmoid(gate)))
+        return _reduce(a.tp, _lin(a.o, self.fk.gate_mul(o, qg)))                      # o * sigmoid(gate)
 
     def commit(self, keep, pos0):
         if self.q8 is not None:
@@ -229,18 +212,8 @@ class QSAStatic:
         if self.q8 is not None:                                        # closed blocks as they are, the tail encoded
             q8, B = self.q8, self.q8.block
             q8.clear(slot)
-            if kv.nc:
-                H, D = kv.H, kv.D
-                for j, (ids, mn, stp, bw) in enumerate(((q8.kid, q8.kmin, q8.kstep, q8.kbw), (q8.vid, q8.vmin, q8.vstep, q8.vbw))):
-                    used = (kv.bw[j][0, : kv.nc].to(torch.int64) * (B * D // 8)).tolist()      # [nc][H] bytes of a block's slot that count
-                    dst, src = ids[slot].view(H, -1), kv.ids[j][0].view(H, -1)
-                    for b_ in range(kv.nc):                                 # only the bytes written: a 6-bit block's tail stays untouched
-                        for h in range(H):
-                            o = b_ * B * D
-                            dst[h, o: o + used[b_][h]].copy_(src[h, o: o + used[b_][h]])
-                    mn[slot, : kv.nc].copy_(kv.mn[j][0, : kv.nc])
-                    stp[slot, : kv.nc].copy_(kv.st[j][0, : kv.nc])
-                    bw[slot, : kv.nc].copy_(kv.bw[j][0, : kv.nc])
+            if kv.nc:                                                   # the wire format: the certified bytes as they are
+                q8.import_closed(slot, kv.export_closed())
             if kv.nt:
                 q8._put(slot, kv.tk, kv.tv, kv.nc)
             else:
@@ -381,6 +354,7 @@ class StaticMixin:
         self.sple = {li: PLEStatic(P, slots, Wmax, dt, getattr(self.L[li], "dev", dev)) for li, P in self.ple.items()}
         self.st_tok = torch.zeros(slots, dtype=torch.long, device=dev)
         self.st_active = torch.zeros(slots, dtype=torch.bool, device=dev)
+        self.st_cslot = torch.zeros(slots, dtype=torch.long, device=dev)      # the slots a commit keeps tokens of
         self.st_pos = torch.zeros(slots, dtype=torch.long, device=dev)
         self.st_delta = torch.zeros(slots, dtype=torch.long, device=dev)        # rotary offset after images
         self.st_logits = torch.zeros(slots, c["vocab"], dtype=torch.float32, device=dev)
@@ -486,7 +460,7 @@ class StaticMixin:
         out, _ = self.mixer.mix(h)
         logits_out.copy_(self.lm_head(out).float())
 
-    def _commit(self, keep, W, gdn=True):
+    def _commit(self, keep, W, gdn=True, absorb=None):
         for L in self.layers:
             sx = self.sx[L.i]
             if L.kind == "linear_attention":
@@ -497,7 +471,7 @@ class StaticMixin:
         for P in self.sple.values():
             P.commit(keep, W)
         if self.mtp is not None:
-            self._mtp_absorb(keep, W)
+            self._mtp_absorb(keep, W, absorb)
         self._hist_commit(keep, W)
         self.st_pos.add_(keep)
 
@@ -739,6 +713,16 @@ class StaticMixin:
     def _static_commit(self):
         self._commit(self.st_acc * self.st_active.long(), self.Wmax)
 
+    @property
+    def commit_by_slots(self) -> bool:
+        """The stepper may commit with static_commit_slots (one graph per number of slots that keep tokens)."""
+        return getattr(self, "pl", None) is None and not getattr(self, "_hostng", False)
+
+    def static_commit_slots(self, A):
+        """static_commit, the MTP absorbing only the A slots in st_cslot[:A] (A * W rows instead of slots * W: the
+        absorb was ~3.3 of a 5 ms commit for one request of four slots, the dev GPU)."""
+        self._commit(self.st_acc * self.st_active.long(), self.Wmax, absorb=self.st_cslot[:A])
+
     # --- the MTP on the slots
     def _mtp_rows(self, hin, toks, rows, pos0):
         """One MTP layer pass over rows (hin [R, n*H] main streams, toks [R]) at MTP positions; -> its streams."""
@@ -753,15 +737,18 @@ class StaticMixin:
         a, inj = L.mlp_hc.mix(x)
         return GatedResidual.add(x, L.moe(a, rows.active), inj)
 
-    def _mtp_absorb(self, keep, W):
-        """The kept pairs into the MTP cache: (newest streams, token 0), (streams of token 0, token 1), ..."""
+    def _mtp_absorb(self, keep, W, sl=None):
+        """The kept pairs into the MTP cache: (newest streams, token 0), (streams of token 0, token 1), ...
+        sl: the slots to absorb (default all; the others keep nothing)."""
         S = keep.shape[0]
         dev = keep.device
-        slot = torch.arange(S, device=dev).repeat_interleave(W)
-        j = torch.arange(W, device=dev).repeat(S)
+        sl = torch.arange(S, device=dev) if sl is None else sl
+        A = sl.shape[0]
+        slot = sl.repeat_interleave(W)
+        j = torch.arange(W, device=dev).repeat(A)
         rows = Rows(slot, j, self.st_mpos[slot] + j, W, S, j < keep[slot])
-        hin = torch.cat([self.st_mh.unsqueeze(1), self.st_h[:, : W - 1]], 1).reshape(S * W, -1)
-        self._mtp_rows(hin, self.st_mtok[:, :W].reshape(-1), rows, self.st_mpos)
+        hin = torch.cat([self.st_mh[sl].unsqueeze(1), self.st_h[sl, : W - 1]], 1).reshape(A * W, -1)
+        self._mtp_rows(hin, self.st_mtok[sl, :W].reshape(-1), rows, self.st_mpos)
         self.smtp.commit(keep, self.st_mpos)
         last = (keep - 1).clamp(min=0)
         newest = self.st_h[:, :W].gather(1, last.view(S, 1, 1).expand(S, 1, self.st_h.shape[-1]))[:, 0]
@@ -790,7 +777,8 @@ class StaticMixin:
                 rows = Rows(sl, j, self.st_mpos[sl] + i, self.Wmax, S)
                 h = self._mtp_rows(h, tok, rows, self.st_mpos)
                 out, _ = self.mtp.mixer.mix(h)
-                lg = self.lm_head(out).float()
+                dh = getattr(self, "draft_head", None)
+                lg = (dh if dh is not None and not sampled else self.lm_head)(out).float()
                 if sampled:
                     ds = []
                     for r in range(n):
@@ -806,6 +794,8 @@ class StaticMixin:
                 else:
                     prob = torch.softmax(lg, -1)
                     pr, d = prob.max(-1)
+                    if dh is not None:                             # subset row -> token id
+                        d = self.draft_ids.index_select(0, d)
                     if ng is not None:                             # the copy goes on only while it agrees
                         agree = agree & ok[:, i] & (ng[:, i] == d)
             elif ng is not None:                                   # past the MTP steps: the agreeing copy

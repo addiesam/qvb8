@@ -2,16 +2,11 @@
 
 This is the one place that answers "which device do we run on, and what is
 our memory budget?". It used to live inside gen_core.py, which meant only the
-LLM path honoured it -- image_gen, sonic_qvb8, lipsync and qwen_local each
 rolled their own, and each got it wrong in a different way:
 
-    image_gen     device was an opaque string, compared as `device == "cuda"`,
                   so "cuda:1" reported zero peak and "auto" was unhandled.
-    sonic_qvb8    `0 if device == 'cpu' else (split(':')[1] if ':' in ...)`
                   turns "auto" and "xpu" into device_id 0 -- it silently picks
                   the wrong GPU instead of asking.
-    lipsync       the same hand-rolled split, same failure.
-    qwen_local    hardcoded "cuda:0" and refused anything else outright.
 
 And the LLM path itself had a hole: memlimit.vram_abort_check polled
 torch.cuda only, so on XPU the ceiling was registered but never enforced.
@@ -25,8 +20,7 @@ Accepted device values, everywhere, in every modality:
     "npu"       Huawei Ascend (torch_npu)
     "cpu"       never touch an accelerator
 
-A GPU that is asked for and not there stops the start.
-"""
+A GPU that is asked for and not there stops the start."""
 from __future__ import annotations
 from qv_band.api import device as qdev
 
@@ -65,8 +59,7 @@ class DevicePlan:
 
     @property
     def index(self) -> int | None:
-        """The ordinal for APIs that want an int (Sonic(device_id=...),
-        qdev.memory(...)). None for XPU and CPU."""
+        """        qdev.memory(...)). None for XPU and CPU."""
         if self.use_cuda and self.gpu_dev and ":" in self.gpu_dev:
             return int(self.gpu_dev.split(":", 1)[1])
         return 0 if self.use_cuda else None
@@ -175,7 +168,6 @@ def prepare_inference(pack_dir: str | None = None, *, device: str = "auto",
 
     Every modality's load path starts here, so --max-memory-gb means the
     same thing whether the model is a 9B LLM, a diffusion transformer, a
-    lip-sync UNet or a TTS decoder.
 
     pack_dir, when given, is checked for a manifest.json so a typo fails as
     "not a pack folder" instead of somewhere inside the loader.
@@ -183,8 +175,7 @@ def prepare_inference(pack_dir: str | None = None, *, device: str = "auto",
     cpu_threads defaults to 1: qv_band's own kernel pool already saturates
     every core, and torch's default intra-op pool contends with it for the
     small slice of ops still on torch (measured 1.62 -> 1.70 tok/s forcing
-    torch down to 1). Pass None to leave torch's threading alone.
-    """
+    torch down to 1). Pass None to leave torch's threading alone."""
     from ai_engine.runtime.memlimit import apply_unified_memory_limit
 
     if pack_dir is not None:

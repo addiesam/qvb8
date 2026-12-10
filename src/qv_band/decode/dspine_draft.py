@@ -1,5 +1,5 @@
 """DSpine parallel drafter (Zhang et al. 2026, "Draft in Parallel, Condition Through Depth", arXiv 2609.36173;
-tencent/Qwen3.8-27B-DSpine-b16) for the speculative harness in spec_decode.py.
+tencent/Qwen3.8-27B-DSpine-b16) for the speculative decoders.
 
 The checkpoint is a DFlash (v1) backbone -- fc over five captured target layers, five causal sliding-window layers,
 no dynamic convs, no candidate selector -- plus the DSpine *code bridge* (`selected_prefix_bridge.*`):

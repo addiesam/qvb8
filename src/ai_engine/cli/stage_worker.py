@@ -71,16 +71,16 @@ def main() -> None:
         # this machine's pool for the stage's layers of saved prefixes (the main server keeps its own layers in its pool)
         from qv_band.api import config_tag, pack_signature
         os.environ["QV_PREFIX_SHARED_TAG"] = config_tag(pack_signature(str(llm.bundle.pack)), params.effective_kv_tau,
-                                                        int(params.kv_residual), str(llm.model.dtype), args.stage_layers)
+                                                        int(params.kv_residual), str(llm.model.dtype), args.stage_layers,
+                                                        __import__("qv_band.api", fromlist=["kv_format_tag"]).kv_format_tag())
         os.environ.setdefault("QV_PREFIX_SHARED_NAME", "qv_prefix_" + os.path.basename(str(llm.bundle.pack).rstrip("/"))
                               + "_stage" + args.stage_layers.replace(":", "-"))
     part = getattr(llm.model, "stage_part", None)
-    if part is not None:                         # a model with its own forward: its part over the target stage link
-        from qv_band.api import TargetStageHost
-        TargetStageHost(part, int(a), int(b)).serve(args.stage_port, args.stage_host)
-        return
-    from qv_band.api import StageHost
-    StageHost(llm.model, llm.tok, int(a), int(b), pack=str(llm.bundle.pack)).serve(args.stage_port, args.stage_host)
+    if part is None:
+        raise SystemExit("llm-stage: only a model with its own forward serves layers for another machine (the TP "
+                         "decoder uses --pp)")
+    from qv_band.api import TargetStageHost
+    TargetStageHost(part, int(a), int(b)).serve(args.stage_port, args.stage_host)
 
 
 if __name__ == "__main__":

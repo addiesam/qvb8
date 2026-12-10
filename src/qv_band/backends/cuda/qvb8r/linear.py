@@ -68,7 +68,7 @@ def chunked_bf16(mod, x2):
     if len(mod.chunks_bf16) == 1 and x2.shape[0] >= mod.in_features:
         # ONE chunk and more rows of X than columns of W (image / video token counts): put the decoded WEIGHT rows back in
         # output order (a contiguous Q x P row copy) and let the GEMM write y directly, as _chunked does. The y[:, orows]
-        # below is a strided column scatter of the whole M x Q result -- Qwen-Image-Edit 1 MP: 0.9 s of index_put per
+        # below is a strided column scatter of the whole M x Q result -- on a 1 MP image: 0.9 s of index_put per
         # call, 11%. Same values: each output element is the same row . column product plus the same bias.
         # decoded straight into output row order (row_base -1, as dense()): no row copy after it
         W = whole(mod, torch.bfloat16)
@@ -91,7 +91,7 @@ def chunked(mod, x2):
     y = torch.empty(x2.shape[0], mod.out_features, device=x2.device, dtype=x2.dtype)
     # fp32 or bf16 activation: the product is accumulated AND returned in fp32, then rounded ONCE to the activation dtype
     # (QVB8's path; an fp16-output GEMM would round twice, and a value past 65504 becomes inf: an fp32 STREAM -- a network
-    # trained in bf16 on a GPU without bf16, e.g. MiniMax-H3 on a V100 -- would turn NaN). An fp16 activation: F.linear.
+    # trained in bf16 on a GPU without bf16, on a V100 -- would turn NaN). An fp16 activation: F.linear.
     wide = x2.dtype in (torch.float32, torch.bfloat16)
     if len(mod.chunks) == 1 and x2.dtype != torch.bfloat16:
         Wo = whole(mod, torch.float16)

@@ -109,3 +109,13 @@ def load_qvb8_llm(model_dir: str, params, *, verbose: bool = True,
 
 
 __all__ = ["LoadedLLM", "load_qvb8_llm"]
+
+
+def load_in_process(model_dir: str, params, *, verbose: bool = True) -> LoadedLLM:
+    """The load an application makes in its own process (no launcher, no torchrun): a model with its own forward
+    runs it; every other one runs on the TP decoder over this one card, one request at a time -- what the server's
+    single mode runs. Generation goes through gen_core.run_generate (the server's scheduler, in this process)."""
+    if params.tp is None:
+        from qv_band.api import TPOptions
+        params.tp = TPOptions(ctx=params.ctx_size, prefill_chunk=int(params.prefill_chunk))
+    return load_qvb8_llm(model_dir, params, verbose=verbose)

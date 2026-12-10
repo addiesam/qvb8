@@ -196,12 +196,23 @@ class ProcTPTarget(torch.nn.Module):
             raise err
         if any(b is None for b in got[1:]):
             raise RuntimeError("proc-tp export: a follower card could not export its share (see its log)")
-        return {"ranks": [own] + [_unpack(b) for b in got[1:]]}
+        shares = [own] + [_unpack(b) for b in got[1:]]
+        if self.canonical_state:                          # one whole, any card count restores it (parallel/shares.py)
+            from qv_band.parallel.shares import merge
+            return merge(shares)
+        return {"ranks": shares}
+
+    @property
+    def canonical_state(self):
+        return bool(getattr(self.local, "canonical_state", False))
 
     def import_state(self, tree, device):
-        shares = tree["ranks"]
-        if len(shares) != self.world:
-            raise ValueError(f"a pool entry of {len(shares)} ranks, this target has {self.world}")
+        if "ranks" in tree:
+            shares = tree["ranks"]
+            if len(shares) != self.world:
+                raise ValueError(f"a pool entry of {len(shares)} ranks, this target has {self.world}")
+        else:                                             # canonical: every card takes its own part of the same tree
+            shares = [tree] * self.world
         packed = [None] + [_pack(x) for x in shares[1:]]  # before the command: nothing may fail between it and the scatter
         self._send("import", self._next)
         self.ctrl.scatter([None], packed)
@@ -242,8 +253,12 @@ class ProcTPTarget(torch.nn.Module):
             self.local.spec_keep([(self._states[h.id], k) for h, k in rows])
 
     # -- static decode: one stepper per card, driven together ----------------------------------------------------
-    def static_stepper(self, reserve=None, slots=None, max_len=None):
-        return _ProcStepper(self, reserve, slots, max_len)
+    @property
+    def static_stepper(self):
+        """Only when the card's own target has static decode (else the engine runs its eager steps)."""
+        if not hasattr(self.local, "static_init"):
+            raise AttributeError("static_stepper")
+        return lambda reserve=None, slots=None, max_len=None: _ProcStepper(self, reserve, slots, max_len)
 
     def prefill_peak(self, tokens):
         """The largest bytes one prefill of `tokens` tokens takes above what each card holds now (a scratch state)."""

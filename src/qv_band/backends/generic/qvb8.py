@@ -6,7 +6,7 @@
 restore = fp16 (the certified restore of every pack), or bf16 with the bf16 escape table when the pack is certified
 for bf16 (`bf16_certified`) and the activation is bf16 -- the same rule as the CUDA module.
 
-Memory: the pack stays as it is. Rows are processed in blocks of about QV_GENERIC_BLOCK elements (default 4 M); each
+Memory: the pack stays as it is. Rows are processed in blocks of about 4 M elements; each
 block's ids are unpacked into a scratch buffer, restored, multiplied into its slice of Y and freed. Peak extra memory
 is about 40 bytes per block element (index arithmetic) -- ~160 MB at the default, independent of the model size.
 
@@ -24,7 +24,7 @@ import torch.nn.functional as F
 
 
 
-BLOCK = int(os.environ.get("QV_GENERIC_BLOCK", str(4 << 20)))
+BLOCK = 4 << 20
 _FP64 = ("cpu", "cuda", "xpu")
 
 

@@ -18,8 +18,7 @@ _DONE = False
 
 
 def _ext():
-    from .fused_attn import _cuda_ext
-    return _cuda_ext(qdev.current_device())
+    return qdev.HW.wmma_ext(qdev.current_device())      # the card's WMMA kernels (None where it does not use them)
 
 
 def install(config, dtype: torch.dtype) -> bool:

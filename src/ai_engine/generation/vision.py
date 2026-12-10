@@ -42,7 +42,8 @@ def has_images(messages) -> bool:
     for m in messages or []:
         c = m.get("content")
         if isinstance(c, list) and any(
-                isinstance(p, dict) and p.get("type") in ("image_url", "image")
+                isinstance(p, dict) and p.get("type") in ("image_url", "image", "input_image",
+                                                          "video_url", "video", "input_video")
                 for p in c):
             return True
     return False
@@ -79,6 +80,8 @@ def split_messages(messages):
                 if p.get("type") in ("image_url", "image"):
                     images.append(_load_image(p))
                     parts.append({"type": "image"})
+                elif p.get("type") in ("video_url", "video", "input_video"):
+                    raise ValueError("this model takes no video input")
                 elif p.get("type") == "text":
                     parts.append({"type": "text", "text": p.get("text", "")})
             m = dict(m, content=parts)
@@ -215,36 +218,21 @@ class VisionAdapter:
         source = pack
         # Image processor only (PIL backend): the stock Qwen3VLProcessor also
         # builds a video processor that imports torchvision, which is not in
-        # the serving venv (same reason as pipelines/image_edit._processor).
+        # the serving venv .
         # Image tokens are expanded here instead of by the processor.
         from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import (
             Qwen2VLImageProcessorPil)
         pp = pack if os.path.isfile(os.path.join(pack, "preprocessor_config.json")) else source
-        # The picture size limit is the model's own (preprocessor_config.json). A launcher may set a lower one.
+        # The picture size limit is the model's own (preprocessor_config.json)
         self.image_processor = Qwen2VLImageProcessorPil.from_pretrained(pp)
-        max_px = os.environ.get("LLM_VISION_MAX_PIXELS")
-        if max_px:
-            self.image_processor = Qwen2VLImageProcessorPil.from_pretrained(
-                pp, size={"shortest_edge": 65536, "longest_edge": int(max_px)})
         print(f"[vision] picture size {self.image_processor.size}", flush=True)
 
-        # Vision tower class + rope-index owner for this architecture.
-        mt = self.config.model_type
-        # a model whose config CLASS derives from Qwen3.5's (SenseNova-Loop: SenseNovaLoopConfig(Qwen3_5Config)) has
-        # the Qwen3.5 tower and rope index
-        bases = {c.__name__ for c in type(self.config).__mro__}
-        if mt != "qwen3_5_moe" and "Qwen3_5MoeConfig" in bases:
-            mt = "qwen3_5_moe"
-        elif mt not in ("qwen3_5", "qwen3_5_moe") and "Qwen3_5Config" in bases:
-            mt = "qwen3_5"
-        if mt == "qwen3_5_moe":
-            from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as mod
-            vis_cls, owner_cls = mod.Qwen3_5MoeVisionModel, mod.Qwen3_5MoeModel
-        elif mt == "qwen3_5":
-            from transformers.models.qwen3_5 import modeling_qwen3_5 as mod
-            vis_cls, owner_cls = mod.Qwen3_5VisionModel, mod.Qwen3_5Model
-        else:
-            raise RuntimeError(f"vision not wired for model_type {mt!r}")
+        # Vision tower class + rope-index owner: the model's adapter says (no model names here)
+        from qv_band.api import find_adapter
+        ad = find_adapter(self.config)
+        if ad is None:
+            raise RuntimeError(f"vision: no model adapter for model_type {self.config.model_type!r}")
+        vis_cls, owner_cls = ad.vision_classes(self.config)
         self._owner_cls = owner_cls
 
         dev = bundle.gpu_dev or "cpu"
@@ -578,7 +566,7 @@ class ServiceVision:
 
 def adapter(bundle, drafter=None):
     """Lazily build (once) the vision adapter for the served bundle. A model whose adapter names one gets that
-    (e.g. vision_cradio.py: C-RADIO tower, same generate() contract); `drafter` is the server's speculative drafter,
+    (same generate() contract); `drafter` is the server's speculative drafter,
     used by that adapter's decode loop."""
     global _ADAPTER
     if _ADAPTER is None or _ADAPTER.bundle is not bundle:

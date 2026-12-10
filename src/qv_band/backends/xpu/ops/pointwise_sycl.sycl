@@ -1,0 +1,195 @@
+/*
+ * fused_pointwise_sycl -- RMSNorm, gated RMSNorm and SwiGLU of the Qwen3.5-family decoder as ONE kernel launch
+ * each, for Intel GPUs (torch XPU device). The SYCL counterpart of the Triton kernels in
+ * qv_band/decode/fused_pointwise.py (_rmsnorm_k, _rmsnorm_gated_k, _swiglu_k): the same arithmetic in fp32 with
+ * the same rounding points as the eager transformers code, each tensor read once and written once.
+ *
+ * Why it matters here: on an Arc iGPU every small torch op costs ~25 us of host dispatch, and a decode step of
+ * the 9B runs ~4000 of them next to its 249 packed linears (165 ms of a 422 ms step). An eager RMSNorm is 8
+ * ops, a gated one 9, SwiGLU 2.
+ *
+ *   rmsnorm(X, W, eps)             y = T( x * rsqrt(mean(x^2) + eps) * (1 + w) )
+ *   rmsnorm_gated(X, Z, W, eps, round_b)
+ *                                   a = T( x * rsqrt(mean(x^2) + eps) );  b = w * a  (rounded to T if round_b:
+ *                                   a weight in the input dtype makes the eager product that dtype)
+ *                                   y = T( b * silu(z) )
+ *   swiglu(G, U)                    y = T( T(silu(g)) * u )          silu(v) = v / (1 + exp(-v))
+ *   T = the activation dtype (fp16, bf16 or fp32); X / Z / G / U share it; W is fp16, bf16 or fp32.
+ * The row sum of squares is reduced in a different order than torch's mean, so a normalised value can differ in
+ * the last fp32 bit before the rounding to T (as the Triton kernels' does).
+ *
+ * Built on first use by qv_band/common/jit_ext.py (load_sycl_ext): Intel oneAPI icx (+ MSVC on Windows).
+ */
+#include <cstdint>
+#include <sycl/sycl.hpp>
+#include <torch/extension.h>
+#include <c10/xpu/XPUStream.h>
+
+using sycl::half;
+struct bf16 { uint16_t bits; };                 /* torch.bfloat16: the upper half of an fp32 */
+
+static inline float ld(const float* p, size_t i) { return p[i]; }
+static inline float ld(const half* p, size_t i) { return static_cast<float>(p[i]); }
+static inline float ld(const bf16* p, size_t i) { return sycl::bit_cast<float>((uint32_t)p[i].bits << 16); }
+
+static inline uint16_t bf16_bits(float v) {     /* round to nearest even, as torch's fp32 -> bf16 */
+    uint32_t u = sycl::bit_cast<uint32_t>(v);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+/* v rounded to the dtype of the pointer's element, as fp32 (the rounding points of the eager code) */
+static inline float rnd(float v, const float*) { return v; }
+/* fp16 in integer arithmetic, like bf16: the float -> half -> float conversion pair did not give the rounded value
+ * in the gated norm on an Arrow Lake iGPU (22688 of 65536 results off against numpy, 2026-11-30). */
+static inline float rnd(float v, const half*) {
+    const uint32_t u = sycl::bit_cast<uint32_t>(v), sign = u & 0x80000000u, a = u & 0x7FFFFFFFu;
+    if (a >= 0x7F800000u) return v;                                              /* inf, nan */
+    if (a < 0x38800000u)                                                         /* below 2^-14: steps of 2^-24 */
+        return sycl::bit_cast<float>(sign | sycl::bit_cast<uint32_t>(
+            sycl::rint(sycl::bit_cast<float>(a) * 16777216.0f) * (1.0f / 16777216.0f)));
+    const uint32_t r = (a + 0xFFFu + ((a >> 13) & 1u)) & ~0x1FFFu;               /* 10 bits, ties to even */
+    return sycl::bit_cast<float>(sign | (r >= 0x47800000u ? 0x7F800000u : r));   /* 65520 and above: inf */
+}
+static inline float rnd(float v, const bf16*) { return sycl::bit_cast<float>((uint32_t)bf16_bits(v) << 16); }
+
+static inline void st(float* p, size_t i, float v) { p[i] = v; }
+static inline void st(half* p, size_t i, float v) { p[i] = static_cast<half>(v); }
+static inline void st(bf16* p, size_t i, float v) { p[i].bits = bf16_bits(v); }
+
+static inline float silu(float v) { return v / (1.0f + sycl::exp(-v)); }
+
+template <typename T, typename WT> class RmsKernel;
+template <typename T, typename WT> class RmsGatedKernel;
+template <typename T> class SwigluKernel;
+
+static sycl::queue& queue_of(const torch::Tensor& t) {
+    return c10::xpu::getCurrentXPUStream(t.get_device()).queue();
+}
+/* Not waited for on torch's in-order queue: whatever reads the output is queued behind the kernel. */
+static inline void done(sycl::queue& q, sycl::event ev) { if (!q.is_in_order()) ev.wait(); }
+
+/* One work-group per row; `local` threads share the row's columns (thread t takes t, t+local, ...). */
+static inline size_t local_for(int64_t N) { return N <= 512 ? 32 : 256; }
+
+template <typename T, typename WT>
+static void run_rms(sycl::queue& q, const T* x, const WT* w, T* y, int64_t rows, int64_t N, float eps) {
+    const size_t local = local_for(N);
+    done(q, q.submit([&](sycl::handler& h) {
+        h.parallel_for<RmsKernel<T, WT>>(
+            sycl::nd_range<1>(sycl::range<1>((size_t)rows * local), sycl::range<1>(local)),
+            [=](sycl::nd_item<1> it) {
+                const size_t base = it.get_group(0) * (size_t)N;
+                const size_t t = it.get_local_id(0), L = it.get_local_range(0);
+                float s = 0.f;
+                for (size_t c = t; c < (size_t)N; c += L) { const float v = ld(x, base + c); s += v * v; }
+                s = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
+                const float inv = sycl::rsqrt(s / (float)N + eps);
+                for (size_t c = t; c < (size_t)N; c += L)
+                    st(y, base + c, ld(x, base + c) * inv * (1.0f + ld(w, c)));
+            });
+    }));
+}
+
+template <typename T, typename WT>
+static void run_gated(sycl::queue& q, const T* x, const T* z, const WT* w, T* y, int64_t rows, int64_t N,
+                      float eps, bool round_b) {
+    const size_t local = local_for(N);
+    done(q, q.submit([&](sycl::handler& h) {
+        h.parallel_for<RmsGatedKernel<T, WT>>(
+            sycl::nd_range<1>(sycl::range<1>((size_t)rows * local), sycl::range<1>(local)),
+            [=](sycl::nd_item<1> it) {
+                const size_t base = it.get_group(0) * (size_t)N;
+                const size_t t = it.get_local_id(0), L = it.get_local_range(0);
+                float s = 0.f;
+                for (size_t c = t; c < (size_t)N; c += L) { const float v = ld(x, base + c); s += v * v; }
+                s = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
+                const float inv = sycl::rsqrt(s / (float)N + eps);
+                for (size_t c = t; c < (size_t)N; c += L) {
+                    const float a = rnd(ld(x, base + c) * inv, y);          /* hidden.to(input_dtype) */
+                    float b = ld(w, c) * a;
+                    if (round_b) b = rnd(b, y);
+                    st(y, base + c, b * silu(ld(z, base + c)));
+                }
+            });
+    }));
+}
+
+template <typename T>
+static void run_swiglu(sycl::queue& q, const T* g, const T* u, T* y, int64_t n) {
+    done(q, q.submit([&](sycl::handler& h) {
+        h.parallel_for<SwigluKernel<T>>(sycl::range<1>((size_t)n), [=](sycl::id<1> i) {
+            const float s = rnd(silu(ld(g, i[0])), y);                      /* silu() returns the input dtype */
+            st(y, i[0], s * ld(u, i[0]));
+        });
+    }));
+}
+
+static void check(const torch::Tensor& t, const char* what) {
+    const auto d = t.scalar_type();
+    TORCH_CHECK(t.device().is_xpu() && t.is_contiguous() && (d == torch::kHalf || d == torch::kBFloat16 || d == torch::kFloat),
+                "fused_pointwise_sycl: ", what, " must be a contiguous fp16 / bf16 / fp32 XPU tensor");
+}
+
+/* Calls F<T, WT>(x pointer type, w pointer type) for the dtypes of the activation `a` and the weight `w`. */
+#define DISPATCH2(a, w, CALL)                                                                         \
+    do {                                                                                              \
+        const auto ad = (a).scalar_type(); const auto wd = (w).scalar_type();                         \
+        if (ad == torch::kFloat) {                                                                    \
+            if (wd == torch::kFloat) { CALL(float, float); } else if (wd == torch::kHalf) { CALL(float, half); } else { CALL(float, bf16); } \
+        } else if (ad == torch::kHalf) {                                                              \
+            if (wd == torch::kFloat) { CALL(half, float); } else if (wd == torch::kHalf) { CALL(half, half); } else { CALL(half, bf16); } \
+        } else {                                                                                      \
+            if (wd == torch::kFloat) { CALL(bf16, float); } else if (wd == torch::kHalf) { CALL(bf16, half); } else { CALL(bf16, bf16); } \
+        }                                                                                             \
+    } while (0)
+
+/* X (rows, N), W (N) -> Y (rows, N) in X's dtype. */
+torch::Tensor rmsnorm(torch::Tensor X, torch::Tensor W, double eps) {
+    check(X, "X"); check(W, "W");
+    TORCH_CHECK(X.dim() == 2 && W.numel() == X.size(1), "fused_pointwise_sycl rmsnorm: X (rows, N), W (N)");
+    auto Y = torch::empty_like(X);
+    const int64_t rows = X.size(0), N = X.size(1);
+    if (rows == 0) return Y;
+    auto& q = queue_of(X);
+#define CALL(T, WT) run_rms<T, WT>(q, (const T*)X.data_ptr(), (const WT*)W.data_ptr(), (T*)Y.data_ptr(), rows, N, (float)eps)
+    DISPATCH2(X, W, CALL);
+#undef CALL
+    return Y;
+}
+
+/* X, Z (rows, N) of one dtype, W (N) -> Y (rows, N) in X's dtype. */
+torch::Tensor rmsnorm_gated(torch::Tensor X, torch::Tensor Z, torch::Tensor W, double eps, bool round_b) {
+    check(X, "X"); check(Z, "gate"); check(W, "W");
+    TORCH_CHECK(X.dim() == 2 && Z.sizes() == X.sizes() && Z.scalar_type() == X.scalar_type() && W.numel() == X.size(1),
+                "fused_pointwise_sycl rmsnorm_gated: X and gate (rows, N) of one dtype, W (N)");
+    auto Y = torch::empty_like(X);
+    const int64_t rows = X.size(0), N = X.size(1);
+    if (rows == 0) return Y;
+    auto& q = queue_of(X);
+#define CALL(T, WT) run_gated<T, WT>(q, (const T*)X.data_ptr(), (const T*)Z.data_ptr(), (const WT*)W.data_ptr(), \
+                                     (T*)Y.data_ptr(), rows, N, (float)eps, round_b)
+    DISPATCH2(X, W, CALL);
+#undef CALL
+    return Y;
+}
+
+/* G, U of one shape and dtype -> Y. */
+torch::Tensor swiglu(torch::Tensor G, torch::Tensor U) {
+    check(G, "gate"); check(U, "up");
+    TORCH_CHECK(G.sizes() == U.sizes() && G.scalar_type() == U.scalar_type(), "fused_pointwise_sycl swiglu: gate and up of one shape and dtype");
+    auto Y = torch::empty_like(G);
+    const int64_t n = G.numel();
+    if (n == 0) return Y;
+    auto& q = queue_of(G);
+    const auto d = G.scalar_type();
+    if (d == torch::kFloat) run_swiglu<float>(q, (const float*)G.data_ptr(), (const float*)U.data_ptr(), (float*)Y.data_ptr(), n);
+    else if (d == torch::kHalf) run_swiglu<half>(q, (const half*)G.data_ptr(), (const half*)U.data_ptr(), (half*)Y.data_ptr(), n);
+    else run_swiglu<bf16>(q, (const bf16*)G.data_ptr(), (const bf16*)U.data_ptr(), (bf16*)Y.data_ptr(), n);
+    return Y;
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("rmsnorm", &rmsnorm, "zero-centred RMSNorm: T(x * rsqrt(mean(x^2) + eps) * (1 + w))");
+    m.def("rmsnorm_gated", &rmsnorm_gated, "gated RMSNorm: T(w * T(x * rsqrt(mean(x^2) + eps)) * silu(gate))");
+    m.def("swiglu", &swiglu, "SwiGLU: T(T(silu(gate)) * up)");
+}

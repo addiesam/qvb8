@@ -1,4 +1,4 @@
-"""The causal conv1d of the hybrid models (Qwen3.5 / 3.6 / 3.8, dense and MoE, Qwen3-Next, Nemotron-H).
+"""The causal conv1d of the hybrid models (any transformers model file that defines causal_conv1d_fn / _update).
 
 transformers uses the causal_conv1d package wherever it is installed. Its kernels exist only for some cards
 (Backend.plain_conv1d): on a V100 they import and then fail at the first call. There, and on other hardware, the loaders
@@ -10,17 +10,15 @@ import functools
 import importlib
 import importlib.util
 
-MODULES = ("qwen3_5.modeling_qwen3_5", "qwen3_5_moe.modeling_qwen3_5_moe", "qwen3_next.modeling_qwen3_next")
-
-
-def use_torch_conv1d(names: tuple = ("causal_conv1d_fn", "causal_conv1d_update")) -> list[str]:
-    """Use the torch body of `names` in every model file that has them. Returns the names that were changed. Each model
-    file has its own copy of the functions, so every file is changed."""
+def use_torch_conv1d(names: tuple = ("causal_conv1d_fn", "causal_conv1d_update"), modules: tuple = ()) -> list[str]:
+    """Use the torch body of `names` in every LOADED transformers model file that has them (no list of models: whatever
+    model was loaded). Returns the names that were changed. Each model file has its own copy, so every file is changed."""
+    import sys
+    for mod in modules:                       # the model files the caller (a model's adapter) names: loaded here first
+        importlib.import_module(mod)
     changed = set()
-    for module in MODULES:
-        try:
-            m = importlib.import_module("transformers.models." + module)
-        except ImportError:
+    for key, m in list(sys.modules.items()):
+        if not (key.startswith("transformers.models.") and key.rsplit(".", 1)[-1].startswith("modeling_")) or m is None:
             continue
         for name in names:
             body = getattr(getattr(m, name, None), "__wrapped__", None)
@@ -66,9 +64,10 @@ def use_package() -> bool:
     return True
 
 
-def prepare(text_config=None) -> None:
-    """Before a model is built. text_config: its config, or None when it is known to have linear-attention layers."""
+def prepare(text_config=None, modules: tuple = ()) -> None:
+    """Before a model is built. text_config: its config, or None when it is known to have linear-attention layers.
+    modules: the transformers model files the model will use (its adapter names them: they may not be loaded yet)."""
     if text_config is not None and "linear_attention" not in (getattr(text_config, "layer_types", None) or ()):
         return
     if not use_package():
-        use_torch_conv1d()
+        use_torch_conv1d(modules=modules)

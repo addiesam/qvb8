@@ -21,12 +21,12 @@ import torch
 import triton
 import triton.language as tl
 
-from qv_band.backends.cuda.static_decode_kernels import _ld_ids
+from qv_band.backends.cuda.static_decode_kernels import _dec, _ld_ids
 
 
 @triton.jit
-def _blk_attn(q_ptr, kid_ptr, vid_ptr, kmn_ptr, kst_ptr, vmn_ptr, vst_ptr, kbw_ptr, vbw_ptr, lc_ptr, o_ptr, l_ptr,
-              R, scale, NB, sqs, sqh, sqr, sis, sih, sij, sms, smh, smb, sos, soh, sop, sor, sls, slh, slp,
+def _blk_attn(q_ptr, pool_ptr, kpg_ptr, vpg_ptr, kmn_ptr, kst_ptr, vmn_ptr, vst_ptr, kbw_ptr, vbw_ptr, nc_ptr, o_ptr, l_ptr,
+              R, scale, NB, PB: tl.constexpr, sqs, sqh, sqr, sms, smh, smb, sos, soh, sop, sor, sls, slh, slp,
               HKV: tl.constexpr, RP: tl.constexpr, D: tl.constexpr, BN: tl.constexpr, CH: tl.constexpr,
               QBLK: tl.constexpr):
     pid = tl.program_id(0)
@@ -34,7 +34,7 @@ def _blk_attn(q_ptr, kid_ptr, vid_ptr, kmn_ptr, kst_ptr, vmn_ptr, vst_ptr, kbw_p
     rb = tl.program_id(2)                                                  # a tile of RP query rows
     s = pid // HKV
     h = pid % HKV
-    Lc = tl.load(lc_ptr + s)
+    Lc = tl.load(nc_ptr + s) * QBLK                                     # keys held as ids
     lo = part * CH
     hi = tl.minimum(lo + CH, Lc)
     rr = rb * RP + tl.arange(0, RP)
@@ -49,18 +49,18 @@ def _blk_attn(q_ptr, kid_ptr, vid_ptr, kmn_ptr, kst_ptr, vmn_ptr, vst_ptr, kbw_p
         jm = rj < hi
         mo = s * sms + h * smh + (j0 // QBLK) * smb + rd                  # BN divides QBLK: one block per tile
         blk = j0 // QBLK
-        base = s * sis + h * sih + blk * QBLK * sij                         # the block's byte slot (ids: 6 or 8 bits, kv/codec.py)
-        rin = (rj - blk * QBLK)[:, None] * sij + rd[None, :]
-        ids = _ld_ids(kid_ptr, base, tl.load(kbw_ptr + (s * NB + blk) * HKV + h).to(tl.int32), rin, jm[:, None]).to(tl.float32)
-        k = (tl.load(kmn_ptr + mo)[None, :] + ids * tl.load(kst_ptr + mo)[None, :]).to(tl.float16)
+        e = (s * NB + blk) * HKV + h                                        # the (block, head): pages e * 16 .., bits e
+        rin = (rj - blk * QBLK)[:, None] * D + rd[None, :]
+        ids = _ld_ids(pool_ptr, kpg_ptr + e * 16, PB, tl.load(kbw_ptr + e).to(tl.int32), rin, jm[:, None]).to(tl.float32)
+        k = _dec(tl.load(kmn_ptr + mo)[None, :], ids, tl.load(kst_ptr + mo)[None, :]).to(tl.float16)
         sc = tl.dot(q, tl.trans(k)).to(tl.float32) * scale
         sc = tl.where(jm[None, :], sc, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(sc, 1))
         alpha = tl.exp(m_i - m_new)
         p = tl.exp(sc - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
-        ids = _ld_ids(vid_ptr, base, tl.load(vbw_ptr + (s * NB + blk) * HKV + h).to(tl.int32), rin, jm[:, None]).to(tl.float32)
-        v = (tl.load(vmn_ptr + mo)[None, :] + ids * tl.load(vst_ptr + mo)[None, :]).to(tl.float16)
+        ids = _ld_ids(pool_ptr, vpg_ptr + e * 16, PB, tl.load(vbw_ptr + e).to(tl.int32), rin, jm[:, None]).to(tl.float32)
+        v = _dec(tl.load(vmn_ptr + mo)[None, :], ids, tl.load(vst_ptr + mo)[None, :]).to(tl.float16)
         acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v).to(tl.float32)
         m_i = m_new
     ok = l_i > 0
@@ -78,6 +78,61 @@ def _parts(cap: int, block: int) -> tuple[int, int]:
     return -(-cap // CH), CH
 
 
+@triton.jit
+def _tail_merge(q, kt, vt, vis, o, l, out, lse, T, G, P, Bt, scale,
+                sq_s, sq_h, sq_t, sk_s, sk_h, sk_b, sv_s, sv_h, sv_b, so_s, so_h, so_p, so_r, sl_s, sl_h, sl_p,
+                sout_s, sout_h, sout_t, slse_s, slse_h,
+                HKV: tl.constexpr, D: tl.constexpr, BN: tl.constexpr, PB: tl.constexpr):
+    """One (slot, KV head, row r = t * G + g): attention over the dense tail keys j < vis[s, t] (online softmax in
+    chunks of BN), then merged with the closed parts' (o, lse) by log-sum-exp. -> out [S, Hq, T, D], lse [S, Hq, T]."""
+    pid = tl.program_id(0)
+    s = pid // HKV
+    h = pid % HKV
+    r = tl.program_id(1)
+    t = r // G
+    hq = h * G + r % G
+    d = tl.arange(0, D)
+    qv = tl.load(q + s * sq_s + hq * sq_h + t * sq_t + d).to(tl.float16).to(tl.float32)
+    nv = tl.load(vis + s * T + t)
+    m_i = float("-inf")
+    l_i = 0.0
+    acc = tl.zeros([D], dtype=tl.float32)
+    for j0 in range(0, Bt, BN):
+        jj = j0 + tl.arange(0, BN)
+        ok = (jj < nv) & (jj < Bt)
+        k = tl.load(kt + s * sk_s + h * sk_h + jj[:, None] * sk_b + d[None, :], mask=ok[:, None], other=0.0).to(tl.float32)
+        sc = tl.where(ok, tl.sum(k * qv[None, :], 1) * scale, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(sc, 0))
+        m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
+        alpha = tl.exp(m_i - m_use)
+        p = tl.where(ok, tl.exp(sc - m_use), 0.0)
+        v = tl.load(vt + s * sv_s + h * sv_h + jj[:, None] * sv_b + d[None, :], mask=ok[:, None], other=0.0).to(tl.float32)
+        l_i = l_i * alpha + tl.sum(p, 0)
+        acc = acc * alpha + tl.sum(p[:, None] * v, 0)
+        m_i = m_new
+    lse_t = tl.where(l_i > 0, m_i + tl.log(tl.maximum(l_i, 1e-30)), float("-inf"))
+    ot = acc / tl.maximum(l_i, 1e-30)
+    base_l = l + s * sl_s + h * sl_h + r
+    M = lse_t
+    for p0 in range(0, P, PB):
+        pp = p0 + tl.arange(0, PB)
+        M = tl.maximum(M, tl.max(tl.load(base_l + pp * sl_p, mask=pp < P, other=float("-inf")), 0))
+    M = tl.maximum(M, -1e30)
+    wt = tl.exp(lse_t - M)
+    den = wt
+    res = wt * ot
+    base_o = o + s * so_s + h * so_h + r * so_r
+    for p0 in range(0, P, PB):
+        pp = p0 + tl.arange(0, PB)
+        wp = tl.exp(tl.load(base_l + pp * sl_p, mask=pp < P, other=float("-inf")) - M)
+        op = tl.load(base_o + pp[:, None] * so_p + d[None, :], mask=(pp < P)[:, None], other=0.0)
+        den += tl.sum(wp, 0)
+        res += tl.sum(wp[:, None] * op, 0)
+    den = tl.maximum(den, 1e-30)
+    tl.store(out + s * sout_s + hq * sout_h + t * sout_t + d, res / den)
+    tl.store(lse + s * slse_s + hq * slse_h + t, M + tl.log(den))
+
+
 def _closed_triton(q, cache, scale, T, G):
     """-> o [S, Hkv, P, R, D] (normalised), lse [S, Hkv, P, R]; rows r = t * G + g."""
     S, Hq, _, D = q.shape
@@ -91,9 +146,9 @@ def _closed_triton(q, cache, scale, T, G):
     l = torch.empty(S, Hkv, P, NR * RP, dtype=torch.float32, device=q.device)
     BN = 32 if cache.block % 32 == 0 else cache.block
     km = cache.kmin                                                          # [S, nb, Hkv, D]
-    _blk_attn[(S * Hkv, P, NR)](qg, cache.kid, cache.vid, cache.kmin, cache.kstep, cache.vmin, cache.vstep,
-                                cache.kbw, cache.vbw, cache.lc.contiguous(), o, l, R, float(scale), cache.kmin.shape[1], qg.stride(0), qg.stride(1), qg.stride(2),
-                                cache.kid.stride(0), cache.kid.stride(1), cache.kid.stride(2),
+    _blk_attn[(S * Hkv, P, NR)](qg, cache.pool.pool, cache.kpg, cache.vpg, cache.kmin, cache.kstep, cache.vmin, cache.vstep,
+                                cache.kbw, cache.vbw, cache.nc, o, l, R, float(scale), cache.kmin.shape[1],
+                                cache.pool.PB, qg.stride(0), qg.stride(1), qg.stride(2),
                                 km.stride(0), km.stride(2), km.stride(1),
                                 o.stride(0), o.stride(1), o.stride(2), o.stride(3), l.stride(0), l.stride(1), l.stride(2),
                                 HKV=Hkv, RP=RP, D=D, BN=BN, CH=CH, QBLK=cache.block, num_warps=4, num_stages=1)
@@ -118,7 +173,7 @@ def _wmma(ext, q, cache, vis, scale, T, G):
     l = torch.empty_like(m)
     out = torch.empty(S, Hq, T, D, dtype=torch.float32, device=q.device)
     lse = torch.empty(S, Hq, T, dtype=torch.float32, device=q.device)
-    ext.fwd_static(q, cache.kid, cache.vid, cache.kmin, cache.kstep, cache.vmin, cache.vstep, cache.kbw, cache.vbw, cache.kt, cache.vt,
+    ext.fwd_static(q, cache.pool.pool, cache.kpg, cache.vpg, cache.kmin, cache.kstep, cache.vmin, cache.vstep, cache.kbw, cache.vbw, cache.kt, cache.vt,
                    cache.lc.contiguous(), vis.contiguous(), o, m, l, out, lse, tps, cache.block, float(scale))
     return out, lse
 
@@ -128,13 +183,13 @@ def kernel_for(device, head_dim: int, block: int, dtype):
     once, when it is made."""
     if not (qdev.HW.wmma_kernels and head_dim in (128, 256) and block % 32 == 0 and dtype == torch.float16):
         return None
-    from qv_band.kv.fused_attn import _cuda_ext
+    from qv_band.backends.cuda.wmma_ext import ext as _cuda_ext
     return _cuda_ext(device)
 
 
 def plan_line(device, config, dtype) -> str:
     """The start log's line about the attention over the static qvb8 KV cache (Tensor Parallel decoders)."""
-    from qv_band.kv.fused_attn import head_dim_of
+    from qv_band.backends.cuda.wmma_ext import head_dim_of
     d = head_dim_of(config)
     kernel = "WMMA kernels" if kernel_for(device, d, 256, dtype) is not None else "Triton kernel"
     return f"[plan] attention over the static qvb8 KV cache / {qdev.HW.caps.name} / head dim {d} / {dtype}: {kernel}"
@@ -142,7 +197,7 @@ def plan_line(device, config, dtype) -> str:
 
 def qvb8_attention(q, cache, vis, scale: float):
     S, Hq, T, D = q.shape
-    Hkv = cache.kid.shape[1]
+    Hkv = cache.kmin.shape[2]
     G = Hq // Hkv
     R = G * T
     if cache.ext is not None:
@@ -151,27 +206,16 @@ def qvb8_attention(q, cache, vis, scale: float):
             q = q.contiguous()
         return _wmma(cache.ext, q, cache, vis.long(), scale, T, G)
     o, l = _closed_triton(q.contiguous(), cache, scale, T, G)
+    # the dense tail (keys j < vis[s, t] of query t) and the merge with the closed parts by log-sum-exp: one launch
     P = o.shape[2]
-    # the dense tail: keys j < vis[s, t] of query t (rows r = t * G + g)
-    qg = q.reshape(S, Hkv, G, T, D).transpose(2, 3).reshape(S, Hkv, R, D).to(cache.kt.dtype)   # q may be strided
     kt, vt = cache.kt, cache.vt                                             # [S, Hkv, Bt, D]
-    st = torch.matmul(qg, kt.transpose(-1, -2)).float() * scale            # [S, Hkv, R, Bt]
-    Bt = kt.shape[2]
-    see = torch.arange(Bt, device=q.device).view(1, 1, Bt) < vis.view(S, T, 1).expand(S, T, G).reshape(S, R, 1)
-    st = st.masked_fill(~see.unsqueeze(1), float("-inf"))
-    mt = st.amax(-1, keepdim=True).clamp(min=-1e30)
-    pt = torch.exp(st - mt)
-    lt = pt.sum(-1, keepdim=True)
-    ot = torch.matmul(pt.to(vt.dtype), vt).float() / lt.clamp(min=1e-30)  # [S, Hkv, R, D]
-    lset = torch.where(lt[..., 0] > 0, mt[..., 0] + torch.log(lt[..., 0].clamp(min=1e-30)),
-                       torch.full_like(mt[..., 0], float("-inf")))
-    # merge the parts and the tail by log-sum-exp
-    L = torch.cat([l, lset.unsqueeze(2)], 2)                               # [S, Hkv, P + 1, R]
-    M = L.amax(2, keepdim=True).clamp(min=-1e30)
-    w = torch.exp(L - M)
-    den = w.sum(2)                                                          # [S, Hkv, R]
-    out = ((w[:, :, :P, :, None] * o).sum(2) + w[:, :, P, :, None] * ot) / den.clamp(min=1e-30)[..., None]
-    lse = M[:, :, 0] + torch.log(den.clamp(min=1e-30))
-    out = out.view(S, Hkv, T, G, D).transpose(2, 3).reshape(S, Hq, T, D)
-    lse = lse.view(S, Hkv, T, G).transpose(2, 3).reshape(S, Hq, T)
+    out = torch.empty(S, Hq, T, D, dtype=torch.float32, device=q.device)
+    lse = torch.empty(S, Hq, T, dtype=torch.float32, device=q.device)
+    vis = vis.to(torch.long).contiguous()
+    _tail_merge[(S * Hkv, R)](q, kt, vt, vis, o, l, out, lse, T, G, P, kt.shape[2], float(scale),
+                              q.stride(0), q.stride(1), q.stride(2), kt.stride(0), kt.stride(1), kt.stride(2),
+                              vt.stride(0), vt.stride(1), vt.stride(2), o.stride(0), o.stride(1), o.stride(2), o.stride(3),
+                              l.stride(0), l.stride(1), l.stride(2), out.stride(0), out.stride(1), out.stride(2),
+                              lse.stride(0), lse.stride(1),
+                              HKV=Hkv, D=D, BN=32, PB=8, num_warps=4)
     return out, lse

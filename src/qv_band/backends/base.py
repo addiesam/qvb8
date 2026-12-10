@@ -44,7 +44,7 @@ def with_run_dtype(fn, run_dtype):
 
 # The ops that read no packed weight. Backend has each one in plain torch, under this name.
 OPS = ("rmsnorm_zero_centered", "rmsnorm_gated", "swiglu", "clamped_swiglu", "rmsnorm_scaled", "rope_bthd",
-       "gate_sigmoid", "dit_rmsnorm", "dit_rope", "silu_mul", "geglu", "segment_layernorm", "segment_residual", "rms_rope")
+       "gate_sigmoid")
 TORCH_KERNELS = os.environ.get("QV_TORCH_KERNELS", "0") == "1"      # the launcher asks for the plain torch versions
 
 
@@ -68,7 +68,6 @@ class Backend:
     mma_linear = False                    # qvb8 linear on m16n8k16 tensor cores (mma_multi)
     flash_attention = False               # the flash-attn library supports the card
     plain_conv1d = True                   # the causal_conv1d package has no kernel for it
-    gdn_recurrence = False                # decode/gdn_recurrent.py (Triton): undo rejected drafts without a new forward
     fused_max_query = 16                  # longest query of the fused qvb8 KV attention (None = any)
     moe_fused_max_tokens = 8              # fused qvb8 MoE kernel
     moe_loop_rows = 0                     # set by a model adapter: where there is no grouped kernel, the fused kernel serves rows up to this
@@ -78,6 +77,7 @@ class Backend:
     qvb8r_chunk_mb = 512                  # qvb8r: decoded fp16 weight of one step when there are many rows
     qvbq_tensor_core = False              # qvbq: Triton dot kernels (else kernel_v100 / dequantised MoE)
     fp8_hw = False                        # hardware FP8 conversion
+    qvbq_fp4 = False                      # qvbq: hardware NVFP4 (FP4 x FP4) tensor-core expert matmul (Blackwell)
     attn_stages = 1                       # Triton pipeline stages of Inkling's attention
 
     def __init__(self, dev: torch.device):
@@ -89,6 +89,14 @@ class Backend:
         return f"{type(self).__name__}({self.dev})"
 
     # -- runtime -------------------------------------------------------------------------------------------------
+    def wmma_ext(self, device):
+        """The compiled WMMA attention module for `device` on hardware that uses one, else None."""
+        return None
+
+    def load_kernels(self, devices) -> None:
+        """Build or load this hardware's compiled kernels on every card of a model while it starts (a failure stops the
+        start). None here."""
+
     def start(self) -> None:
         """Open the device (its driver context) now. Call it before loading weights into host memory: where the CPU
         and GPU share one memory (the dev GPU), the driver can fail to get its own buffers afterwards, with tens of GB free.
@@ -357,6 +365,50 @@ class Backend:
         return weight * (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype)
 
     @staticmethod
+    def attn_causal(q, k, v, scale, window=None, lse=False):
+        """Causal attention, the queries being the last T of the S keys. q [B, T, H, D]; k, v [B, S, Hk, D] (Hk divides
+        H); window: a query sees at most `window` earlier keys (None: all). Returns o [B, T, H, D] in q's dtype, and with
+        lse also the log-sum-exp [B, H, T] fp32. torch: masked SDPA in chunks of query rows (no T x S matrix for
+        the whole prompt); with lse the scores in fp32."""
+        B, T, H, D = q.shape
+        S, Hk = k.shape[1], k.shape[2]
+        qt, kt, vt = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        i = torch.arange(S - T, S, device=q.device)[:, None]
+        j = torch.arange(S, device=q.device)[None, :]
+        if lse:
+            r = H // Hk
+            kf, vf = kt.repeat_interleave(r, 1).float(), vt.repeat_interleave(r, 1).float()
+            s = (qt.float() @ kf.transpose(-1, -2)) * scale
+            see = (j <= i) if window is None else (j <= i) & (i - j <= window)
+            s = s.masked_fill(~see, float("-inf"))
+            m = s.amax(-1, keepdim=True)
+            p = torch.exp(s - m)
+            l = p.sum(-1, keepdim=True)
+            o = (p @ vf) / l
+            return o.transpose(1, 2).to(q.dtype), (m + torch.log(l))[..., 0]
+        out = torch.empty_like(q)
+        step = max(1, (1 << 28) // max(1, S * H))       # query rows per chunk: a bounded mask and score buffer
+        for r0 in range(0, T, step):
+            ii = i[r0:r0 + step]
+            see = (j <= ii) if window is None else (j <= ii) & (ii - j <= window)
+            o = torch.nn.functional.scaled_dot_product_attention(qt[:, :, r0:r0 + step], kt, vt, attn_mask=see, scale=scale,
+                                                                 enable_gqa=Hk != H)
+            out[:, r0:r0 + step] = o.transpose(1, 2)
+        return out
+
+    @staticmethod
+    def rope_qk(q, k, cos, sin):
+        """q, k [B, heads, T, D]; cos, sin [B or 1, T, RD]: rotate-half RoPE on the first RD dims, the rest passed through."""
+        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+        rd = cos.shape[-1]
+
+        def half(x):
+            return torch.cat((-x[..., x.shape[-1] // 2:], x[..., : x.shape[-1] // 2]), dim=-1)
+        qr, kr = q[..., :rd], k[..., :rd]
+        return (torch.cat([qr * cos + half(qr) * sin, q[..., rd:]], dim=-1),
+                torch.cat([kr * cos + half(kr) * sin, k[..., rd:]], dim=-1))
+
+    @staticmethod
     def rope_bthd(x, cos, sin):
         """x (B, T, H, D), cos / sin (B, T, D): rotate-half RoPE in fp32, rounded to x's dtype."""
         c, s = cos.unsqueeze(2).float(), sin.unsqueeze(2).float()
@@ -368,58 +420,12 @@ class Backend:
     def gate_sigmoid(out, gate):
         return out * torch.sigmoid(gate.float()).to(out.dtype)
 
-    @staticmethod
-    def dit_rmsnorm(x, weight, eps):
-        """diffusers RMSNorm (no bias)."""
-        y = x * torch.rsqrt(x.to(torch.float32).pow(2).mean(-1, keepdim=True) + eps)
-        if weight is None:
-            return y.to(x.dtype)
-        if weight.dtype in (torch.float16, torch.bfloat16):
-            y = y.to(weight.dtype)
-        return y * weight
 
-    @staticmethod
-    def dit_rope(x, freqs):
-        """x (B, S, H, D), freqs (B, S, D/2, 2) = (cos, sin): complex RoPE on interleaved pairs."""
-        xf = x.float().unflatten(-1, (-1, 2))
-        c, s = freqs[..., 0].unsqueeze(2), freqs[..., 1].unsqueeze(2)
-        a, b = xf.unbind(-1)
-        return torch.stack((a * c - b * s, a * s + b * c), dim=-1).flatten(-2).to(x.dtype)
 
-    @staticmethod
-    def silu_mul(a, b):
-        return torch.nn.functional.silu(a) * b
 
-    @staticmethod
-    def segment_layernorm(x, eps, shift, scale, seg_idx):
-        """x (B, L, C): fp32 LayerNorm without weights, * (1 + scale) + shift of the token's segment, rounded to bf16.
-        shift, scale: (B, 2, C). Tokens from seg_idx on are in segment 1."""
-        seg = (torch.arange(x.shape[1], device=x.device) >= int(seg_idx)).long()
-        y = torch.nn.functional.layer_norm(x.float(), x.shape[-1:], eps=float(eps))
-        return (y * (1.0 + scale.float()[:, seg]) + shift.float()[:, seg]).to(torch.bfloat16)
 
-    @staticmethod
-    def segment_residual(x, y, gate, seg_idx):
-        """x + y * gate of the token's segment, in fp32 and returned in fp32. gate: (B, 2, C)."""
-        seg = (torch.arange(x.shape[1], device=x.device) >= int(seg_idx)).long()
-        return x.float() + y.float() * gate.float()[:, seg]
 
-    @staticmethod
-    def rms_rope(x, weight, eps, cos, sin):
-        """x (B, S, C), all heads together: RMSNorm over C (rounded to x's dtype, then * weight), then RoPE on interleaved
-        pairs with the token's angles cos, sin (B, S, D / 2) for every head; rounded to bf16."""
-        xf = x.float()
-        y = (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype).float() * weight.float()
-        re, im = y.unflatten(-1, (-1, 2)).unbind(-1)
-        n = re.shape[-1] // cos.shape[-1]
-        c, s = cos.repeat(1, 1, n), sin.repeat(1, 1, n)
-        return torch.stack((re * c - im * s, re * s + im * c), dim=-1).flatten(-2).to(torch.bfloat16)
 
-    @staticmethod
-    def geglu(x):
-        """x (..., 2N): its first half * gelu(its second half)."""
-        a, gate = x.chunk(2, dim=-1)
-        return a * torch.nn.functional.gelu(gate)
 
     @staticmethod
     def kv_pack(ids, bits):

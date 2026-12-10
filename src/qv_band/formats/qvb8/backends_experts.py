@@ -67,7 +67,7 @@ def _stage(s, role):
 def run_fused(experts, hidden_states, top_k_index, top_k_weights):
     g, d = experts._stk
     staged = (g.get("ids_host") is not None and hidden_states.shape[0] > HOST_STAGE_ROWS
-              and not torch.cuda.is_current_stream_capturing())             # (a CUDA graph step: always read over PCIe)
+              and not qdev.capturing_stream())                              # (a CUDA graph step: always read over PCIe)
     if staged:
         sg, sd = _stage(g, "gate_up"), _stage(d, "down")
     try:
@@ -240,7 +240,7 @@ class QVBandExpertsV8(nn.Module):
     def prepare(self) -> None:
         """Once the experts are on their card (backends.prepare, or the first from_packfiles on a card): build the
         stack when the fused kernel can run these experts, and fix the kernel for each number of token rows.
-        generation/int8_moe asks for the same stack first and reuses it, so building it early changes nothing there."""
+        building it early changes nothing there."""
         from qv_band.backends import open as open_backend
         from qv_band.core import KernelTable, OpSpec, PlanError, WeightInfo
         self.build_stack()
@@ -299,8 +299,7 @@ class QVBandExpertsV8(nn.Module):
                          top_k_weights: torch.Tensor) -> torch.Tensor:
         """Many tokens: one grouped GEMM per projection that decodes the qvb8 weights in registers into the tensor-core
         mma (no fp16 weight copy), over the tokens sorted by expert."""
-        from qv_band.backends.cuda.qvb8.linear import ext
-        k_ = ext()
+        k_ = qdev.HW.qvb8_kernels()
         dev, (T, k) = hidden_states.device, top_k_index.shape
         flat = top_k_index.reshape(-1).long()                 # the kernels read int64 expert ids
         hidden_states = hidden_states.contiguous()
@@ -350,8 +349,7 @@ class QVBandExpertsV8(nn.Module):
                              top_k_weights: torch.Tensor, nt: int = 2) -> torch.Tensor:
         """The grouped kernel with the routing plan built ON the card (no host sync, so a CUDA graph can hold it): one
         span per expert (at most 8 * nt tokens each: the caller has at most that many rows), empty ones exit."""
-        from qv_band.backends.cuda.qvb8.linear import ext
-        k_ = ext()
+        k_ = qdev.HW.qvb8_kernels()
         dev, (T, k) = hidden_states.device, top_k_index.shape
         flat = top_k_index.reshape(-1).long()                 # the kernels read int64 expert ids
         hidden_states = hidden_states.contiguous()
@@ -404,8 +402,7 @@ class QVBandExpertsV8(nn.Module):
         one stable partition; each expert still receives its own independent
         output and the same top-k weighted index_add.
         """
-        if qdev.HW.moe_grouped_min_rows and self.grouped_ok() and hidden_states.is_cuda \
-                and torch.cuda.get_device_capability(hidden_states.device)[0] >= 8:
+        if qdev.HW.moe_grouped_min_rows and self.grouped_ok():          # (0 on a backend without the grouped kernel)
             return self._forward_grouped(hidden_states, top_k_index, top_k_weights)
         final = torch.zeros_like(hidden_states)
         n_tokens, top_k = top_k_index.shape

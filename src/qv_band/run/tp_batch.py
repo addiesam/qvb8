@@ -56,12 +56,11 @@ def layer_state(layers, B, max_len, T, dt, device) -> list:
 
 class BatchDecoder:
     def __init__(self, model, tcfg, device, B, max_len):
-        from transformers.models.qwen3_5 import modeling_qwen3_5 as M
-        self.M, self.model, self.cfg, self.dev, self.B, self.L = M, model, tcfg, device, B, max_len
+        from qv_band.run.tp_longctx import family_of
+        self.model, self.cfg, self.dev, self.B, self.L = model, tcfg, device, B, max_len
+        self.rope = family_of(model, device).apply_rope              # the model's family adapter
         dt = torch.float16
         self.layers = list(model.model.layers)
-        if any(getattr(l, "_mhc_settings", None) for l in self.layers):
-            raise ValueError("mHC layers (SenseNova): the batched TP decoder does not run them (USERS=1 / tp_graph only)")
         self.state = layer_state(self.layers, B, max_len, 0, dt, device)
         H = tcfg.hidden_size
         self.h_in = torch.zeros(B, 1, H, dtype=dt, device=device)
@@ -71,36 +70,25 @@ class BatchDecoder:
         self.first_logits = {}                    # slot -> the prompt's last logits (sampling the first token)
         self.bidx = torch.arange(B, device=device)
         self.graph = None
-        row_det = os.environ.get("QV_ROW_DETERMINISTIC", "1") == "1"
-        self._k = kernels("TP decode", ["tp.gdn_fused"] + (["tp.row_deterministic_norms"] if row_det else []), dt)
-        if row_det:
-            self._k.row_deterministic_norms(model)
+        self._k = kernels("TP decode", ["tp.gdn_fused", "tp.gdn_prep", "tp.row_deterministic_norms", "tp.swiglu_mlp", "tp.add_norm"], dt)
+        fam = family_of(model, device)
+        self._k.row_deterministic_norms(model, *fam.norm_classes())
+        self._k.swiglu_mlp(model, fam.mlp_classes())
 
     # ------------------------------------------------------------------ one token for every slot
     def _gdn(self, m, x, conv, rec):
-        B = self.B
-        mixed = m.in_proj_qkv(x).transpose(1, 2)                           # [B, C, 1]
-        z = m.in_proj_z(x).reshape(B, 1, -1, m.head_v_dim)
-        b, a = m.in_proj_b(x), m.in_proj_a(x)
-        w = torch.cat([conv, mixed.to(conv.dtype)], dim=-1)                # [B, C, n + 1]
-        out = F.conv1d(w, m.conv1d.weight, m.conv1d.bias, groups=w.shape[1])[:, :, -1:]
-        conv.copy_(w[:, :, 1:])
-        mixed = F.silu(out).to(x.dtype).transpose(1, 2)                    # [B, 1, C]
-        q, k, v = torch.split(mixed, [m.key_dim, m.key_dim, m.value_dim], dim=-1)
-        q = q.reshape(B, -1, m.head_k_dim)
-        k = k.reshape(B, -1, m.head_k_dim)
-        v = v.reshape(B, -1, m.head_v_dim)
-        beta = b.sigmoid().reshape(B, -1)
-        g = (-m.A_log.float().exp() * F.softplus(a.float() + m.dt_bias)).reshape(B, -1)
-        r = m.num_v_heads // m.num_k_heads
-        if r > 1:
-            q, k = q.repeat_interleave(r, dim=1), k.repeat_interleave(r, dim=1)
-        Hv = v.shape[1]
-        S = rec.view(B * Hv, m.head_k_dim, m.head_v_dim)
-        o = self._k.gdn_fused(q.float().reshape(1, B * Hv, -1).contiguous(), k.float().reshape(1, B * Hv, -1).contiguous(),
-                      v.float().reshape(1, B * Hv, -1).contiguous(), g.reshape(1, -1).contiguous(),
-                      beta.float().reshape(1, -1).contiguous(), S, S.view(1, *S.shape), PACK_TAU)
-        o = m.norm(o.to(x.dtype).reshape(-1, m.head_v_dim), z.reshape(-1, m.head_v_dim)).reshape(B, 1, -1)
+        B, dk, dv = self.B, m.head_k_dim, m.head_v_dim
+        Hv = m.value_dim // dv
+        z = m.in_proj_z(x).reshape(B, 1, -1, dv)
+        f32 = dict(dtype=torch.float32, device=x.device)
+        q, k, v = torch.empty(1, B * Hv, dk, **f32), torch.empty(1, B * Hv, dk, **f32), torch.empty(1, B * Hv, dv, **f32)
+        g, beta = torch.empty(1, B * Hv, **f32), torch.empty(1, B * Hv, **f32)
+        # conv window + conv + SiLU + split, gate and beta (tp.gdn_prep); the conv state shifted by the token in place
+        self._k.gdn_prep(m.in_proj_qkv(x), conv, conv, m.conv1d.weight, m.conv1d.bias, m.in_proj_a(x), m.in_proj_b(x),
+                         m.A_log, m.dt_bias, q, k, v, g, beta, m.key_dim, m.num_v_heads // m.num_k_heads, shift=1)
+        S = rec.view(B * Hv, dk, dv)
+        o = self._k.gdn_fused(q, k, v, g, beta, S, S.view(1, *S.shape), PACK_TAU)     # one step: o + the state in place
+        o = m.norm(o.to(x.dtype).reshape(-1, dv), z.reshape(-1, dv)).reshape(B, 1, -1)
         return m.out_proj(o)
 
     def _attn(self, m, x, kv, cos, sin):
@@ -110,20 +98,25 @@ class BatchDecoder:
         q = m.q_norm(q).transpose(1, 2)
         k = m.k_norm(m.k_proj(x).view(B, 1, -1, hd)).transpose(1, 2)
         v = m.v_proj(x).view(B, 1, -1, hd).transpose(1, 2)
-        q, k = self.M.apply_rotary_pos_emb(q, k, cos, sin)
-        kv.write(k, v, self.pos)
-        o, _ = kv.attn(q, (self.pos - kv.lc).clamp(min=0).view(B, 1) + 1, m.scaling)
-        kv.set_len(self.pos + 1)
+        q, k = self.rope(q, k, cos, sin)
+        if self._kvp is None:                                               # same positions in every attention layer
+            self._kvp = (kv.plan_write(self.pos, 1), (self.pos - kv.nc * kv.block).clamp(min=0).view(B, 1) + 1,
+                         kv.plan_len(self.pos + 1))
+        idx, vis, plan = self._kvp
+        kv.write(k, v, idx=idx)
+        o, _ = kv.attn(q, vis, m.scaling)
+        kv.set_len(plan=plan)
         return m.o_proj(o.to(x.dtype).transpose(1, 2).reshape(B, 1, -1) * torch.sigmoid(gate))
 
     def _step(self):
+        self._kvp = None
         h = self.h_in
         cos, sin = self.model.model.rotary_emb(h, self.pos.view(1, self.B, 1).expand(3, self.B, 1))
         from qv_band.run.tp_common import layer_step
         gdn = lambda m, x, st: self._gdn(m, x, st[1], st[2])
         attn = lambda m, x, st: self._attn(m, x, st[1], cos, sin)
         for layer, st in zip(self.layers, self.state):
-            h = layer_step(layer, st, h, gdn, attn)
+            h = layer_step(layer, st, h, gdn, attn, self._k.add_norm)
         logits = self.model.lm_head(self.model.model.norm(h))
         self.tok_out.copy_(logits[:, -1].argmax(-1))
         if self.logits_out is None:
@@ -135,7 +128,7 @@ class BatchDecoder:
     def capture(self, warm=2):
         from qv_band.run.tp_common import capture_steps
         graphs, _ = capture_steps(self.dev, lambda T: self._step(), (1,), warm)
-        self.graph = graphs[1]
+        self.graph = graphs.get(1)                 # None: no step graphs on this card, step() runs eagerly
         self.pos.zero_()
 
     @torch.no_grad()
@@ -151,7 +144,8 @@ class BatchDecoder:
 
     # ------------------------------------------------------------------ a new conversation into slot b
     @torch.no_grad()
-    def prefill_slot(self, b, ids, chunk=int(os.environ.get("QV_TP_PREFILL_CHUNK", "512"))):
+    def prefill_slot(self, b, ids, chunk=None):
+        chunk = chunk or self.prefill_chunk                # --prefill-chunk (TPOptions), the same on every rank
         from transformers import DynamicCache
         n = len(ids)
         assert n < self.L - 1, f"prompt of {n} tokens: slot context is {self.L}"
@@ -191,6 +185,8 @@ class BatchService:
         return self.dec.prefill_slot(i, ids)
 
     def step(self, msg):
+        from qv_band.kv.pages import check_room_tp
+        check_room_tp(self.dev, self.tp)                                    # KV pages for this step's seals (every card)
         return self.dec.step(msg)
 
     def forget(self, slots) -> None:

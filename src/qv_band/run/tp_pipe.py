@@ -24,11 +24,10 @@ message names its slot. One user's step crossing the network leaves the other ma
 each machine works on one user's step while the others' steps travel -- the pipeline stays full. The last stage runs
 one generate() per active slot, in lock step on all its cards (Driver: the order of events comes from the leader).
 
-Prefill: a message carries up to QV_TP_PP_CHUNK prompt tokens (default 64); each stage runs it as several graph-sized
+Prefill: a message carries up to 64 prompt tokens; each stage runs it as several graph-sized
 pieces. Fewer messages: fewer network round trips per prompt.
 
-Wire: payloads are compressed losslessly (fp16 bytes split into high / low planes, zlib level 1; QV_TP_PP_ZIP=0
-disables it). The hidden states' high bytes (sign, exponent) compress well; nothing is rounded, output stays exact.
+Wire: payloads are compressed losslessly (fp16 bytes split into high / low planes, zlib level 1). The hidden states' high bytes (sign, exponent) compress well; nothing is rounded, output stays exact.
 
 When a request fails on a stage (out of memory, for example), that stage sends a FAIL message round the ring instead of
 its result, and the driver ends that request. Every message carries its job's number, so late messages of an ended job
@@ -67,8 +66,7 @@ from qv_band.parallel.group import TPGroup, split_weighted
 STOP, RUN, RESET, FAIL = 0, 1, 2, 3         # FAIL: T = the stage that failed, commit = 1 when it was out of memory
 CTRL, FWD = 0, 1
 NH = 9                      # int64 header: kind, T, commit, msg (CTRL / FWD), feature layers, H, slot, wire bytes, job
-ZIP = os.environ.get("QV_TP_PP_ZIP", "1") == "1"
-CHUNK = int(os.environ.get("QV_TP_PP_CHUNK", "64"))
+CHUNK = 64
 
 
 def _hdr(kind, T=0, c=0, msg=CTRL, nf=0, H=0, slot=0, job=0):
@@ -185,7 +183,7 @@ class Link:
         n = _size(h)
         if n:
             bb[:n].copy_(payload[:n])
-            z = _zip(bb[:n]) if ZIP and n >= 4096 else None
+            z = _zip(bb[:n]) if n >= 4096 else None
             if z is not None:
                 h[7] = len(z)
                 bb[:len(z)].copy_(torch.frombuffer(bytearray(z), dtype=torch.uint8))
@@ -300,7 +298,7 @@ class Stage:
             if self.nf_before:
                 f_o[:, :self.nf_before * self.H].copy_(prior)
         tl = toks.tolist() if self.p.first else None
-        a = 0
+        a = prev = 0
         for s in self.parts(T):
             if a:
                 dec.commit(prev)

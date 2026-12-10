@@ -1,8 +1,6 @@
-"""What both servers (llm_server, task_server) do the same way: open the socket, serve until stopped, list the model.
-
-The socket is bound BEFORE the model loads: a port clash found after minutes of loading wastes all of it.
-TLS is applied when the deployment sets QV_TLS_* (qv_band common/tls.py).
 """
+The socket is bound BEFORE the model loads: a port clash found after minutes of loading wastes all of it.
+TLS is applied when the deployment sets QV_TLS_* (qv_band common/tls.py)."""
 from __future__ import annotations
 
 import sys

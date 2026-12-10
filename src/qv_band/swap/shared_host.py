@@ -141,7 +141,7 @@ def _map(fname: str, nbytes: int, dtype, shape) -> torch.Tensor:
     base = torch.from_file(fname, shared=True, size=nbytes, dtype=torch.uint8)
     out = base.view(dtype).view(shape)
     if qdev.is_available() and nbytes:
-        from qv_band.swap.block_stream import _unregister
+        from qv_band.common.pinned import _unregister
         if qdev.host_register(base.data_ptr(), nbytes, 0) == 0:
             weakref.finalize(out, _unregister, base)
     return out

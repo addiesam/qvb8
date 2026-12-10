@@ -45,6 +45,7 @@ class TPOptions:
     draft_split: bool = False            # split the drafter over the ranks too (else each has all of it)
     kv_window: int | None = None         # KV positions kept on the card; older ones are in host memory
     prefix_grid: int = 8192              # a saved state every N prompt tokens
+    prefill_chunk: int = 512             # prompt tokens per prefill step (--prefill-chunk; the same on every rank)
     prefix_max: int = 8                  # saved states per rank, in host memory
     pp: bool = False
     problems: tuple = ()                 # given settings that a model of the common TP loader cannot follow
@@ -63,7 +64,7 @@ class Job:
     """One request. The loop calls put() and end(); the scheduler may set cancel at any time."""
 
     def __init__(self, req_id, ids, max_new, sampling=(0.0, 0, 1.0), on_token=None, picture=None, changed=None):
-        from qv_band.decode.spec_decode import Stats
+        from qv_band.engine.stats import Stats
         self.req_id, self.ids, self.max_new = req_id, list(ids), int(max_new)
         self.sampling = sampling                 # (temperature, top_k, top_p); temperature 0: greedy
         self.picture = picture                   # picture(embedding, device) -> (ids, embeddings, positions, rope delta)
@@ -94,7 +95,7 @@ class _Slot:
 
 
 class TPEngine:
-    """The scheduler's view of a TPService (the surface of decode/spec_decode.ContinuousBatchEngine). It computes
+    """The scheduler's view of a TPService. It computes
     nothing: step() waits for news from the loop and hands over what has ended."""
     half_added = False                   # a request is only put into a queue
     past = None
@@ -145,6 +146,8 @@ class TPService(torch.nn.Module):
     """What the server holds as its model. The weights are spread over the ranks, and a setting changed here would
     reach one rank only, so it has no sub-modules."""
     _qv_batch_target = True              # its own forward: served by its own engine (make_engine)
+
+    state_layout = "tp-graph-1"           # a saved prefix: run/tp_graph export_prefix (the shared pool's tag carries it)
 
     def __init__(self, mode, config, options: TPOptions, ctx: int, device, dtype, about: str):
         super().__init__()
@@ -214,6 +217,7 @@ class OneByOne:
                                    capture_layers=self.drafter.capture_layers if self.drafter else ())
         self.dec.capture(sizes=(1, block))
         self.dec.prefix = G.PrefixCache(o.prefix_grid, o.prefix_max)      # this rank's share of the saved prefixes
+        self.dec.prefill_chunk = o.prefill_chunk
         self.dec.tp = tp
         self.embed, self.hidden = model.get_input_embeddings(), tcfg.hidden_size
         self.hdr = torch.zeros(4, dtype=torch.long, device=device)        # kind, prompt tokens, new tokens, turn mark
@@ -277,6 +281,8 @@ class OneByOne:
             except Exception as e:                            # noqa: BLE001 -- this request only; every rank forgets it
                 vis = None
                 print(f"[tp] request failed ({type(e).__name__}: {e}); serving on", flush=True)
+                import traceback
+                traceback.print_exc()                         # where it failed (the request's log, not the client's)
                 self._forget(e)
                 job.end(error=e)
                 continue
@@ -397,6 +403,7 @@ def _batch(model, tcfg, tp, device, o: TPOptions, ctx: int, eos):
     if d is None:
         from qv_band.run.tp_batch import BatchDecoder, BatchService
         dec = BatchDecoder(model, tcfg, device, o.slots, ctx)
+        dec.prefill_chunk = o.prefill_chunk
         dec.capture()
         return BatchService(dec, eos, tp, device)
     from qv_band.run.tp_batch_spec import SpecBatchDecoder, SpecBatchService
@@ -407,6 +414,7 @@ def _batch(model, tcfg, tp, device, o: TPOptions, ctx: int, eos):
     # drafter still drafts its whole block, and the first T - 1 tokens of it are checked.
     T = max(2, min(d.block_size, (o.draft_k or d.block_size) + 1, 16 // o.slots))
     dec = SpecBatchDecoder(model, tcfg, device, o.slots, ctx, T, d.capture_layers)
+    dec.prefill_chunk = o.prefill_chunk
     dec.capture()
     return SpecBatchService(dec, drafters, eos, tp, device)
 
@@ -423,7 +431,7 @@ def build(pack: str, o: TPOptions, dtype: str | None = None):
     if dtype not in (None, "fp16"):
         wrong.append(f"--dtype {dtype}: its decoders compute in fp16")
     if o.slots < 1:
-        wrong.append(f"--tp-slots {o.slots}: at least 1")
+        wrong.append(f"--max-live {o.slots}: at least 1")
     if o.weights is not None and len(o.weights) != world:
         wrong.append(f"--tp-weights: {len(o.weights)} shares for {world} process(es)")
     if o.ctx is not None and o.ctx <= MARGIN:

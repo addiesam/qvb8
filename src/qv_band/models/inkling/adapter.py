@@ -33,6 +33,7 @@ from qv_band.engine.adapter import ModelAdapter, ServeDefaults, register
 class InklingTarget(torch.nn.Module):
     """BatchTarget over InklingModel. An nn.Module only so the engine's module walks (bf16 GEMM switch) see the
     qvb8 linears; it has no forward of its own beyond the BatchTarget one."""
+    canonical_state = True       # export_state is the same whole for any card count (parallel/shares.py)
 
     def __init__(self, model_dir, device="cuda", kv_cache="bf16", kv_tau=0.1, dtype=None, tp=None,
                  experts="resident", expert_cache_gb=8.0):

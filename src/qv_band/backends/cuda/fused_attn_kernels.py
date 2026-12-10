@@ -1,4 +1,4 @@
-"""The Triton kernel of kv/fused_attn.py: attention over qvb8 KV ids, split over keys."""
+"""Triton kernels: attention over qvb8 KV ids, split over keys."""
 import triton
 import triton.language as tl
 

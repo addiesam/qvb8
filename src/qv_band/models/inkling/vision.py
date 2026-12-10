@@ -6,7 +6,7 @@ conversion mapping (checkpoint names -> HF names: renames only, no reshapes).
   processor  no resize: the RGB image is padded to whole 40x40 cells (patch 20 x merge 2) with -1 on the 0-255 scale,
              scaled to [-1, 1] ((x / 255 - 0.5) / 0.5); one cell = one language-model image token.
              pixel_values [cells, 40, 40, 3] (raster order of cells), grid [1, rows, cols].
-             (images larger than QV_INKLING_IMAGE_MAX px on a side -- default 4096, the model card's range -- are
+             (images larger than 4096 px on a side -- the model card's range -- are
              scaled down first, keeping the aspect ratio.)
   tower      per cell its 2x2 patches (row-major), Linear(1200 -> 1024, no bias) + learned 32x32 position table
              resampled bilinearly (align_corners=False) to the image's patch grid; a class token in front of each
@@ -31,7 +31,7 @@ import torch.nn.functional as F
 IMAGE_TOKEN = "<|unused_200054|>"
 CELL = 40                                  # patch 20 x merge 2
 PATCH, MERGE, GRID = 20, 2, 32
-MAX_SIDE = int(os.environ.get("QV_INKLING_IMAGE_MAX", "4096"))
+MAX_SIDE = 4096
 
 
 # ----------------------------------------------------------------------------------------- processor

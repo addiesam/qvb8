@@ -2,5 +2,5 @@
 
 
 def build(target, opts):
-    from qv_band.decode.ngram_draft import NGramDrafter
-    return NGramDrafter(max_ctx=opts.max_ctx)
+    from qv_band.decode.ngram_draft import make_ngram_drafter
+    return make_ngram_drafter(opts.max_ctx, getattr(opts, "min_match", None))

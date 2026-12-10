@@ -19,7 +19,7 @@ def ext():
 def linear(mod, x: torch.Tensor) -> torch.Tensor:
     """Up to 40 rows: GEMV passes, the weight decoded in registers. More: blocks of output rows decoded to fp16 and
     multiplied, one temporary buffer reused. The kernel itself takes the split, so this is one entry for every row
-    count. It restores fp16, whatever the dtype of x, and its result is fp32."""
+    count. Its result is x's dtype (few rows, no escapes) or fp32; the cast below is a no-op for the first."""
     shape, out_dtype = x.shape, x.dtype
     with torch.autocast("xpu", enabled=False):       # the many-row path uses torch.matmul, which autocast would change
         y = ext().forward(x.reshape(-1, shape[-1]).contiguous(), mod.ids, mod.min_s, mod.nbits, mod.bit_off,

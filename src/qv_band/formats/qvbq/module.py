@@ -79,8 +79,8 @@ class QVBQWeight:
             self.f[slot].copy_(src.f[e], non_blocking=True)
 
     def pin_(self) -> "QVBQWeight":
-        """Host copy page-locked at its exact size (swap/block_stream.pin_exact): the GPU copies straight from it."""
-        from qv_band.swap.block_stream import pin_exact
+        """Host copy page-locked at its exact size (common/pinned.pin_exact): the GPU copies straight from it."""
+        from qv_band.common.pinned import pin_exact
         self.q, self.s = pin_exact(self.q), pin_exact(self.s)
         self.f = None if self.f is None else pin_exact(self.f)
         return self
@@ -163,7 +163,7 @@ def _glu(act_fn):
     return act_fn if n >= 2 else (lambda g, u: act_fn(g) * u)
 
 
-SMALL_PAIRS = int(os.environ.get("QV_QVBQ_SMALL_PAIRS", "64"))     # up to this many token-expert pairs: the per-pair kernel
+SMALL_PAIRS = 64     # up to this many token-expert pairs: the per-pair kernel
 
 
 class QVBQExperts(nn.Module):
@@ -179,7 +179,11 @@ class QVBQExperts(nn.Module):
         self.gu, self.dn = gate_up, down
         self.act_fn = act_fn
         self._k = qdev.HW.qvbq_kernels()
-        self._glu, self._mm = _glu(act_fn), self._k.matmul_kernel()
+        self._glu = _glu(act_fn)
+        # The matmul kernel is decided once, here (rules.md): the hardware FP4 path when both stacks are NVFP4 and
+        # the run asked for it (QV_QVBQ_FP4=1, a card with NVFP4 cores); the Triton decode kernel otherwise. Decode
+        # (few pairs, and CUDA-graph capture) keeps the per-pair kernel either way -- _forward_small.
+        self._mm = self._k.matmul_kernel_for(gate_up, down)
         self.dtype = dtype                               # matmul input dtype: bf16, or fp16 on sm_70
         self.out_dtype = torch.float32 if dtype == torch.float16 else dtype       # fp16: matmul outputs kept fp32
         # (plain functions, not bound methods: a module that refers to itself keeps its VRAM until the next gc)

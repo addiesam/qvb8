@@ -88,8 +88,7 @@ _PLANNED: dict = {}                    # (model, device) -> bytes of its packed 
 
 def planned_bytes() -> dict:
     """Device -> bytes that this process's start checks counted on it. A model that is checked again counts once. LLM
-    loader: packed linears, experts and the embedding; drafters after loading. Image, video and embedding models: packed
-    linears before loading, all their weights after. Models without a pack (CosyVoice, lip-sync): after loading. Not
+    loader: packed linears, experts and the embedding; drafters after loading. Not
     included: KV and temporary memory. TP ranks of the common TP loader: their shares, the embedding and the plain
     weights. Image and video TP: each card's share."""
     out = {}
@@ -512,43 +511,6 @@ def check_shares(model: str, shares: dict, dtype: torch.dtype, device, tp, max_r
     _end_of_check([] if plan is None else [plan])
 
 
-def check_component(pack_dir: str, jobs: list, home, max_rows: int = 256, share=1.0) -> str:
-    """The start check of a component that swap/replace_diffusers loads (image, video and embedding models): every
-    packed linear must have a kernel for every dtype and row count on the hardware that computes it. jobs: [(name,
-    path, device it rests on)]; "ref" and "disk" mean that it stays in its file. One that rests in host memory or in its
-    file moves to `home` to compute (with TP: each card its share of it; `share` is one number for all, or a function
-    name -> share). Memory is only printed, with
-    a warning when the card has less than the linears' files need. The linears are bound by the plan once
-    their loaders have set bf16_gemm and run_dtype (bind_loaded). Returns the title it counts them under."""
-    full = lambda d: str(open_backend(d).dev) if torch.device(d).type in ("cuda", "xpu") else str(d)    # "cuda" -> "cuda:0"
-    home, groups, rest = torch.device(full(home)), {}, {}
-    for name, path, dev in jobs:
-        dev = dev if str(dev) in ("ref", "disk") else full(dev)
-        stays = {"cpu": "host memory", "ref": "disk", "disk": "disk"}.get(str(dev))
-        part = share(name) if callable(share) else share
-        rest.setdefault(stays or str(dev), []).append(int(os.path.getsize(path) * (1.0 if stays else part)))
-        on = home if stays else torch.device(dev)
-        if format_of(path) and on.type in ("cuda", "xpu"):
-            groups.setdefault(str(on), {})[name] = path
-    title, problems = "/".join(os.path.normpath(pack_dir).split(os.sep)[-2:]), []
-    for dev, files in groups.items():
-        try:
-            plan_files(title, files, "any", open_backend(dev), max_rows, 1 << 62)
-        except PlanError as e:
-            problems += e.problems
-    if problems:
-        raise PlanError(problems)
-    _PLANNED.update({(title, d): sum(sizes) for d, sizes in rest.items() if d not in ("host memory", "disk")})
-    gib = lambda n: f"{n / 2 ** 30:.2f} GiB"
-    print(f"[plan] {title}: {len(jobs)} packed linears, every kernel found; "
-          + ", ".join(f"{len(s)} {'in' if d == 'host memory' else 'on'} {d} ({gib(sum(s))})" for d, s in rest.items()),
-          flush=True)
-    for dev, sizes in rest.items():
-        free = open_backend(dev).plan_memory() if dev not in ("host memory", "disk") else None
-        if free is not None and sum(sizes) > free:
-            print(f"[memory] may run out of memory, trying anyway: {title} needs {gib(sum(sizes))} on {dev} for its "
-                  f"linears, {gib(free)} is free", flush=True)
-    return title
 
 
 def local_memory() -> list[dict]:
@@ -586,74 +548,8 @@ def device_memory() -> list[dict]:
     return out
 
 
-def _tp_cut(component_dir: str, world: int):
-    """Names of the linears that DiT TP (run/tp_dit._plan) cuts in this component, found on an empty skeleton built
-    from its config (nothing is loaded); None when the component is not a diffusers transformer."""
-    import json
-    cfg = os.path.join(component_dir, "config.json")
-    if not os.path.isfile(cfg):
-        return None
-    cls_name = json.load(open(cfg)).get("_class_name", "")
-    if "Transformer" not in cls_name:
-        return None
-    try:
-        import diffusers
-        from accelerate import init_empty_weights
-        from qv_band.run.tp_dit import _get, _plan
-        cls = getattr(diffusers, cls_name)
-        with init_empty_weights():
-            tr = cls.from_config(cls.load_config(component_dir))
-        todo, _ = _plan(tr, world)
-    except Exception as e:                                # an unknown class: the even share, said so
-        print(f"[plan] {os.path.basename(component_dir)}: TP cut not modelled ({type(e).__name__}: {e})", flush=True)
-        return None
-    names = {id(m): n for n, m in tr.named_modules()}
-    out = set()
-    for parent, key, kind, _ in todo:
-        if kind == "norm_across":
-            continue
-        m = _get(parent, key)
-        if id(m) in names:
-            out.add(names[id(m)])
-    return out
 
 
-def describe_pack(pack: str, device="cuda:0", max_rows: int = 256, devices=None, weights: str = "card") -> list[str]:
-    """The start check of every packed component of an image, video or embedding pack (folders with a manifest.json),
-    without loading or building anything: kernels for every linear on every card that computes, and the memory of its
-    linears. devices: the cards of a TP group (default [device]). With TP, the transformer's linears that DiT TP cuts
-    hold a 1/n share on each card and the others are whole on each card (found from an empty skeleton of its config);
-    the other components (text encoder, VAE) rest on the first card. weights: "card" (resident), "host" or "disk"
-    (streamed: they rest there and each block visits the card). Problems of all components are raised together.
-    Returns the titles it checked."""
-    import json
-    devices = list(devices or [device])
-    rest = {"card": None, "host": "cpu", "disk": "disk"}[weights]
-    titles, problems = [], []
-    for c in sorted(os.listdir(pack)):
-        man = os.path.join(pack, c, "manifest.json")
-        if not os.path.isfile(man):
-            continue
-        with open(man) as f:
-            tensors = json.load(f).get("tensors", {})
-        cut = _tp_cut(os.path.join(pack, c), len(devices)) if len(devices) > 1 else None
-        cards = devices if cut is not None else devices[:1]
-        share = (lambda name: 1.0 / len(cards) if name in cut else 1.0) if cut is not None else 1.0
-        for d in cards:
-            jobs = [(k.removesuffix(".weight"), os.path.join(pack, c, v["pack"]), rest or d)
-                    for k, v in tensors.items() if isinstance(v, dict) and v.get("pack")]
-            try:
-                t = check_component(os.path.join(pack, c), jobs, d, max_rows, share=share)
-            except PlanError as e:
-                problems += e.problems
-                continue
-            if t not in titles:
-                titles.append(t)
-    if problems:
-        raise PlanError(problems)
-    if not titles:
-        raise SystemExit(f"{pack}: no component with a manifest.json (a language model pack: serve llm PACK --describe)")
-    return titles
 
 
 def main():

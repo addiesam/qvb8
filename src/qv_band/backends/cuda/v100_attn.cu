@@ -10,7 +10,7 @@
 //
 // Softmax: a per-row REFERENCE max m_ref instead of the running max. p = exp(s - m_ref) is exact as long as
 // s - m_ref <= 8 (p <= e^8 ~ 2981, stored in fp16: fine); only when a tile's max exceeds m_ref + 8 is O rescaled (spilled
-// to shared memory, scaled per row, reloaded) and m_ref moved. With RMS-normalised q / k (Z-Image, Qwen-Image, MiniMax-H3)
+// to shared memory, scaled per row, reloaded) and m_ref moved. With RMS-normalised q / k (image and video models)
 // that happens a handful of times per row. The result is the softmax: out = sum_j p_j v_j / sum_j p_j for any m_ref.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -72,7 +72,7 @@ __global__ void __launch_bounds__(WARPS * 32, 1)
 attn_fwd(const half* __restrict__ Q, const half* __restrict__ K, const half* __restrict__ V, half* __restrict__ O,
          int Sq, int Sk, float scale_log2, int H, int G, int causal, long qsb, long qsh, long qss, long ksb, long ksh, long kss,
          long vsb, long vsh, long vss, long osb, long osh, long oss) {
-  // strides in elements (any layout whose last dim is contiguous: (B, H, S, D) or diffusers' (B, S, H, D) -- no copies)
+  // strides in elements (any layout whose last dim is contiguous: (B, H, S, D) or (B, S, H, D) -- no copies)
   ATTN_CONSTS
   static_assert(PF * WARPS * 32 == BN * (D / 8), "K/V tile must split evenly over the threads");
   static_assert(4 * 16 <= 4 * BN, "Q staging: 4 warps x 16 rows must fit the K + V tile buffers");

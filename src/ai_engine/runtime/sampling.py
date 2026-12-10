@@ -41,7 +41,7 @@ def resolve_sampling(think: bool, greedy: bool, temperature, top_k, top_p):
 #
 # chat.py is the one place meant for inspecting what the model actually
 # generated (see its own history: it silently hid the model's <think> tag
-# for a long time because it inherited True from spec_decode.py without
+# for a long time because it inherited True from the old decode harness without
 # anyone deciding that on purpose). Every pipeline script, by contrast,
 # consumes the text programmatically -- make_script.py's rewrite,
 # generate_slides.py's JSON, llm_server.py's API response -- and special tokens

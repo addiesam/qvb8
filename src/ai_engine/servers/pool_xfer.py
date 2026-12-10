@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from ai_engine.servers.pool_keys import floor_key
 
-STREAMS = int(os.environ.get("QV_PREFIX_XFER_STREAMS", "4"))
+STREAMS = 4
 _KEY_CACHE: dict = {}          # (pool id, entry key) -> (whole-block length, its key hex, entry tokens)
 _KEY_LOCK = __import__("threading").Lock()   # state polls, pulls and the backup watch run on different threads
 TOKEN_HEADER = "X-QV-Pool-Token"

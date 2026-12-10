@@ -58,31 +58,3 @@ def select_fp16(full_idx: np.ndarray, fp16_list, where: str='') -> np.ndarray:
 
 def fp16_missing_error(where: str) -> EscapeTableError:
     return EscapeTableError(f'{where}: fp16 run on an fp16+bf16 pack without {TABLES_FILE} (the fp16 escape table); {_rebuild_hint(where)}')
-
-def require_fp16_tables(pack_dir: str) -> None:
-    """For an fp16 run: every fp16+bf16 tensor of the pack at `pack_dir` (and its component folders) must have its fp16
-    table in escape_tables.json. Raises EscapeTableError otherwise. Reads the manifests only."""
-    man_path = _os.path.join(pack_dir, 'manifest.json')
-    if not _os.path.exists(man_path):
-        for c in sorted(_os.listdir(pack_dir)) if _os.path.isdir(pack_dir) else []:
-            if _os.path.isfile(_os.path.join(pack_dir, c, 'manifest.json')):
-                require_fp16_tables(_os.path.join(pack_dir, c))
-        return
-    with open(man_path) as fh:
-        man = _json.load(fh)
-    for comp in man.get('components', []) or []:
-        require_fp16_tables(_os.path.join(pack_dir, comp))
-    tensors = man.get('tensors')
-    if not isinstance(tensors, dict):
-        return
-    need = [i['pack'] for i in tensors.values() if i['restore'] == 'fp16+bf16']
-    if not need:
-        return
-    f = _os.path.join(pack_dir, TABLES_FILE)
-    have = {}
-    if _os.path.exists(f):
-        with open(f) as fh:
-            have = _json.load(fh).get('tensors', {})
-    missing = [p for p in need if p not in have]
-    if missing:
-        raise EscapeTableError(f'{pack_dir}: fp16 run, but {len(missing)} fp16+bf16 tensors have no fp16 escape table ({TABLES_FILE} {('missing' if not have else 'incomplete')}); {_rebuild_hint(pack_dir)}')

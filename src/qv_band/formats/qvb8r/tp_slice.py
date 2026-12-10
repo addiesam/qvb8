@@ -20,7 +20,7 @@ import numpy as np
 import torch
 
 # V100, 27B MLP shares: T=1 -> M=8 0.332 ms vs 0.364 (T=2, the pack default), +5 % bytes
-SHARE_ROWS_PER_TILE = int(os.environ.get("QV_QVB8R_SHARE_T", "1"))
+SHARE_ROWS_PER_TILE = 1
 
 
 @torch.no_grad()

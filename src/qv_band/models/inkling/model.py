@@ -39,6 +39,8 @@ import os
 from typing import NamedTuple
 
 import torch
+
+from qv_band.kv.block_qkv import BlockQKV
 import torch.nn.functional as F
 from safetensors import safe_open
 
@@ -61,7 +63,6 @@ def use_kernels(dtype) -> None:
     short_conv1, short_conv_r, inkling_attention, rms = k.short_conv1, k.short_conv_r, k.attention, k.rms
     conv_commit = k.conv_commit
 
-_DEBUG_VISION = os.environ.get("QV_DEBUG_VISION")          # read once; used by forward
 
 
 def default_dtype(device) -> torch.dtype:
@@ -70,48 +71,6 @@ def default_dtype(device) -> torch.dtype:
 
 
 # ----------------------------------------------------------------------------------------- qvb8 KV
-class QVB8KV:
-    """Growing K or V of a full-attention layer, [1, Hk, L, D]: whole blocks of BLOCK tokens are stored in the
-    engine's certified qvb8 KV codec (kv/codec.py, per-channel min_s + id*tau_s, |err| <= tau); the newest
-    < 2*BLOCK tokens stay bf16. Attention reads the decoded bf16 tensor; the saving is what stays resident.
-    Sealed blocks are never changed, so a clone (prefix snapshot) shares them and copies only the bf16 tail."""
-
-    BLOCK = 1024
-
-    def __init__(self, tau, blocks=(), tail=None):
-        self.tau, self.blocks, self.tail = tau, list(blocks), tail
-
-    def append(self, x):
-        self.tail = x if self.tail is None else torch.cat([self.tail, x], 2)
-        n = self.tail.shape[2]
-        if n >= 2 * self.BLOCK:
-            from qv_band.kv.codec import band_kv_heads
-            cut = (n - self.BLOCK) // self.BLOCK * self.BLOCK
-            for b in range(0, cut, self.BLOCK):
-                self.blocks.append(band_kv_heads(self.tail[0, :, b:b + self.BLOCK], self.tail.dtype, 6, self.tau))
-            self.tail = self.tail[:, :, cut:].clone()
-
-    def dense(self):
-        if not self.blocks:
-            return self.tail
-        dev = self.tail.device
-        parts = [torch.stack([h.decode_all_torch(dev, self.tail.dtype) for h in blk]).unsqueeze(0)
-                 for blk in self.blocks]
-        return torch.cat(parts + [self.tail], 2)
-
-    def clone(self):
-        return QVB8KV(self.tau, self.blocks, None if self.tail is None else self.tail.clone())
-
-    def drop(self, n):
-        """Remove the newest n tokens (a rejected speculative tail: always in the bf16 tail, >= BLOCK tokens)."""
-        if n:
-            self.tail = self.tail[:, :, :self.tail.shape[2] - n].clone()
-
-    def nbytes(self):
-        n = sum(h.nbytes() for blk in self.blocks for h in blk)
-        return n + (0 if self.tail is None else self.tail.numel() * self.tail.element_size())
-
-
 # ----------------------------------------------------------------------------------------- small ops
 def softcap(x, c):
     return torch.tanh(x / c) * c
@@ -300,13 +259,14 @@ class Layer:
             v = rms(v.view(e - s, Hk, D), eps=self.c["eps"]).transpose(0, 1).unsqueeze(0)
             p0 = slot["pos"]
             if self.kv_tau is not None and not self.sliding:        # qvb8 KV (full layers: the growing cache)
-                if st["k"] is None:
-                    st["k"], st["v"], st["k0"] = QVB8KV(self.kv_tau), QVB8KV(self.kv_tau), p0
-                st["k"].append(k)
-                st["v"].append(v)
-                o = inkling_attention(q[s:e].transpose(0, 1).unsqueeze(0), st["k"].dense(), st["v"].dense(),
+                if st["k"] is None:                                 # the engine's paged certified store (kv/block_qkv)
+                    st["k"], st["v"], st["k0"] = BlockQKV(Hk, D, self.dt, hq.device), None, p0
+                kv = st["k"]
+                kv.append(k[0], v[0])
+                # the closed blocks are read as ids inside the kernel (no dense copy of the context), the tail dense
+                o = inkling_attention(q[s:e].transpose(0, 1).unsqueeze(0), kv.tk.unsqueeze(0), kv.tv.unsqueeze(0),
                                       rel[s:e].transpose(0, 1).unsqueeze(0), sinks[s:e].T.unsqueeze(0),
-                                      p0 - st["k0"], D ** -0.5, None)
+                                      p0 - st["k0"], D ** -0.5, None, qkv=kv.paged_view() if kv.nc else None)
                 out[s:e] = o.reshape(e - s, H * D)
                 continue
             if st["k"] is None:
@@ -606,11 +566,10 @@ class InklingModel:
                 continue
             for n in ("kc", "vc", "ac", "mc"):
                 e[n] = e[n][keep:keep + K - 1].clone()            # (a view would keep the whole history)
-            if e["k"] is None or not drop and isinstance(e["k"], QVB8KV):
+            if e["k"] is None or not drop and isinstance(e["k"], BlockQKV):
                 continue
-            if isinstance(e["k"], QVB8KV):
-                e["k"].drop(drop)
-                e["v"].drop(drop)
+            if isinstance(e["k"], BlockQKV):
+                e["k"].truncate(e["k"].n - drop)
                 continue
             kk, vv = e["k"][:, :, :e["k"].shape[2] - drop], e["v"][:, :, :e["v"].shape[2] - drop]
             if self.layers[key[0]].sliding and kk.shape[2] > W - 1:
@@ -626,37 +585,67 @@ class InklingModel:
             if k == "draft":
                 out[k] = {"k": list(e["k"]), "v": list(e["v"]), "n": e["n"], "f_rnn": e["f_rnn"]}
             else:
-                out[k] = e if k == "pos" else {n: (v.clone() if torch.is_tensor(v) or isinstance(v, QVB8KV) else v)
+                out[k] = e if k == "pos" else {n: (v.clone() if torch.is_tensor(v) or isinstance(v, BlockQKV) else v)
                                                 for n, v in e.items()}
         return out
 
-    @staticmethod
-    def export_state(st):
-        """-> a plain tree for the engine's shared prefix pool (QVB8KV -> {"qvb8kv": tau, "blocks", "tail"})."""
-        def ex(v):
-            return {"qvb8kv": v.tau, "blocks": [list(b) for b in v.blocks], "tail": v.tail} if isinstance(v, QVB8KV) else v
-        return {k: (e if not isinstance(k, tuple) else {n: ex(v) for n, v in e.items()}) for k, e in st.items()}
+    def export_state(self, st):
+        """-> a plain tree for the engine's shared prefix pool, the SAME for any card count (parallel/shares.py): the
+        TP-split pieces carry their global place -- full layers' KV per global head in the wire format (kv/pages.py),
+        sliding K / V and the k / v conv histories by KV head channels; ac / mc (hidden) are the same on every card."""
+        from qv_band.parallel.shares import part, heads
+        from qv_band.kv.pages import wire_heads
+        c = self.cfg
+        g0, g1 = c["kv_range"]
+        D, HkF = c["head_dim"], c["kv_heads"]
 
-    @staticmethod
-    def import_state(tree, device):
-        """export_state's tree (tensors may be views of the pool) -> a live state of this process's own tensors."""
-        from qv_band.kv.codec import BandedKV
+        def ex(e):
+            out = {"k0": e["k0"], "ac": e["ac"], "mc": e["mc"],
+                   "kc": part(e["kc"], 1, [(g0 * D, g1 * D)], HkF * D), "vc": part(e["vc"], 1, [(g0 * D, g1 * D)], HkF * D)}
+            k = e["k"]
+            if k is None:
+                out["kv"] = None
+            elif isinstance(k, BlockQKV):
+                per = [wire_heads(w) for w in k.export_closed()] if k.nc else None
+                out["kv"] = heads({g0 + i: {"nc": k.nc, "tk": k.tk[i:i + 1], "tv": k.tv[i:i + 1],
+                                            "blocks": [per[0][i], per[1][i]] if per else []} for i in range(g1 - g0)})
+            else:
+                out["kv"] = {"k": part(k, 1, [(g0, g1)], HkF), "v": part(e["v"], 1, [(g0, g1)], HkF)}
+            return out
+        return {k: (e if not isinstance(k, tuple) else ex(e)) for k, e in st.items()}
+
+    def import_state(self, tree, device):
+        """export_state's tree (tensors may be views of the pool) -> a live state of this card's part, own tensors."""
+        from qv_band.parallel.shares import take, take_heads
+        from qv_band.kv.pages import wire_join
+        c = self.cfg
+        g0, g1 = c["kv_range"]
+        D = c["head_dim"]
 
         def t(x):
             return x.to(device, non_blocking=False).clone() if torch.is_tensor(x) else x
 
-        def bk(b):
-            return BandedKV(packed=t(b.packed), min_s=t(b.min_s), tau_s=t(b.tau_s), bits=b.bits,
-                            orig_shape=b.orig_shape, orig_dtype=b.orig_dtype, tau=b.tau)
+        def im(e):
+            out = {"k0": e["k0"], "ac": t(e["ac"]), "mc": t(e["mc"]),
+                   "kc": t(take(e["kc"], [(g0 * D, g1 * D)])), "vc": t(take(e["vc"], [(g0 * D, g1 * D)]))}
+            kv = e["kv"]
+            if kv is None:
+                out["k"] = out["v"] = None
+            elif "_heads" in kv:
+                hs = take_heads(kv, g0, g1)
+                b = BlockQKV(g1 - g0, D, self.dt, device)
+                if hs[0]["blocks"]:
+                    b.import_closed([{n: t(x) for n, x in wire_join([h["blocks"][j] for h in hs]).items()} for j in range(2)])
+                b.tk = t(torch.cat([h["tk"] for h in hs], 0))
+                b.tv = t(torch.cat([h["tv"] for h in hs], 0))
+                out["k"], out["v"] = b, None
+            else:
+                out["k"], out["v"] = t(take(kv["k"], [(g0, g1)])), t(take(kv["v"], [(g0, g1)]))
+            return out
 
-        def im(v):
-            if isinstance(v, dict) and "qvb8kv" in v:
-                return QVB8KV(v["qvb8kv"], [[bk(h) for h in blk] for blk in v["blocks"]], t(v["tail"]))
-            return t(v)
         def dr(e):
             return {"k": [t(x) for x in e["k"]], "v": [t(x) for x in e["v"]], "n": e["n"], "f_rnn": t(e["f_rnn"])}
-        return {k: (dr(e) if k == "draft" else e if k == "pos" else {n: im(v) for n, v in e.items()})
-                for k, e in tree.items()}
+        return {k: (dr(e) if k == "draft" else e if k == "pos" else im(e)) for k, e in tree.items()}
 
     @staticmethod
     def state_nbytes(st):
@@ -666,7 +655,7 @@ class InklingModel:
                 n += sum(x.numel() * x.element_size() for x in e["k"] + e["v"] if x is not None)
             elif k != "pos":
                 n += sum(v.numel() * v.element_size() for v in e.values() if torch.is_tensor(v))
-                n += sum(v.nbytes() for v in e.values() if isinstance(v, QVB8KV))
+                n += sum(v.nbytes() for v in e.values() if isinstance(v, BlockQKV))
         return n
 
     # --- forward
@@ -696,8 +685,6 @@ class InklingModel:
         h = rms(F.embedding(ids, self.embed).to(self.rd), self.embed_norm, c["eps"])
         for p_, e_ in swaps:
             h[p_.to(dev)] = e_.to(dev, h.dtype)
-        if swaps and _DEBUG_VISION:
-            print(f"[dbg-vision] dev={dev} rows={len(rows)} n={h.shape[0]} swaps={[(len(p_), tuple(e_.shape), str(e_.device), str(e_.dtype), float(e_.float().abs().max()), bool(torch.isnan(e_.float()).any())) for p_, e_ in swaps]} h.absmax={float(h.abs().max()):.2f} h.nan={bool(torch.isnan(h).any())}", flush=True)
         dsp = self.dspark
         spec = any("spec" in st for _, _, st in segs)
         if spec and not all("spec" in st for _, _, st in segs):
@@ -832,9 +819,13 @@ class InklingModel:
                 kv.clear(slot)
             else:
                 k, v = e["k"], e["v"]
-                if isinstance(k, QVB8KV):
-                    k, v = k.dense(), v.dense()
-                kv.load(slot, k, v)
+                if isinstance(k, BlockQKV):                         # the certified pages as they are: no second rounding
+                    kv.clear(slot)
+                    if k.nc:
+                        kv.import_closed(slot, k.export_closed())
+                    kv._put(slot, k.tk, k.tv, k.nc)
+                else:
+                    kv.load(slot, k, v)
         self.st_pos[slot] = st["pos"]
         if self.dspark is not None:
             self.dspark.static_load(slot, st["draft"])

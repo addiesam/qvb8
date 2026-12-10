@@ -41,9 +41,9 @@ import torch
 
 _STEP_FLOOR = 1e-12
 
-KV_DEFAULT_TAU = 0.1
+KV_DEFAULT_TAU = 0.2
 # Bit-width FLOOR; heads rise above it when the certificate needs more bits.
-KV_BITS_FLOOR = int(os.environ.get("QV_BAND_KV_BITS", "6"))
+KV_BITS_FLOOR = 6
 
 
 def _pack_dev(ids: torch.Tensor, bits: int) -> torch.Tensor:
@@ -264,81 +264,117 @@ def unband_kv_4d(banded: list, batch: int, heads: int,
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# The static qvb8 KV store (engine/static_decode.StaticQKV, kv/block_qkv.BlockQKV): blocks of B tokens, per (block, head)
-# one bit width b in KV_WIDTHS chosen so that the certificate holds, ids bit-packed LSB-first inside the block's own
-# B*D-byte slot (b < 8 leaves the slot's tail unwritten: host pages never touched are never committed).
-#   b = 8: byte idx                       idx = r * D + d (r = row in the block, d = channel)
-#   b = 6: 4 ids in 3 bytes: word = byte[3g] | byte[3g+1] << 8 | byte[3g+2] << 16,  id j = (word >> 6 j) & 63, g = idx >> 2
-# Only these two widths: four channels (the kernels' vector) always start on a byte.
+# The static qvb8 KV store (engine/static_decode.StaticQKV, kv/block_qkv.BlockQKV, kv/pages.py): blocks of B tokens,
+# per (block, head) ONE bit width b, the smallest in KV_WIDTHS (>= the floor) for which every element decodes within
+# tau: (min + id * step) cast to the cache dtype, the check band_kv_heads makes. Always certified: 16 bits are enough
+# for any bf16 / fp16 block at tau >= its own rounding (a block 16 bits cannot certify raises KVCertificateError).
+# The block's ids are ONE stream, LSB-first, element i = r * D + d at bit i * b (the layout of pack_torch); the stream
+# is b * B * D / 8 bytes = b pages of B * D / 8 bytes (kv/pages.py).
 # ---------------------------------------------------------------------------------------------------------------
-KV_WIDTHS = (6, 8)
+KV_WIDTHS = tuple(range(6, 17))
 
 
 def _enc_width(x, rng, mn, b):
     levels = float((1 << b) - 1)
-    step = (rng / levels).clamp_min(_STEP_FLOOR)
-    ids = torch.round((x - mn) / step.unsqueeze(-2)).clamp_(0, levels) if False else \
-        torch.minimum(torch.round((x - mn.unsqueeze(-2)) / step.unsqueeze(-2)).clamp_min(0), torch.full((), levels, device=x.device))
+    step = rng / levels
+    ids = torch.round((x - mn.unsqueeze(-2)) / step.clamp_min(_STEP_FLOOR).unsqueeze(-2)).clamp_(0, levels)
+    ids = torch.where((rng > 0).unsqueeze(-2), ids, torch.zeros_like(ids))
     return ids, step
 
 
+def need_bits_lower(rng: torch.Tensor, tau: float) -> torch.Tensor:
+    """The smallest width whose step / 2 <= tau for the widest channel (rng [..., D]) -> int [...]; the rounding of
+    the cast can still need one more (encode_blocks checks)."""
+    w = rng.amax(-1).clamp_min(0)
+    return torch.ceil(torch.log2(w / (2.0 * tau) + 1.0)).to(torch.int32)
+
+
 def encode_blocks(x: torch.Tensor, tau: float, floor: int, dtype: torch.dtype):
-    """x [..., B, D] (any float) -> (bits uint8 [...], mn [..., D], step [..., D] fp32, ids int32 [..., B, D]).
-    Per block (leading dims = head, block): the smallest width in KV_WIDTHS (>= floor) whose decode
-    `(mn + id * step).to(dtype)` is within tau of every element (the check band_kv_heads makes); none holds: the largest
-    width, and the block is listed in the returned `wide` count (its bound is step / 2 > tau)."""
-    xf = torch.nan_to_num(x.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    """x [..., B, D] (any float) -> (bits uint8 [...], mn [..., D], step [..., D] fp32, ids int32 [..., B, D], 0).
+    Per block: the smallest width in KV_WIDTHS (>= floor) whose decode `(mn + id * step).to(dtype)` is within tau of
+    every element. tau <= 0: always 16 bits. (The last value stays for callers that counted uncertified blocks.)
+    x is first rounded to `dtype` (the value the cache holds): then 16 bits always certify any tau >= 0 (the decode is
+    within step / 2 of a representable x, and the cast rounds it back to x when step / 2 < half its ulp)."""
+    xf = torch.nan_to_num(x.to(dtype).float(), nan=0.0, posinf=0.0, neginf=0.0)
     mn = xf.amin(-2)
     rng = xf.amax(-2) - mn
-    best = None
+    lead = xf.shape[:-2]
+    if tau <= 0:
+        ids, step = _enc_width(xf, rng, mn, 16)
+        return torch.full(lead, 16, dtype=torch.uint8, device=x.device), mn, step, ids.to(torch.int32), 0
+    lo = need_bits_lower(rng, tau).clamp(min=max(floor, KV_WIDTHS[0]), max=KV_WIDTHS[-1])
+    bits = torch.zeros(lead, dtype=torch.uint8, device=x.device)
+    best_ids = torch.zeros_like(xf)
+    best_step = torch.zeros_like(rng)
+    done = torch.zeros(lead, dtype=torch.bool, device=x.device)
     for b in KV_WIDTHS:
-        if b < floor and b != KV_WIDTHS[-1]:
+        try_ = (~done) & (lo <= b)
+        if not bool(try_.any()):
+            if bool(done.all()):
+                break
             continue
         ids, step = _enc_width(xf, rng, mn, b)
-        zero = (rng <= 0).unsqueeze(-2)
-        ids = torch.where(zero, torch.zeros_like(ids), ids)
-        if tau > 0:
-            rec = (mn.unsqueeze(-2) + ids * step.unsqueeze(-2)).to(dtype).float()
-            ok = (rec - xf).abs().amax((-2, -1)) <= tau
-        else:
-            ok = torch.ones(xf.shape[:-2], dtype=torch.bool, device=x.device)
-        if best is None:
-            best = [torch.full(ok.shape, b, dtype=torch.uint8, device=x.device), step, ids, ok]
-        else:                                                              # blocks the narrower width did not certify
-            take = ~best[3]
-            best[0] = torch.where(take, torch.full_like(best[0], b), best[0])
-            best[1] = torch.where(take.unsqueeze(-1), step, best[1])
-            best[2] = torch.where(take.view(*take.shape, 1, 1), ids, best[2])
-            best[3] = best[3] | (take & ok)
-    return best[0], mn, best[1], best[2].to(torch.int32), int((~best[3]).sum()) if tau > 0 else 0
+        rec = (mn.unsqueeze(-2) + ids * step.unsqueeze(-2)).to(dtype).float()
+        ok = try_ & ((rec - xf).abs().amax((-2, -1)) <= tau)
+        bits = torch.where(ok, torch.full_like(bits, b), bits)
+        best_step = torch.where(ok.unsqueeze(-1), step, best_step)
+        best_ids = torch.where(ok.view(*ok.shape, 1, 1), ids, best_ids)
+        done |= ok
+        if bool(done.all()):
+            break
+    if not bool(done.all()):
+        raise KVCertificateError(f"{int((~done).sum())} KV blocks: 16 bits cannot meet tau {tau} (tau below the cache dtype's own rounding)")
+    return bits, mn, best_step, best_ids.to(torch.int32), 0
 
 
 def pack_block_ids(ids: torch.Tensor, bits: torch.Tensor) -> torch.Tensor:
-    """ids int [..., B, D], bits uint8 [...] -> uint8 [..., B * D]: the block's slot (b = 6 fills the first 3/4)."""
-    flat = ids.reshape(*ids.shape[:-2], -1).to(torch.int64)
-    n = flat.shape[-1]
-    out8 = flat.to(torch.uint8)
-    g = flat.view(*flat.shape[:-1], n // 4, 4)
-    w = g[..., 0] | (g[..., 1] << 6) | (g[..., 2] << 12) | (g[..., 3] << 18)          # 24-bit words, 4 ids each
-    b6 = torch.stack([w & 255, (w >> 8) & 255, (w >> 16) & 255], -1).to(torch.uint8).reshape(*flat.shape[:-1], n // 4 * 3)
-    out6 = torch.cat([b6, torch.zeros(*b6.shape[:-1], n - b6.shape[-1], dtype=torch.uint8, device=ids.device)], -1)
-    return torch.where((bits == 6).unsqueeze(-1), out6, out8)
+    """ids int [..., B, D], bits uint8 [...] -> uint8 [..., 2 * B * D]: each block's stream (b * B * D / 8 bytes
+    that count, LSB-first), zero after it."""
+    lead = ids.shape[:-2]
+    n = ids.shape[-2] * ids.shape[-1]
+    flat = ids.reshape(-1, n).to(torch.int64)
+    bf = bits.reshape(-1)
+    out = torch.zeros(flat.shape[0], 2 * n, dtype=torch.uint8, device=ids.device)
+    for b in torch.unique(bf).tolist():
+        sel = (bf == b).nonzero().flatten()
+        out[sel, : n * b // 8] = _pack_rows(flat[sel], b)
+    return out.view(*lead, 2 * n)
 
 
-def unpack_block_ids(slot: torch.Tensor, bits: torch.Tensor, B: int, D: int) -> torch.Tensor:
-    """slot uint8 [..., B * D], bits uint8 [...] -> ids int32 [..., B, D]."""
+def _pack_rows(rows: torch.Tensor, b: int) -> torch.Tensor:
+    """rows int64 [R, n] (< 2**b, n * b % 8 == 0) -> uint8 [R, n * b / 8], each row LSB-first on its own."""
+    R, n = rows.shape
+    nbytes = n * b // 8
+    pos = torch.arange(n, device=rows.device, dtype=torch.int64) * b
+    byte, sh = pos >> 3, pos & 7
+    out = torch.zeros(R, nbytes + 3, dtype=torch.int64, device=rows.device)
+    v = rows << sh
+    for j in range(3):
+        out.scatter_add_(1, (byte + j).expand(R, n), (v >> (8 * j)) & 255)   # fields never overlap: add == OR
+    return out[:, :nbytes].to(torch.uint8)
+
+
+def unpack_block_ids(stream: torch.Tensor, bits: torch.Tensor, B: int, D: int) -> torch.Tensor:
+    """stream uint8 [..., >= b * B * D / 8], bits uint8 [...] -> ids int32 [..., B, D]."""
+    lead = stream.shape[:-1]
     n = B * D
-    s = slot.to(torch.int32)
-    t = s[..., : n // 4 * 3].view(*s.shape[:-1], n // 4, 3)
-    w = t[..., 0] | (t[..., 1] << 8) | (t[..., 2] << 16)
-    i6 = torch.stack([w & 63, (w >> 6) & 63, (w >> 12) & 63, (w >> 18) & 63], -1).reshape(*s.shape[:-1], n)
-    return torch.where((bits == 6).unsqueeze(-1), i6, s).reshape(*s.shape[:-1], B, D)
+    st = stream.reshape(-1, stream.shape[-1]).to(torch.int64)
+    bf = bits.reshape(-1)
+    out = torch.zeros(st.shape[0], n, dtype=torch.int64, device=stream.device)
+    for b in torch.unique(bf).tolist():
+        sel = (bf == b).nonzero().flatten()
+        s = torch.nn.functional.pad(st[sel, : n * b // 8], (0, 3))
+        pos = torch.arange(n, device=stream.device, dtype=torch.int64) * b
+        byte, sh = pos >> 3, pos & 7
+        w = s[:, byte] | (s[:, byte + 1] << 8) | (s[:, byte + 2] << 16)
+        out[sel] = (w >> sh) & ((1 << b) - 1)
+    return out.to(torch.int32).view(*lead, B, D)
 
 
-def decode_blocks(slots: torch.Tensor, bits: torch.Tensor, mn: torch.Tensor, step: torch.Tensor, B: int, D: int, dtype):
-    """slots uint8 [H, nb, B * D] (the blocks' byte slots), bits uint8 [H, nb], mn / step fp32 [H, nb, D] ->
-    [H, nb * B, D] in `dtype`: min + id * step, the decoder's own expression."""
-    H, nb = slots.shape[0], slots.shape[1]
-    ids = unpack_block_ids(slots, bits, B, D).float()
+def decode_blocks(streams: torch.Tensor, bits: torch.Tensor, mn: torch.Tensor, step: torch.Tensor, B: int, D: int, dtype):
+    """streams uint8 [H, nb, >= b * B * D / 8], bits uint8 [H, nb], mn / step fp32 [H, nb, D] -> [H, nb * B, D] in
+    `dtype`: min + id * step, the decoder's own expression."""
+    H, nb = streams.shape[0], streams.shape[1]
+    ids = unpack_block_ids(streams, bits, B, D).float()
     x = ids * step.unsqueeze(2) + mn.unsqueeze(2)
     return x.reshape(H, nb * B, D).to(dtype)

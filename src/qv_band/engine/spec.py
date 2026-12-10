@@ -198,7 +198,7 @@ def eager_step(target, planner: SpecPlanner, rows: list) -> list:
 
 # ---------------------------------------------------------------------------------------------------------------------
 # acceptance: greedy exact match at temperature 0, speculative sampling above it (Leviathan et al. 2023, Chen et al.
-# 2023) -- the one implementation every engine uses (engine/target_engine, engine/static_decode, decode/spec_decode).
+# 2023) -- the one implementation every engine uses (engine/target_engine, engine/static_decode, run/tp_*).
 def sampling_probs(logits: torch.Tensor, temperature: float, top_k: int,
            top_p: float) -> torch.Tensor:
     """The exact distribution sample_token() would draw from at temperature > 0:

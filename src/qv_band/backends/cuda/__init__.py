@@ -26,7 +26,6 @@ class CudaBackend(Backend):
 
     # defaults = before Ampere
     wmma_kernels, plain_conv1d, fused_max_query = True, True, None
-    gdn_recurrence = True
 
     widest_row = {"rmsnorm_zero_centered": 16384, "rmsnorm_gated": 16384}
 
@@ -112,6 +111,14 @@ class CudaBackend(Backend):
         from qv_band.backends.cuda import fla_tiles
         fla_tiles.install(self)                 # before fla is imported: its tiles are read from files, never timed
 
+    def wmma_ext(self, device):
+        from qv_band.backends.cuda.wmma_ext import ext
+        return ext(device)
+
+    def load_kernels(self, devices) -> None:
+        from qv_band.backends.cuda.wmma_ext import load_kernels
+        load_kernels(devices)                   # the WMMA attention kernels where the card uses them (wmma_kernels)
+
     def qvb8_kernels(self):
         from qv_band.backends.cuda.qvb8 import ext
         return ext()
@@ -174,6 +181,11 @@ class CudaBackend(Backend):
         return f(x, gate, weight, eps)
 
     @staticmethod
+    def rope_qk(q, k, cos, sin):
+        from qv_band.backends.cuda.tp_rope import rope_qk
+        return rope_qk(q, k, cos, sin)
+
+    @staticmethod
     def swiglu(gate, up):
         from qv_band.backends.cuda.pointwise import swiglu as f
         return f(gate, up)
@@ -206,40 +218,12 @@ class CudaBackend(Backend):
         from qv_band.backends.cuda.fused_pointwise import gate_sigmoid
         return gate_sigmoid(out, gate)
 
-    @staticmethod
-    def dit_rmsnorm(x, weight, eps):
-        from qv_band.backends.cuda.dit_pointwise import rmsnorm
-        return rmsnorm(x, weight, eps)
 
-    @staticmethod
-    def dit_rope(x, freqs):
-        from qv_band.backends.cuda.dit_pointwise import rope
-        return rope(x, freqs)
 
-    @staticmethod
-    def silu_mul(a, b):
-        from qv_band.backends.cuda.dit_pointwise import silu_mul
-        return silu_mul(a, b)
 
-    @staticmethod
-    def segment_layernorm(x, eps, shift, scale, seg_idx):
-        from qv_band.backends.cuda.wan_pointwise import segment_layernorm
-        return segment_layernorm(x, eps, shift, scale, seg_idx)
 
-    @staticmethod
-    def segment_residual(x, y, gate, seg_idx):
-        from qv_band.backends.cuda.wan_pointwise import segment_residual
-        return segment_residual(x, y, gate, seg_idx)
 
-    @staticmethod
-    def rms_rope(x, weight, eps, cos, sin):
-        from qv_band.backends.cuda.wan_pointwise import rms_rope
-        return rms_rope(x, weight, eps, cos, sin)
 
-    @staticmethod
-    def geglu(x):
-        from qv_band.backends.cuda.dit_pointwise import geglu
-        return geglu(x)
 
     # name -> (module in backends/cuda, function): the kernels models and the framework call by name
     _C = "qv_band.backends.cuda."
@@ -251,9 +235,8 @@ class CudaBackend(Backend):
              "inkling.short_conv_r": (_C + "fused_short_conv", "short_conv_r"),
              "inkling.attention": (_C + "inkling_attention", "inkling_attention"),
              "dspark.fold_logits": (_C + "fold_logits", "fold_logits"),
-             "sensenova.mhc_route": (_C + "fused_sinkhorn", "mhc_route"),
-             "loop.cross_mix": (_C + "fused_loop_mix", "cross_mix"), "tp.gdn_fused": (_C + "tp_gdn_fused", "gdn_fused"),
-             "tp.row_deterministic_norms": (_C + "tp_rownorm", "install"),
+             "loop.cross_mix": (_C + "fused_loop_mix", "cross_mix"), "tp.gdn_fused": (_C + "tp_gdn_fused", "gdn_fused"), "tp.gdn_prep": (_C + "tp_gdn_fused", "gdn_prep"), "tp.conv_keep": (_C + "tp_gdn_fused", "conv_keep"),
+             "tp.row_deterministic_norms": (_C + "tp_rownorm", "install"), "tp.add_norm": (_C + "tp_rownorm", "add_norm"), "tp.swiglu_mlp": (_C + "tp_mlp", "install"),
              # KV caches and the attention over them
              "kv.window_move": (_C + "static_decode_kernels", "window_move"),
              "kv.seal": (_C + "static_decode_kernels", "seal"),
@@ -263,6 +246,22 @@ class CudaBackend(Backend):
              "gated_residual.grouped_rms": (_C + "gated_residual_kernels", "grouped_rms"),
              "gated_residual.mix_mean": (_C + "gated_residual_kernels", "mix_mean"),
              "gated_residual.add_inject": (_C + "gated_residual_kernels", "add_inject"),
+             # one-pass replacements of torch op chains in a decode / verify step (fused_step_kernels.py)
+             "gated_residual.gate_post": (_C + "fused_step_kernels", "gate_post"),
+             "moe.route_topk": (_C + "fused_step_kernels", "route_topk"),
+             "gdn.gates": (_C + "fused_step_kernels", "gdn_gates"),
+             "gdn.conv": (_C + "fused_step_kernels", "gdn_conv"),
+             "gdn.out": (_C + "fused_step_kernels", "gdn_out"),
+             "gdn.recurrent": (_C + "fused_step_kernels", "gdn_recurrent"),
+             "attn.rms_rope": (_C + "fused_step_kernels", "rms_rope"),
+             "attn.masked_softmax": (_C + "fused_step_kernels", "masked_softmax"),
+             "attn.gate_mul": (_C + "fused_step_kernels", "gate_mul"),
+             "attn.index_scores": (_C + "fused_step_kernels", "index_scores"),
+             "attn.select_idx": (_C + "fused_step_kernels", "select_idx"),
+             "attn.selected_ids": (_C + "sel_ids_attn", "selected_ids_attention"),
+             "attn.causal_stripe": (_C + "sel_ids_attn", "causal_stripe_wmma"),
+             "moe.silu_mul": (_C + "fused_step_kernels", "silu_mul"),
+             "moe.shared_add": (_C + "fused_step_kernels", "shared_add"),
              "kv.qvb8_kernel_for": (_C + "qvb8_attn", "kernel_for"),
              "kv.qvb8_attention": (_C + "qvb8_attn", "qvb8_attention"),
              "kv.qvb8_plan_line": (_C + "qvb8_attn", "plan_line"),
@@ -297,9 +296,17 @@ class CudaSm70(CudaSm75):                 # V100
 
 class CudaSm80(CudaBackend):              # Ampere
     caps = dataclasses.replace(CudaBackend.caps, name="cuda.sm80")
+    NAMED = {**CudaBackend.NAMED, "attn.causal_stripe": (CudaBackend._C + "sel_ids_attn", "causal_flash")}
     wmma_kernels, plain_conv1d, fused_max_query = False, False, 16
     mma_linear = flash_attention = qvb8r_split = qvbq_tensor_core = True
     moe_fused_max_tokens, attn_stages = 64, 2
+
+    @staticmethod
+    def attn_causal(q, k, v, scale, window=None, lse=False):
+        from flash_attn import flash_attn_func
+        r = flash_attn_func(q, k, v, softmax_scale=scale, causal=True, window_size=(-1, -1) if window is None else (window, 0),
+                            return_attn_probs=lse)
+        return (r[0], r[1]) if lse else r
     moe_grouped_min_rows = 6              # measured on the dev GPU (cold weights): equal at 5 rows, -15% at 9, -42% at 16
 
 
@@ -310,6 +317,7 @@ class CudaSm89(CudaSm80):                 # Ada, Hopper and newer
 
 class CudaSm121(CudaSm89):                # the dev GPU
     caps = dataclasses.replace(CudaSm89.caps, name="cuda.sm121")
+    qvbq_fp4 = True                       # NVFP4 tensor cores; the expert matmul uses them when QV_QVBQ_FP4=1
 
     def start(self):
         """The driver needs contiguous memory to open CUDA. CPU and GPU share one memory here, and a large file cache

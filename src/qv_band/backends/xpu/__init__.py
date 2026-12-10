@@ -22,6 +22,12 @@ def _pointwise():
 
 class XpuBackend(Backend):
     caps = Caps(name="xpu", native="oneAPI icpx (SYCL)", dtype="bf16", dist_backend="xccl", kv_caches=("bf16", "qvb8"))
+    # graphs: torch.xpu.XPUGraph (xpu/graph.py) needs graph record / replay in the driver; the Arrow Lake iGPU has none
+
+    def graph(self):
+        from qv_band.backends.xpu.graph import XpuGraph
+        return XpuGraph()
+
     def plan_memory(self):
         """The card's free memory, from its driver: the start checks warn when a plan needs more (they never refuse).
         None where the driver does not report it."""
@@ -31,7 +37,18 @@ class XpuBackend(Backend):
             return None
 
     # Intel's Triton runs the Triton kernel of the fused qvb8 KV attention
-    NAMED = {**Backend.NAMED, "kv.fused_split": ("qv_band.backends.cuda.fused_attn_kernels", "fwd_split")}
+    _T = "qv_band.backends.cuda."            # Triton kernels written for CUDA; Intel's Triton compiles them for XPU
+    NAMED = {**Backend.NAMED, "kv.fused_split": (_T + "fused_attn_kernels", "fwd_split"),
+             "kv.window_move": (_T + "static_decode_kernels", "window_move"),
+             "kv.seal": (_T + "static_decode_kernels", "seal"),
+             "kv.conv_commit": (_T + "static_decode_kernels", "conv_commit"),
+             "kv.qvb8_gather": (_T + "static_decode_kernels", "qvb8_gather"),
+             "kv.qvb8_kernel_for": (_T + "qvb8_attn", "kernel_for"),
+             "kv.qvb8_attention": (_T + "qvb8_attn", "qvb8_attention"),
+             "kv.qvb8_plan_line": (_T + "qvb8_attn", "plan_line"),
+             "tp.gdn_fused": (_T + "tp_gdn_fused", "gdn_fused"), "tp.gdn_prep": (_T + "tp_gdn_fused", "gdn_prep"), "tp.conv_keep": (_T + "tp_gdn_fused", "conv_keep"),
+             "tp.row_deterministic_norms": (_T + "tp_rownorm", "install"), "tp.add_norm": (_T + "tp_rownorm", "add_norm"), "tp.swiglu_mlp": (_T + "tp_mlp", "install"),
+             "attn.causal_stripe": (_T + "sel_ids_attn", "causal_stripe_triton")}
     widest_row = {"rmsnorm_zero_centered": 16384, "rmsnorm_gated": 16384}
     qvb8r_chunk_mb = 8                    # 4M weights: the best size of the qvb8 kernel, whose fp32 copy is as large again
 
@@ -89,6 +106,11 @@ class XpuBackend(Backend):
         x2, z2 = (t.reshape(-1, x.shape[-1]).contiguous() for t in (x, gate))
         return _pointwise().rmsnorm_gated(x2, z2, weight.contiguous(), float(eps),
                                           weight.dtype == x.dtype).reshape(x.shape)
+
+    @staticmethod
+    def rope_qk(q, k, cos, sin):
+        from qv_band.backends.cuda.tp_rope import rope_qk
+        return rope_qk(q, k, cos, sin)
 
     @staticmethod
     def swiglu(gate, up):

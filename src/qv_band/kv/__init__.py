@@ -1,10 +1,8 @@
 """Runtime K/V cache storage, one file per concern.
 
-    (the KV codec itself now lives in ../kv/codec.py and the
-    resident banded cache in ../kv/banded_cache.py; the old fixed-tau
-    kv_band.py / kv_band_batch.py are archived in backup/kv_channel_20261002/removed)
-    int8_kv_cache.py      433  INT8 quantized cache, an independent baseline
-                               to compare the banded one against
+    codec.py        the certified codec: each (block, head) at the fewest bits (6..16) within tau
+    pages.py        the card page pool the closed blocks live in (exact width, no padding)
+    block_qkv.py    the paged store a model's own forward uses (engine/static_decode.py: the TP decoders' one)
 
 The retired rANS experiment's measured reason this package uses no entropy coding -- see ../entropy/, which is the
 retired rANS experiment.

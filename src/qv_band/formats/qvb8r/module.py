@@ -40,16 +40,7 @@ def _shared(path) -> bool:
 
 
 class QVBandLinearV8R(nn.Module):
-    # Rows of dense weight decoded per matmul in the M > 16 path. A whole tensor in ONE decode + ONE F.linear gives the
-    # same fp16 results as QVB8's path (cuBLAS picks its kernel, and so its accumulation order, per matmul SHAPE: 32 MB
-    # row chunks made the results differ by an ulp here and there although every weight is bit-identical) and fewer,
-    # larger GEMMs (MiniMax-H3 denoise 101 s -> 81 s). Every layer tensor of the 27B (<= 178 MB) and of MiniMax-H3
-    # (<= 308 MB) is one chunk; lm_head (2.5 GB) still is not.
     CHUNK_BYTES = int(os.environ.get("QVB8R_CHUNK_MB", "0")) << 20   # decoded-weight chunk of an M > 16 pass (a full 16 GB card: lower it); 0: the hardware's own
-    # Opt-in per module (enable_bf16_gemm, set by loaders of bf16-native models), as QVB8's: a bf16 activation with M > 8
-    # decodes the band to bf16 and runs bf16 GEMMs -- the model's own precision, with bf16's range. Only for a pack whose
-    # certificate covers bf16 (restore "fp16+bf16"): the fp16 path below would clamp a bf16 stream at 65504, and a bf16
-    # network (MiniMax-H3 DiT: massive activations) turns NaN there.
     def _fact(name, default=False):               # changing one of these binds again
         def put(self, v):
             if v != self.__dict__.get("_" + name, default):

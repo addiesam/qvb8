@@ -34,7 +34,7 @@ from qv_band.parallel.group import TPGroup
 from qv_band.parallel.build import build
 
 
-STATE_STOCHASTIC = os.environ.get("QV_STATE_STOCHASTIC", "0") == "1"
+STATE_STOCHASTIC = False
 
 
 def round_state(S, tau, stochastic=None):
@@ -59,8 +59,7 @@ def state_bits(S, tau, stochastic=None):
 
 PACK_TAU = float(os.environ.get("QV_STATE_TAU", "0") or 0) or None   # e.g. 1e-5: rounded + packed live DeltaNet state
 QKV_BLOCK = 256                    # qvb8 KV: tokens per (block, channel) min / step (engine/static_decode.StaticQKV)
-GDN_FUSED = os.environ.get("QV_GDN_FUSED", "1") == "1"   # one Triton kernel per layer for the T-token recurrence
-STATE_ESC = int(os.environ.get("QV_STATE_ESC", "64"))   # per layer: the widest columns kept exact (fp32)
+STATE_ESC = 64   # per layer: the widest columns kept exact (fp32)
 
 
 def _l2(x, eps=1e-6):
@@ -69,8 +68,9 @@ def _l2(x, eps=1e-6):
 
 class StaticDecoder:
     def __init__(self, model, tcfg, device, max_len=4096, t_max=8, capture_layers=(), kv_window=None):
-        from transformers.models.qwen3_5 import modeling_qwen3_5 as M
-        self.M, self.model, self.cfg, self.dev = M, model, tcfg, device
+        from qv_band.run.tp_longctx import family_of
+        self.model, self.cfg, self.dev = model, tcfg, device
+        self.rope = family_of(model, device).apply_rope              # the model's family adapter
         self.max_len, self.t_max = max_len, t_max
         # KV offload (as the original engine): the newest W positions of each attention layer stay in VRAM (hot); older
         # ones go to pinned host RAM (cold, this card's heads only) and are streamed back and merged exactly (LSE).
@@ -86,6 +86,7 @@ class StaticDecoder:
         self.layers = [l for l in model.model.layers if not isinstance(l, torch.nn.Identity)]
         self.pp_last = not isinstance(model.lm_head, torch.nn.Identity)    # last stage: norm + lm_head here
         self.state = []
+        self.gin = {}                                                       # id(hist) -> the verify's GDN inputs
         for layer in self.layers:
             g = getattr(layer, "linear_attn", None)
             if g is not None:
@@ -102,7 +103,16 @@ class StaticDecoder:
                            torch.zeros(E, shp[2], dtype=torch.float32, device=device))   # their exact values (d_k)
                 else:
                     rec = torch.zeros(shp, dtype=torch.float32, device=device)
-                hist = torch.zeros(t_max, *shp[1:], dtype=torch.float32, device=device)  # state after each token
+                # the state after the commit (or a prefill's, seeded here); the verify keeps only its INPUTS and the
+                # commit runs the same kernel again over the accepted tokens: exact rollback without a state per token
+                # (27B on one card: 48 layers x 8 x 3 MB = 1.2 GB saved)
+                hist = torch.zeros(1, *shp[1:], dtype=torch.float32, device=device)
+                Hv, dk_, dv_ = shp[1], shp[2], shp[3]
+                self.gin[id(hist)] = {"q": torch.zeros(t_max, Hv, dk_, dtype=torch.float32, device=device),
+                                      "k": torch.zeros(t_max, Hv, dk_, dtype=torch.float32, device=device),
+                                      "v": torch.zeros(t_max, Hv, dv_, dtype=torch.float32, device=device),
+                                      "g": torch.zeros(t_max, Hv, dtype=torch.float32, device=device),
+                                      "b": torch.zeros(t_max, Hv, dtype=torch.float32, device=device)}
                 self.state.append(("gdn", conv, rec, hn, hist))
             else:
                 a = layer.self_attn
@@ -121,9 +131,6 @@ class StaticDecoder:
         self.first_logits = None                  # the prompt's last logits after a prefill (sampling the first token)
         self.feats = torch.zeros(t_max, len(self.caps) * H, dtype=dt, device=device)
         self.A = [i for i, st in enumerate(self.state) if st[0] == "attn"]
-        if self.offload and any(getattr(l, "_mhc_settings", None) for l in self.layers):
-            raise ValueError("mHC layers (SenseNova) run in _step / the HF prefill only, not in the KV-offload paths "
-                             "(_seg, prefill_off, layer-major prefill): --kv-window must be >= the context (--ctx-size)")
         if self.A:                                                          # a stage may hold no attention layer
             a0 = self.layers[self.A[0]].self_attn
             self.hq = a0.q_proj.out_features // (2 * a0.head_dim)
@@ -133,16 +140,17 @@ class StaticDecoder:
             self.ob = torch.zeros(1, self.hq, t_max, a0.head_dim, dtype=torch.float32, device=device)
             self.lb = torch.zeros(1, self.hq, t_max, dtype=torch.float32, device=device)
         self.seg_graphs = {}
-        self.cold_block = int(os.environ.get("QV_TP_COLD_BLOCK", "8192"))
+        self.cold_block = 8192
         self.copy_stream = qdev.Stream(device)
         self.kvb = None                                                     # 2 GPU staging buffers for cold blocks
         self.graphs, self.commit_graph = {}, None
         self.tar = torch.arange(t_max, device=device)
-        row_det = os.environ.get("QV_ROW_DETERMINISTIC", "1") == "1"     # bit-identical rows at any T (spec == plain)
+        self._kvp = None                # this step's KV tail index + visible counts, planned on the first attention layer
         from qv_band.layers.bind import kernels
-        self._k = kernels("TP decode", (["tp.gdn_fused"] if GDN_FUSED else []) + (["tp.row_deterministic_norms"] if row_det else []), dt)
-        if row_det:
-            self._k.row_deterministic_norms(model)
+        self._k = kernels("TP decode", ["tp.gdn_fused", "tp.gdn_prep", "tp.conv_keep", "tp.row_deterministic_norms", "tp.swiglu_mlp", "tp.add_norm"], dt)
+        fam = family_of(model, device)
+        self._k.row_deterministic_norms(model, *fam.norm_classes())
+        self._k.swiglu_mlp(model, fam.mlp_classes())
         self.state_tau = PACK_TAU          # certified rounding of the DeltaNet state after every token (None: exact fp32)
         self.state_wide = torch.zeros(1, dtype=torch.long, device=device)   # columns that needed a step > 2 tau
         self.bits_log = None               # a list to collect state_bits() means (evaluation only, eager)
@@ -174,44 +182,35 @@ class StaticDecoder:
         return n
 
     # ---------------------------------------------------------------- T tokens, all layers
+    @staticmethod
+    def _rec_dense(rec):
+        """The live GDN state [heads, dk, dv] fp32 (a packed one decoded: exact grid values)."""
+        if not isinstance(rec, tuple):
+            return rec[0]
+        ids, mn, step, eidx, evals = rec
+        S = (mn + (ids.float() + 32768.0) * step)[0]                        # [heads, dk, dv]
+        h_, dk_, dv_ = S.shape
+        St = S.permute(0, 2, 1).reshape(h_ * dv_, dk_)                      # one row per (head, column)
+        St.index_copy_(0, eidx, evals)                                      # the widest columns, exact
+        return St.view(h_, dv_, dk_).permute(0, 2, 1)
+
     def _gdn(self, m, x, T, conv, rec, hn, hist):
-        mixed = m.in_proj_qkv(x).transpose(1, 2)                            # [1, C, T]
+        mixed = m.in_proj_qkv(x)                                            # [1, T, C]
         z = m.in_proj_z(x).reshape(1, T, -1, m.head_v_dim)
-        b, a = m.in_proj_b(x), m.in_proj_a(x)
-        n = conv.shape[-1]
-        w = torch.cat([conv, mixed.to(conv.dtype)], dim=-1)                # [1, C, n + T]
-        hn[:, :, :n + T].copy_(w)
-        out = F.conv1d(w, m.conv1d.weight, m.conv1d.bias, groups=w.shape[1])[:, :, -T:]
-        mixed = F.silu(out).to(x.dtype).transpose(1, 2)
-        self._r("conv", mixed[0])
-        q, k, v = torch.split(mixed, [m.key_dim, m.key_dim, m.value_dim], dim=-1)
-        q = q.reshape(1, T, -1, m.head_k_dim)
-        k = k.reshape(1, T, -1, m.head_k_dim)
-        v = v.reshape(1, T, -1, m.head_v_dim)
-        beta = b.sigmoid()
-        g = -m.A_log.float().exp() * F.softplus(a.float() + m.dt_bias)
-        r = m.num_v_heads // m.num_k_heads
-        if r > 1:
-            q, k = q.repeat_interleave(r, dim=2), k.repeat_interleave(r, dim=2)
-        # gated delta rule, one token at a time (HF torch_recurrent_gated_delta_rule), keeping each state
-        q, k = q.float(), k.float()                       # l2-normalised per token below: same shapes at any T
-        v, beta, g = v.float(), beta.float(), g.float()
-        scale = q.shape[-1] ** -0.5
-        if isinstance(rec, tuple):                                          # packed: decode (exact grid values)
-            ids, mn, step, eidx, evals = rec
-            S = (mn + (ids.float() + 32768.0) * step)[0]                    # [heads, dk, dv]
-            h_, dk_, dv_ = S.shape
-            St = S.permute(0, 2, 1).reshape(h_ * dv_, dk_)                  # one row per (head, column)
-            St.index_copy_(0, eidx, evals)                                  # the widest columns, exact
-            S = St.view(h_, dv_, dk_).permute(0, 2, 1)
-        else:
-            S = rec[0]
-        if GDN_FUSED and self.bits_log is None:
-            o = self._k.gdn_fused(q[0].contiguous(), k[0].contiguous(), v[0].contiguous(), g[0].contiguous(),
-                          beta[0].contiguous(), S.contiguous(), hist, self.state_tau).to(x.dtype)
+        G = self.gin[id(hist)]
+        q, k, v, g, beta = (G[n_][:T] for n_ in ("q", "k", "v", "g", "b"))
+        # conv window + conv + SiLU + split (k heads repeated over the value heads), gate and beta: tp.gdn_prep
+        self._k.gdn_prep(mixed, conv, hn, m.conv1d.weight, m.conv1d.bias, m.in_proj_a(x), m.in_proj_b(x),
+                         m.A_log, m.dt_bias, q, k, v, g, beta, m.key_dim, m.num_v_heads // m.num_k_heads)
+        S = self._rec_dense(rec)
+        if self.bits_log is None:
+            o = self._k.gdn_fused(q, k, v, g, beta, S.contiguous(), None, self.state_tau).to(x.dtype)
             self._r("delta", o)
             o = m.norm(o.reshape(-1, m.head_v_dim), z.reshape(-1, m.head_v_dim)).reshape(1, T, -1)
             return m.out_proj(o)
+        # gated delta rule, one token at a time (HF torch_recurrent_gated_delta_rule): evaluation of the state widths
+        q, k, v, g, beta = q[None], k[None], v[None], g[None], beta[None]
+        scale = q.shape[-1] ** -0.5
         outs = []
         for t in range(T):
             qt, kt = _l2(q[0, t]) * scale, _l2(k[0, t])
@@ -223,7 +222,6 @@ class StaticDecoder:
                 if self.bits_log is not None:
                     self.bits_log.append(state_bits(S, self.state_tau).mean().item())
                 S = round_state(S, self.state_tau)
-            hist[t].copy_(S)
             outs.append((S * qt[:, :, None]).sum(-2))
         o = torch.stack(outs, 0).to(x.dtype)                                # [T, heads, dv]
         self._r("delta", o)
@@ -239,7 +237,7 @@ class StaticDecoder:
         q = m.q_norm(q).transpose(1, 2)
         k = m.k_norm(m.k_proj(x).view(1, T, -1, hd)).transpose(1, 2)
         v = m.v_proj(x).view(1, T, -1, hd).transpose(1, 2)
-        q, k = self.M.apply_rotary_pos_emb(q, k, cos, sin)
+        q, k = self.rope(q, k, cos, sin)
         self._r("q", q[0].transpose(0, 1))
         self._r("k", k[0].transpose(0, 1))
         return q, gate, k, v
@@ -247,13 +245,15 @@ class StaticDecoder:
     def _qkv(self, m, x, T, kv, cos, sin):
         """q (roped), the output gate; k, v written into the hot window at (pos - base) .. + T - 1 (qvb8 tail)."""
         q, gate, k, v = self._proj(m, x, T, cos, sin)
-        kv.write(k, v, self.pos - self.base_t)
+        if self._kvp is None:                                               # same positions in every attention layer
+            n0 = self.pos - self.base_t
+            self._kvp = (kv.plan_write(n0, T), (n0 - kv.nc * kv.block).view(1, 1) + self.tar[None, :T] + 1)
+        kv.write(k, v, idx=self._kvp[0])
         return q, gate
 
     def _hot(self, kv, q, T, scale):
         """Attention of T new queries over the hot window (qvb8 blocks + tail, causal): o fp32, lse."""
-        vis = (self.pos - self.base_t - kv.lc).view(1, 1) + self.tar[None, :T] + 1
-        return kv.attn(q, vis, scale)
+        return kv.attn(q, self._kvp[1], scale)                              # (planned by _qkv)
 
     def _attn(self, m, x, T, kv, cos, sin):
         q, gate = self._qkv(m, x, T, kv, cos, sin)
@@ -263,61 +263,54 @@ class StaticDecoder:
         o = o.transpose(1, 2).reshape(1, T, -1) * torch.sigmoid(gate)
         return m.o_proj(o)
 
-    def _mhc_layer(self, layer, st, h, T, mh, cos, sin):
-        """models/sensenova/adapter.MHCDecoderLayer.forward on the static decode state: enter the streams at the first layer of
-        the range, read -> token mixer -> merge, read -> MLP -> merge, average the streams at its last layer."""
-        from qv_band.models.sensenova.adapter import MHCRouter
-        S, phys = int(mh["streams"]), layer._mhc_physical
-        R = h.unsqueeze(-2).expand(*h.shape[:-1], S, h.shape[-1]).contiguous() if phys == mh["start"] else h.unflatten(-1, (S, -1))
-        branch, post, mix = layer.mhc_attn(R)
-        x = layer.input_layernorm(branch)
-        if st[0] == "gdn":
-            o = self._gdn(layer.linear_attn, x, T, *st[1:])
-        else:
-            o = self._attn(layer.self_attn, x, T, st[1], cos, sin)
-        R = MHCRouter.merge(R, o, post, mix)
-        branch, post, mix = layer.mhc_ffn(R)
-        R = MHCRouter.merge(R, layer.mlp(layer.post_attention_layernorm(branch)), post, mix)
-        return R.mean(-2) if phys == int(mh["end"]) - 1 else R.flatten(-2)
-
     def _step(self, T):
+        self._kvp = None
         h = self.h_in[:, :T]
         posT = self.pos + torch.arange(T, device=self.dev)
         posR = posT + self.rope_delta                                       # an image prompt shifts rope positions
         cos, sin = self.model.model.rotary_emb(h, posR.view(1, 1, T).expand(3, 1, T))
         caps = {}
+        pend = None                     # the last MLP output, added in the next norm's kernel (tp.add_norm)
+        add_norm = self._k.add_norm
         for i, (layer, st) in enumerate(zip(self.layers, self.state)):
             self._li = i
-            mh = getattr(layer, "_mhc_settings", None)
-            if mh is not None:                      # SenseNova mHC layer: the reference forward over the residual streams
-                h = self._mhc_layer(layer, st, h, T, mh, cos, sin)
-                if i in self.caps:
-                    caps[i] = h[0]
-                continue
             pre = getattr(layer, "qv_pre", None)
             if pre is not None:
+                if pend is not None:
+                    h, pend = h + pend, None
                 h = pre(h)
+            if pend is not None:
+                h, x = add_norm(h, pend, layer.input_layernorm)
+                pend = None
+            else:
+                x = layer.input_layernorm(h)
             self._r("h_in", h[0])
-            x = layer.input_layernorm(h)
             self._r("in_norm", x[0])
             if st[0] == "gdn":
                 o = self._gdn(layer.linear_attn, x, T, *st[1:])
             else:
                 o = self._attn(layer.self_attn, x, T, st[1], cos, sin)
             self._r("mixer_out", o[0])
-            h = h + o
+            h, pn = add_norm(h, o, layer.post_attention_layernorm)
             self._r("h_mid", h[0])
-            pn = layer.post_attention_layernorm(h)
             self._r("post_norm", pn[0])
             mo = layer.mlp(pn)
             self._r("mlp_out", mo[0])
-            h = h + mo
             post = getattr(layer, "qv_post", None)
+            if post is None and i not in self.caps:
+                pend = mo
+                continue
+            h = h + mo
             if post is not None:
                 h = post(h)
             if i in self.caps:
                 caps[i] = h[0]
-        hn = self.model.model.norm(h) if self.pp_last else None
+        if pend is not None and self.pp_last:
+            h, hn = add_norm(h, pend, self.model.model.norm)
+        else:
+            if pend is not None:
+                h = h + pend
+            hn = self.model.model.norm(h) if self.pp_last else None
         if len(self.layers) in self.caps:                    # drafter source "final_postnorm"
             caps[len(self.layers)] = hn[0]
         if self.caps:
@@ -356,7 +349,8 @@ class StaticDecoder:
     def cold_store(self):
         if getattr(self, "cold", None) is None:
             from qv_band.run.tp_coldkv import ColdStore
-            self.cold = ColdStore(self.A, self.dev, seg=self.cold_block)
+            kv = self.state[self.A[0]][1]
+            self.cold = ColdStore(self.A, self.dev, QKV_BLOCK, kv.pool.PB, seg=self.cold_block, dtype=kv.kt.dtype)
         return self.cold
 
     def _cold(self, li, q, o, lse, scale):
@@ -382,19 +376,20 @@ class StaticDecoder:
         for li in self.A:
             kv = self.state[li][1]
             assert s <= int(kv.lc[0]), "spill beyond the closed qvb8 blocks"
-            k, v = kv.drop_front(s // B)
-            cs.append(li, k[0], v[0])
+            cs.append_wires(li, *kv.drop_front(s // B))
         self.base += s
         self.base_t.fill_(self.base)
 
     def truncate(self, p):
         """Keep positions [0, p) only (prefix-cache restore)."""
-        if p < self.base:            # the cold part holds [0, base): keep [0, p), the hot window starts empty at p
-            self.cold_store().truncate(p)
-            self.base = p
-            self.base_t.fill_(p)
+        if p < self.base:            # the cold part holds [0, base): its whole blocks of [0, p) stay, the rest of p
+            rest = self.cold_store().truncate(p)          # (less than a block) goes into the empty hot window
+            self.base = p // QKV_BLOCK * QKV_BLOCK
+            self.base_t.fill_(self.base)
             for li in self.A:
                 self.state[li][1].clear(0)
+                if li in rest:
+                    self.hot_load(li, *rest[li])
         else:
             for li in self.A:
                 self.state[li][1].truncate(0, p - self.base)
@@ -408,10 +403,102 @@ class StaticDecoder:
         """The hot window of layer li := k, v [1, nkv, n, hd]; blocks wholly below `keep` are unchanged (not re-rounded)."""
         self.state[li][1].load(0, k, v, keep)
 
+    # -- a saved prefix as one tree (the shared prefix pool: decode/shared_prefix) ---------------------------------------
+    def export_prefix(self, p, ck, memo=None) -> dict:
+        """The state after positions [0, p) (any p up to the current length) with checkpoint ck of the DeltaNet layers
+        at p: per attention layer its whole blocks as [K, V] wires -- the host part as its segments (sealed: the
+        shared pool keeps them once across saves) and the hot window's blocks -- the rest of p as fp16, the conv /
+        recurrent states and the drafter's state. The certified bytes as they are."""
+        from qv_band.kv.pages import decode_wire, wire_blocks
+        B, nb = QKV_BLOCK, p // QKV_BLOCK
+        r, cb = p - nb * B, self.base // B
+        kv = []
+        for li in self.A:
+            dt = self.state[li][1].kt.dtype
+            if nb + (1 if r else 0) <= cb:                # all of [0, p) in host RAM
+                cold = self.cold_store().export(li, nb)
+                if r:
+                    wk, wv = self.cold_store().wires(li, nb + 1)
+                    tk, tv = (decode_wire(wire_blocks(w, nb, nb + 1), B, dt, self.dev)[:, :r] for w in (wk, wv))
+                else:
+                    H, D = self.state[li][1].kt.shape[1], self.state[li][1].kt.shape[3]
+                    tk = tv = torch.empty(H, 0, D, dtype=dt, device=self.dev)
+                kv.append({"cold": cold, "hot": [], "tk": tk, "tv": tv})
+                continue
+            k, v = self.hot_read(li, p - self.base)
+            r0 = nb * B - self.base
+            kv.append({"cold": self.cold_store().export(li, cb) if cb else [], "hot": self._hot_chunks(li, cb, nb, memo),
+                       "tk": k[0, :, r0:].contiguous(), "tv": v[0, :, r0:].contiguous()})
+        return {"n": p, "kv": kv, "conv": dict(ck["conv"]), "rec": dict(ck["rec"]), "draft": ck.get("draft")}
+
+    HOT_CHUNK = 32                                       # blocks (8192 tokens: the checkpoint grid)
+
+    def _hot_chunks(self, li, cb, nb, memo):
+        """The hot window's closed blocks [cb, nb) (absolute block numbers) as [K, V] wires in chunks aligned to
+        HOT_CHUNK blocks. With memo (one dict for the saves of one moment, while the window does not change) a whole
+        chunk is the same sealed object in each of them, so the shared pool copies it once."""
+        from qv_band.decode.shared_prefix import Sealed
+        hot, C, out = self.state[li][1], self.HOT_CHUNK, []
+        a = cb
+        while a < nb:
+            b = min(nb, (a // C + 1) * C)
+            whole = b - a == C or (a % C == 0 and b % C == 0)
+            key = (li, a, b)
+            if whole and memo is not None and key in memo:
+                out.append(memo[key])
+                a = b
+                continue
+            w = hot.export_closed(0, a - cb, b - cb)
+            if whole and memo is not None:
+                w = memo[key] = [{n: Sealed(t) if torch.is_tensor(t) else t for n, t in x.items()} for x in w]
+            out.append(w)
+            a = b
+        return out
+
+    def import_prefix(self, tree, pc) -> None:
+        """A tree of export_prefix into this decoder (KV: the newest half window on the card, the rest in host RAM, the
+        bytes as they are) and the prefix cache pc (its ids are set by the caller; one checkpoint at n)."""
+        from qv_band.kv.pages import wire_blocks, wire_cat, wire_to
+        B, p = QKV_BLOCK, int(tree["n"])
+        nb = p // B
+        hot_nb = min(nb, (self.W // 2) // B)
+        cold_nb = nb - hot_nb
+        if cold_nb and not self.offload:
+            raise ValueError(f"a saved prefix of {p} tokens needs host KV (--kv-window) on a window of {self.W}")
+        self.reset()
+        for li, e in zip(self.A, tree["kv"]):
+            parts = list(e["cold"]) + list(e["hot"] or [])
+            wk, wv = (wire_cat([w[j] for w in parts]) for j in (0, 1))
+            tk, tv = e["tk"], e["tv"]
+            if cold_nb:
+                self.cold_store().append_wires(li, wire_blocks(wk, 0, cold_nb), wire_blocks(wv, 0, cold_nb))
+            hw = [wire_to(wire_blocks(w, cold_nb, nb), self.dev) for w in (wk, wv)]
+            hot = self.state[li][1]
+            hot.import_closed(0, hw)
+            if tk.shape[1]:
+                hot.append(0, tk.to(self.dev), tv.to(self.dev))
+        self.base = cold_nb * B
+        self.base_t.fill_(self.base)
+
+        def host(t):
+            h = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+            h.copy_(t)
+            return h
+        def own(o):                                       # the pool's views are released after this: copies
+            if torch.is_tensor(o):
+                return o.clone()
+            if isinstance(o, dict):
+                return {k: own(v) for k, v in o.items()}
+            if isinstance(o, (list, tuple)):
+                return type(o)(own(v) for v in o)
+            return o
+        pc.ckpt = {p: {"conv": {int(i): host(t) for i, t in tree["conv"].items()},
+                       "rec": {int(i): host(t) for i, t in tree["rec"].items()}, "draft": own(tree.get("draft"))}}
+
     def _layer(self, i, h, T, cos, sin, mask, posT):
         from qv_band.run.tp_common import layer_step
         return layer_step(self.layers[i], self.state[i], h, lambda m, x, st: self._gdn(m, x, T, *st[1:]),
-                          lambda m, x, st: self._attn(m, x, T, st[1], cos, sin))
+                          lambda m, x, st: self._attn(m, x, T, st[1], cos, sin), self._k.add_norm)
 
     def _cap(self, i, h, T):
         if i in self.caps:
@@ -450,6 +537,7 @@ class StaticDecoder:
             posR = posT + self.rope_delta
             cos, sin = self.model.model.rotary_emb(h, posR.view(1, 1, T).expand(3, 1, T))
             self.hb[:, :T].copy_(h)
+            self._kvp = None                                                # (each segment is its own graph)
             q, gate = self._qkv(layer.self_attn, layer.input_layernorm(h), T, st[1], cos, sin)
             self.qb[:, :, :T].copy_(q)
             self.gb[:, :T].copy_(gate)
@@ -474,13 +562,17 @@ class StaticDecoder:
         if self.rec is not None:
             self.rec[(self._li, name)] = t.detach().clone()
 
-    def _commit(self):
+    def _commit(self, seeded: bool = False):
         c = self.keep                                                       # tokens kept (1..t_max)
         for st in self.state:
             if st[0] == "gdn":
                 conv, rec, hn, hist = st[1:]
-                n = conv.shape[-1]
-                Sc = hist.index_select(0, c - 1)
+                packed = isinstance(rec, tuple)
+                if not seeded:                                              # the verify's first c tokens, again
+                    G = self.gin[id(hist)]                                  # (a dense state: written in place, no copy)
+                    self._k.gdn_fused(G["q"], G["k"], G["v"], G["g"], G["b"], self._rec_dense(rec).contiguous(),
+                                      hist if packed else rec, self.state_tau, nsteps=c)
+                Sc = hist
                 if isinstance(rec, tuple):                                  # encode: min + j * step, j < 2^16
                     ids, mn, step, eidx, evals = rec
                     lo = Sc.amin(2, keepdim=True)
@@ -497,19 +589,20 @@ class StaticDecoder:
                     mn.copy_(lo)
                     step.copy_(st_)
                     ids.copy_((torch.round((Sc - lo) / st_).clamp(0, 65535) - 32768.0).to(torch.int16))
-                else:
+                elif seeded:
                     rec.copy_(Sc)
-                idx = (c + torch.arange(n, device=self.dev)).view(1, 1, n).expand(1, hn.shape[1], n)
-                conv.copy_(torch.gather(hn, 2, idx))
+                self._k.conv_keep(hn[0], conv[0], c)
         self.pos.add_(c)
-        for li in self.A:                                                   # qvb8 KV: c keys kept, a full tail sealed
-            self.state[li][1].set_len(self.pos - self.base_t)
+        plan = None                                                         # qvb8 KV: c keys kept, a full tail sealed
+        for li in self.A:                                                   # (same counts in every layer: one plan)
+            kv = self.state[li][1]
+            plan = plan or kv.plan_len(self.pos - self.base_t)
+            kv.set_len(plan=plan)
 
     # ---------------------------------------------------------------- capture / run
     @torch.no_grad()
     def capture(self, sizes=(1,), warm=2):
         from qv_band.run.tp_common import capture_steps
-
         def segments(s, pool):                       # the offload segments, on the same stream and pool
             for T in sorted(set(sizes)):
                 with qdev.stream(s):
@@ -568,6 +661,13 @@ class StaticDecoder:
             g.replay()
         else:
             self._step(T)
+
+    @torch.no_grad()
+    def commit_seeded(self):
+        """After a prefill wrote each GDN layer's state into hist[0] (and the conv window into hn): take it as the
+        committed state (eager, one token)."""
+        self.keep.fill_(1)
+        self._commit(seeded=True)
 
     @torch.no_grad()
     def commit(self, c: int):
@@ -685,11 +785,12 @@ def raw_last_tap(model, caps) -> None:
 
 
 @torch.no_grad()
-def prefill_hf(dec, ids, drafter=None, chunk=int(os.environ.get("QV_TP_PREFILL_CHUNK", "512"))):
+def prefill_hf(dec, ids, drafter=None, chunk=None):
     """The prompt through the (TP-split) HF forward in chunks -- the chunked gated-delta rule, big matmuls -- then
     its KV, conv windows and DeltaNet states copied into the graph buffers (packed if QV_STATE_TAU). With dec.prefix
     (a PrefixCache) only the tokens after the best saved prefix are prefilled.
     Returns the first generated token (greedy; the same on every card)."""
+    chunk = chunk or dec.prefill_chunk                # --prefill-chunk (TPOptions), the same on every rank
     from transformers import DynamicCache
     model, caps, pc = dec.model, dec.caps, getattr(dec, "prefix", None)
     raw_last_tap(model, caps)
@@ -745,7 +846,7 @@ def prefill_hf(dec, ids, drafter=None, chunk=int(os.environ.get("QV_TP_PREFILL_C
             dec.hot_load(li, L.keys[:, :, :n], L.values[:, :, :n], keep=start)
     del cache
     dec.pos.fill_(n - 1)
-    dec.commit(1)                                        # state "after token 1 of hist" = the prompt's; pos = n
+    dec.commit_seeded()                                  # the prompt's state, seeded above; pos = n
     dec.prefill_start = start
     if pc is not None:
         pc.ids = list(ids)
@@ -754,11 +855,12 @@ def prefill_hf(dec, ids, drafter=None, chunk=int(os.environ.get("QV_TP_PREFILL_C
 
 @torch.no_grad()
 @torch.no_grad()
-def prefill_vis(dec, ids, emb, pos, delta, drafter=None, chunk=int(os.environ.get("QV_TP_PREFILL_CHUNK", "512"))):
+def prefill_vis(dec, ids, emb, pos, delta, drafter=None, chunk=None):
     """An IMAGE prompt: `emb` [n, H] (the embeddings with every picture's vision features in place, on this card), `pos`
     [3, n] its M-RoPE positions, `delta` the rope shift of everything after it. Through the TP HF forward in chunks,
     then the KV / conv windows / DeltaNet states into the graph buffers as prefill_hf. No prefix cache: the image pad
     ids are the same for every picture, so an id-keyed prefix would match a different image."""
+    chunk = chunk or dec.prefill_chunk                # --prefill-chunk (TPOptions), the same on every rank
     from transformers import DynamicCache
     model, caps, pc = dec.model, dec.caps, getattr(dec, "prefix", None)
     raw_last_tap(model, caps)
@@ -795,16 +897,17 @@ def prefill_vis(dec, ids, emb, pos, delta, drafter=None, chunk=int(os.environ.ge
             dec.hot_load(li, L.keys[:, :, :n], L.values[:, :, :n])
     del cache
     dec.pos.fill_(n - 1)
-    dec.commit(1)
+    dec.commit_seeded()                                  # the prompt's state, seeded above
     dec.rope_delta.fill_(int(delta))
     dec.prefill_start = 0
     return tok
 
 
-def prefill_off(dec, ids, drafter=None, chunk=int(os.environ.get("QV_TP_PREFILL_CHUNK", "512"))):
+def prefill_off(dec, ids, drafter=None, chunk=None):
     """Long-context prefill with KV offload: DeltaNet layers through the HF chunked kernel (state in a DynamicCache),
     attention layers through our own hot (VRAM) + cold (host RAM, streamed) attention, merged exactly by LSE. The KV
     goes straight into the decoder's hot window; older positions spill to host RAM. Prefix cache as prefill_hf."""
+    chunk = chunk or dec.prefill_chunk                # --prefill-chunk (TPOptions), the same on every rank
     from transformers import DynamicCache
     model, caps, pc = dec.model, dec.caps, getattr(dec, "prefix", None)
     raw_last_tap(model, caps)
@@ -887,7 +990,7 @@ def prefill_off(dec, ids, drafter=None, chunk=int(os.environ.get("QV_TP_PREFILL_
             hist[0].copy_(L.recurrent_states[0][0].float())
     del cache
     dec.pos.fill_(n - 1)
-    dec.commit(1)
+    dec.commit_seeded()                                  # the prompt's state, seeded above
     dec.prefill_start = start
     if pc is not None:
         pc.ids = list(ids)
@@ -943,7 +1046,7 @@ def generate(dec, ids, new, drafter=None, tp=None, eos=(), on_tokens=None, prefi
         tok = prefill_vis(dec, ids, *vis, drafter=drafter)
     elif prefill == "hf" and getattr(dec, "offload", False):
         from qv_band.run.tp_longctx import adapter_for, prefill_layer_major
-        if os.environ.get("QV_TP_LAYER_MAJOR", "1") == "1" and adapter_for(dec.model, dec.dev) is not None:
+        if adapter_for(dec.model, dec.dev) is not None:
             tok = prefill_layer_major(dec, ids, drafter)
         else:
             tok = prefill_off(dec, ids, drafter)
@@ -1001,6 +1104,8 @@ def generate(dec, ids, new, drafter=None, tp=None, eos=(), on_tokens=None, prefi
         qdev.synchronize(dec.dev)
         t1 = time.time()
         t_draft += t1 - t0
+        from qv_band.kv.pages import check_room_tp
+        check_room_tp(dec.dev, tp)                                          # KV pages for this step's seals (every card)
         tgt = dec.run([out[-1]] + drafts)
         if sampled:
             n_acc, nxt = verify_row(drafts, dl if drafts else None, dec.logits(len(drafts) + 1), temperature, top_k,

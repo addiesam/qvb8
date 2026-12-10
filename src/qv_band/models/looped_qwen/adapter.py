@@ -11,7 +11,7 @@ The forward (T passes, p = 0 .. T-1):
   coda      layers core_end .. N-1; the first coda_lora_layers of them with a rank-16 LoRA (only when T > 1)
 T = 1 is the plain model.
 
-How it runs on the engine (the SenseNova-Loop way): the skeleton is the plain Qwen3.5 text model with the 27B's qvb8
+How it runs on the engine: the skeleton is the plain Qwen3.5 text model with the 27B's qvb8
 weights; install() unrolls the execution plan into the module list (0..core_end-1, (core_start..core_end-1) x (T-1),
 core_end..N-1). A repeated visit shares every weight and has its own cache slot (layer_idx = the slot), so the qvb8 KV
 cache, the Gated-DeltaNet state, the scheduler, prefix reuse and speculative rollback see an ordinary deeper Qwen3.5.
@@ -239,6 +239,10 @@ class LoopedQwenAdapter(ModelAdapter):
 
     def matches(self, config) -> bool:
         return bool(getattr(config, "looped_qwen", None))
+
+    def vision_classes(self, config):                   # the Qwen3.5 tower (a looped pack is a Qwen3.5 text model + loop)
+        from transformers.models.qwen3_5 import modeling_qwen3_5 as M
+        return M.Qwen3_5VisionModel, M.Qwen3_5Model
 
     def layer_ops(self, model):
         from qv_band.models.qwen.ops import module_ops

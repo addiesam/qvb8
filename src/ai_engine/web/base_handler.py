@@ -7,7 +7,7 @@ Content-Length-based body-size guard, same OPTIONS/HEAD handling -- with
 only the log line's tag and the request-size limit differing. That was
 genuine duplicated logic (byte-identical apart from those two knobs), not
 three servers that merely look alike, so it lives once here -- in `engine`,
-not in ai_engine, because media_apps' image_gen_server.py needs the same
+not in ai_engine, because another web server needs the same
 base and must not depend on a sibling app package for it. Both apps already
 depend on engine, so this adds no new dependency edge.
 
@@ -15,18 +15,17 @@ Subclasses set class attributes to opt into or out of behaviour; every
 default matches what ai_engine' three servers already did, so adopting this
 base is zero-behavior-change for them:
 
-    LOG_TAG          the bracketed prefix in QV_SERVE_LOG output
-    MAX_BODY         the request-size limit in bytes: no limit, unless the
-                     launcher sets QV_MAX_BODY_MB (the same for every server)
+    LOG_TAG          the bracketed prefix of its log lines
+    MAX_BODY         the request-size limit in bytes: none
     ENABLE_CORS      default True. A server with its own bundled same-origin
-                     UI and no browser cross-origin caller (image_gen_server)
+                     UI and no browser cross-origin caller (a page server)
                      can set this False to skip the CORS headers and
                      OPTIONS handling entirely -- do_OPTIONS then falls back
                      to BaseHTTPRequestHandler's stock 501.
     FORCE_CLOSE      default True (HTTP/1.1 + Connection: close per request
                      -- see the docstring on protocol_version below for why).
                      A server whose requests are single long-running calls
-                     with no streaming/SSE risk (image_gen_server) can set
+                     with no streaming/SSE risk (a page server) can set
                      this False to allow keep-alive.
 
 A server with request-shape needs the shared `_body()`/`_send()` helpers
@@ -48,8 +47,7 @@ from urllib.parse import urlsplit
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
 
 
-# The one request-size limit of every server: none, unless the launcher sets QV_MAX_BODY_MB.
-MAX_BODY_BYTES = (int(os.environ.get("QV_MAX_BODY_MB", "0")) << 20) or sys.maxsize
+MAX_BODY_BYTES = sys.maxsize          # no server limits the size of a request
 
 
 def _cors_allowlist() -> tuple[bool, set[str]]:
@@ -105,17 +103,6 @@ class QVHTTPServer(ThreadingHTTPServer):
 
 
 class QVHTTPHandler(BaseHTTPRequestHandler):
-    # HTTP/1.1 (for chunked SSE support in llm_server.py) but every response
-    # forces Connection: close BY DEFAULT (see FORCE_CLOSE). Generation can
-    # take tens of seconds to minutes; if any response along the way is
-    # malformed (SSE never sends Content-Length, any path that raises after
-    # headers went out, etc.) a kept-alive connection is left desynced and
-    # the client's NEXT request on that same socket hangs forever waiting on
-    # a stream the server already considers done. A fresh TCP connection per
-    # request costs nothing at this request rate and removes the whole bug
-    # class -- the default a server should only override with a specific
-    # reason (image_gen_server.py's single long-running call has none of
-    # this streaming risk).
     protocol_version = "HTTP/1.1"
 
     LOG_TAG = "engine"
@@ -125,7 +112,7 @@ class QVHTTPHandler(BaseHTTPRequestHandler):
     # Socket timeout for reads/writes: a client that connects and then stalls (or trickles a
     # body) would otherwise pin a server thread forever. Waiting on a generation does not
     # count: the handler is not blocked on the socket while the model runs.
-    timeout = int(os.environ.get("QV_SOCKET_TIMEOUT", "120"))
+    timeout = 120
     MAX_BODY: int = MAX_BODY_BYTES
     ENABLE_CORS = True
 
@@ -152,9 +139,8 @@ class QVHTTPHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.close_connection = True
 
-    def log_message(self, fmt, *a):      # quieter than the default access log
-        if os.environ.get("QV_SERVE_LOG"):
-            print(f"[{self.LOG_TAG}] {self.address_string()} {fmt % a}", flush=True)
+    def log_message(self, fmt, *a):      # no access log
+        pass
 
     # -- request screening --------------------------------------------
     def _origin_ok(self) -> bool:
@@ -229,10 +215,6 @@ class QVHTTPHandler(BaseHTTPRequestHandler):
             raise ValueError("invalid Content-Length header")
         if not n:
             return {}
-        # Reject an oversized request from Content-Length ALONE, before
-        # reading a single byte of the body (only with QV_MAX_BODY_MB).
-        if n > self.MAX_BODY:
-            raise ValueError(f"request body is {n} bytes, over the {self.MAX_BODY}-byte limit")
         try:
             body = json.loads(self.rfile.read(n) or b"{}")
         except MemoryError:                  # this request fails; the server goes on

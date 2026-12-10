@@ -1,4 +1,4 @@
-"""The RMSNorm, gated RMSNorm and SwiGLU of the Qwen3.5 / 3.6 / 3.8 decoder (dense and MoE; SenseNova uses them too).
+"""The RMSNorm, gated RMSNorm and SwiGLU of the Qwen3.5 / 3.6 / 3.8 decoder (dense and MoE).
 
 Why they are kernels: profiled on the 27B, a 4096-token prefill chunk spends about a third of its time in eager
 elementwise ops (fp32 upcasts, pow/mean/mul/type_as, silu*mul, casts) that are memory-bound and launch-bound. A kernel
@@ -98,7 +98,7 @@ def _op(name, m):
 def module_ops(model) -> list:
     ops, kept = [], Counter()
     for name, m in model.named_modules():
-        if type(m).__module__.startswith(("transformers.models.qwen3_5.", "transformers.models.qwen3_5_moe.")) \
+        if type(m).__module__.startswith("transformers.models.qwen3_5.") \
                 and kind_of(type(m))[0] is not None:
             got = _op(name, m)
             if isinstance(got, str):

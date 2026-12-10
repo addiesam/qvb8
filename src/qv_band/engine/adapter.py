@@ -115,7 +115,7 @@ class ModelAdapter:
         return []
 
     def generate_fn(self):
-        """The decode loop for one request, or None = spec_decode.speculative_generate."""
+        """The decode loop for one request, or None = the engine's own."""
         return None
 
     def build_target(self, model_dir: str, *, device: str = "cuda", dtype: str | None = None, kv_cache: str = "bf16",
@@ -123,6 +123,10 @@ class ModelAdapter:
         """(BatchTarget, tokenizer) for a model that runs its own forward -- the loader then builds NO HF skeleton
         and the server batches it with engine/target_engine. None (default) = the HF-skeleton path."""
         return None
+
+    def vision_classes(self, config):
+        """(vision tower class, the class that owns its rope index) of a model that takes pictures."""
+        raise RuntimeError(f"{self.name}: this model takes no pictures (its adapter has no vision_classes)")
 
     def tp_plan(self):
         """The model's parallel/plan.TPPlan class (how its tensors are cut), or None = no tensor parallel through
@@ -164,7 +168,6 @@ def slots_of_layers(model, layers) -> list:
 # -- registry ------------------------------------------------------------------------------------------
 _REGISTRY: list[ModelAdapter] = []
 _ENTRY_POINTS_LOADED = False
-_IN_TREE = ("ripple", "qwen", "nemotron")              # imported lazily so the engine never imports models at load time
 
 
 def register(adapter: ModelAdapter) -> ModelAdapter:
@@ -187,11 +190,12 @@ def _discover() -> None:
     import importlib
     import os as _os
     # One model type = one folder: every qv_band/models/<name>/adapter.py present is loaded (a deployment that
-    # leaves a folder out simply does not have that model). _IN_TREE keeps the historical order first.
+    # leaves a folder out simply does not have that model). Order does not matter: two adapters that both match one
+    # config stop find_adapter.
     _root = _os.path.join(_os.path.dirname(_os.path.dirname(__file__)), "models")
     _found = sorted(d for d in (_os.listdir(_root) if _os.path.isdir(_root) else ())
                     if _os.path.isfile(_os.path.join(_root, d, "adapter.py")))
-    for name in list(_IN_TREE) + [d for d in _found if d not in _IN_TREE]:
+    for name in _found:
         try:
             importlib.import_module(f"qv_band.models.{name}.adapter")
         except ModuleNotFoundError:        # a release without that model part

@@ -41,8 +41,8 @@ class QVBandLinearV8(nn.Module):
     # Opt-in, per module: a bf16 caller with M > 8 decodes the band straight
     # to bf16 and runs ONE bf16 GEMM (bias fused in the cuBLASLt epilogue,
     # bf16 out). Set by loaders of models whose native precision is bf16
-    # (diffusion transformers). Off by default so every other caller (LLM
-    # prefill, Sonic) keeps the certified fp16 path unchanged.
+    # (large linears). Off by default so every other caller (LLM
+    # prefill) keeps the certified fp16 path unchanged.
     # True only when the pack certifies |orig - bf16(band)| <= tau (header
     # restore code 3, `--restore bf16`). The bf16 GEMM runs ONLY then: on an
     # fp16-only pack it would put a few hundred weights at up to ~1.04 tau,
@@ -318,7 +318,7 @@ def footprint_report(module) -> dict:
     escape is not a compressed model at all; it is a dense model in a format
     three times more expensive than dense.
 
-    Measured on Z-Image-Turbo (6.15B params), identical code, one flag apart:
+    Measured on a 6.15B-parameter model, identical code, one flag apart:
 
         tau=1e-3   ids  8.02 GB   escapes  0.03 GB (     5M)   1.31 B/param
         tau=1e-4   ids  8.46 GB   escapes 36.82 GB (6137M)   7.36 B/param

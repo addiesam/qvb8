@@ -3,7 +3,7 @@
 linear.py gives this kernel QVB8_WMMA_MIN_M (5) <= M <= 16 on cards older than sm_80 to qvb8_wmma_sm70.cu;
 M = 1 and every other case keep the existing kernels. The weight is the certified fp16 restore
 fp16(min_s + id * tau_s), the one the M>8 decode path and the sm_80 mma path multiply. On by default for every QVB8
-user (LLM PP / TP, DiT, text encoders): measured on the V100, a DFlash verify (M=8) of a 17408x5120 MLP linear
+user (PP / TP, vision towers): measured on the V100, a DFlash verify (M=8) of a 17408x5120 MLP linear
 0.536 ms -> 0.311 ms, attention 0.242 -> 0.155 ms; M=1 keeps the GEMV (faster there). QVB8_WMMA=0 turns it off.
 """
 from __future__ import annotations

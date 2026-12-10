@@ -1,0 +1,392 @@
+/*
+ * qvb8_sycl -- QVB8 per-row virtual-band linear, Y = X @ W^T, for Intel GPUs (torch XPU device).
+ * The SYCL counterpart of backends/cuda_qvb8/qvb8_cuda.cu: same pack and arithmetic, same signatures
+ * for forward / decode / decode_bf16. Reached through the registry (qv_band/backends/xpu), not from module.py.
+ *
+ *   W[q, c] = min_s[q] + id[q, c] * tau_s[q]      id: nbits[q] bits, LSB first, at bit bit_off[q] + c * nbits[q]
+ *   escapes: (flat position q*P + c, exact value), sorted by position -- they replace the band value
+ *
+ *   M <= GEMV_MAX_ROWS   GEMV passes of at most GEMV_MULTI_MAX rows: the weight is decoded in a register (fp32,
+ *            fma(id, tau, min)) and never stored; X is read as it is (fp16, bf16 or fp32), accumulation and result
+ *            are fp32.
+ *   M >  GEMV_MAX_ROWS   one block of output rows at a time: decode it to fp16 (the certified restore, escapes
+ *            exact), torch.matmul with fp32 accumulation, reuse the buffer for the next block. The decoded weight
+ *            is temporary and at most chunk_elems weights (6 bytes each: fp16 + its fp32 copy).
+ *            Measured on an Arrow Lake iGPU, 3584 x 1024: M=32 GEMV 1.65 ms vs 2.14; M=64 3.17 vs 2.23;
+ *            M=512 28.0 vs 4.19.
+ *
+ * What an Intel iGPU needs from a kernel (each measured on an Arc iGPU, Core Ultra 5 125H):
+ *   - ALIGNED 32-bit reads only. A 32-bit read at an arbitrary byte address made a GEMV 4x slower; byte reads are
+ *     nearly as bad. The ids are read as aligned words and shifted into place.
+ *   - no per-lane pointers. One thread runs a 32-lane sub-group; a 32-bit value takes 4 of its 128 registers and a
+ *     pointer 8, and past that the compiler spills to private memory (a memory read per use). A lane keeps 32-bit
+ *     word indices; the pointers are kernel arguments, the same for all lanes.
+ *   - no shared local memory tables (they limit how many work-groups are resident).
+ * Layout: one sub-group per output row; a lane takes columns lane, lane+32, lane+64, ... Consecutive ones are
+ * 32 fields = nbits WORDS apart, so the shift that brings a field down is the same for the whole row.
+ *
+ * Built on first use by qv_band/backends/xpu (jit_ext.load_sycl_ext): Intel oneAPI icx (+ MSVC on Windows).
+ */
+#include <cstdint>
+#include <sycl/sycl.hpp>
+#include <torch/extension.h>
+#include <c10/xpu/XPUStream.h>
+
+using sycl::half;
+
+#define SG 32                   /* sub-group size: lanes per output row */
+#define ROWS_PER_GROUP 8        /* output rows (sub-groups) per work-group */
+#define GEMV_MULTI_MAX 8        /* rows of X per pass over the ids */
+#define GEMV_MAX_ROWS 40        /* most rows the GEMV passes take; more rows are decode + matmul */
+#define GEMM_CHUNK_ELEMS (4 << 20)    /* decoded weights per block: 4M was fastest on the 225U (8192x4096, M=512: 36.6 ms,
+                                         * 50 MB temporary, vs 37.8 ms / 232 MB at 64M and 38.1 ms / 160 MB decoding whole) */
+
+struct bf16 { uint16_t bits; };                 /* torch.bfloat16: the upper half of an fp32 */
+
+static inline float to_f32(float v) { return v; }
+static inline float to_f32(half v) { return static_cast<float>(v); }
+static inline float to_f32(bf16 v) { return sycl::bit_cast<float>((uint32_t)v.bits << 16); }
+
+static inline void store(float* p, float v) { *p = v; }
+static inline void store(half* p, float v) { *p = static_cast<half>(v); }
+static inline void store(bf16* p, float v) {    /* round to nearest even, as torch's fp32 -> bf16 */
+    uint32_t u = sycl::bit_cast<uint32_t>(v);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    p->bits = (uint16_t)(u >> 16);
+}
+
+/* Field of `mask` width at word idx, shift sh, of the aligned word stream; `last` is the buffer's last word
+ * (the second word of a field at the very end is not read past it; its bits are not part of the field). */
+static inline uint32_t field(const uint32_t* idw, uint32_t idx, uint32_t sh, uint32_t mask, uint32_t last) {
+    uint32_t hi = idw[sycl::min(idx + 1u, last)];
+    return ((idw[idx] >> sh) | ((hi << 1) << (31u - sh))) & mask;      /* two shifts: sh may be 0 */
+}
+
+/* Absolute bit of column c of row q (bit_off is int64, read as two words). */
+static inline uint64_t row_bit(const uint32_t* bit_off, int q) {
+    return ((uint64_t)bit_off[2 * (size_t)q + 1] << 32) | bit_off[2 * (size_t)q];
+}
+
+/* ---------------------------------------------------------------------------------------------------------
+ * GEMV, MB rows of X in one pass. MB and the type of X are template parameters: the row loops unroll and the
+ * accumulators are registers, so every row shares the one decode of each weight.
+ * ------------------------------------------------------------------------------------------------------- */
+template <int MB, typename XT, typename YT>
+static inline void gemv_kernel(sycl::nd_item<1> it, const XT* X, const uint32_t* idw, uint32_t last,
+                               const float* min_s, const uint8_t* nbits, const uint32_t* bit_off,
+                               const float* tau_s, YT* Y, int P, int Q) {
+    int tid = (int)it.get_local_id(0);
+    uint32_t lane = (uint32_t)(tid % SG);
+    int q = (int)it.get_group(0) * ROWS_PER_GROUP + tid / SG;
+    if (q >= Q) return;
+    sycl::sub_group sg = it.get_sub_group();
+
+    const uint32_t nb = nbits[q];
+    const uint64_t b = row_bit(bit_off, q) + (uint64_t)(lane * nb);
+    uint32_t idx = (uint32_t)(b >> 5);
+    const uint32_t sh = (uint32_t)b & 31u;
+    const uint32_t mask = (1u << nb) - 1u;
+    const float m = min_s[q], ts = tau_s[q];
+
+    float acc[MB];
+    for (int r = 0; r < MB; ++r) acc[r] = 0.f;
+    for (uint32_t c = lane; c < (uint32_t)P; c += SG, idx += nb) {
+        float w = sycl::fma((float)field(idw, idx, sh, mask, last), ts, m);
+        for (int r = 0; r < MB; ++r)
+            acc[r] += to_f32(X[(size_t)r * P + c]) * w;
+    }
+    for (int r = 0; r < MB; ++r)
+        for (int o = SG / 2; o > 0; o >>= 1)
+            acc[r] += sycl::shift_group_left(sg, acc[r], o);
+    if (lane == 0)
+        for (int r = 0; r < MB; ++r) store(Y + (size_t)r * Q + q, acc[r]);
+}
+
+/* Escapes: the pass above used the band value for them. The thread at the first escape of an output q adds
+ * (exact - band) * x for all of q's escapes, in order, and writes once: no atomics, reproducible
+ * (qvb8_fix_escapes in the .cu). */
+template <typename XT>
+static inline void escapes_kernel(int64_t i, const XT* X, const uint32_t* idw, uint32_t last, const float* min_s,
+                                  const uint8_t* nbits, const uint32_t* bit_off, const float* tau_s,
+                                  const int64_t* esc_idx, const float* esc_vals, float* Y,
+                                  int P, int Q, int M, int64_t n_esc) {
+    const int64_t q = esc_idx[i] / P;
+    if (i > 0 && esc_idx[i - 1] / P == q) return;
+    const uint32_t nb = nbits[q];
+    const uint64_t b0 = row_bit(bit_off, (int)q);
+    const float m = min_s[q], ts = tau_s[q];
+    for (int r = 0; r < M; ++r) {
+        float a = 0.f;
+        for (int64_t e = i; e < n_esc && esc_idx[e] / P == q; ++e) {
+            int c = (int)(esc_idx[e] - q * P);
+            uint64_t b = b0 + (uint64_t)c * nb;
+            float band = sycl::fma((float)field(idw, (uint32_t)(b >> 5), (uint32_t)b & 31u, (1u << nb) - 1u, last), ts, m);
+            a += to_f32(X[(size_t)r * P + c]) * (esc_vals[e] - band);
+        }
+        Y[(size_t)r * Q + q] += a;
+    }
+}
+
+/* Dense decode of all rows: OutT(fma(id, tau, min)), rounded once (qvb8_decode_all in the .cu). */
+template <typename OutT>
+static inline void decode_kernel(sycl::nd_item<1> it, const uint32_t* idw, uint32_t last, const float* min_s,
+                                 const uint8_t* nbits, const uint32_t* bit_off, const float* tau_s,
+                                 OutT* out, int P, int Q) {
+    int tid = (int)it.get_local_id(0);
+    uint32_t lane = (uint32_t)(tid % SG);
+    int q = (int)it.get_group(0) * ROWS_PER_GROUP + tid / SG;
+    if (q >= Q) return;
+    const uint32_t nb = nbits[q];
+    const uint64_t b = row_bit(bit_off, q) + (uint64_t)(lane * nb);
+    uint32_t idx = (uint32_t)(b >> 5);
+    const uint32_t sh = (uint32_t)b & 31u;
+    const uint32_t mask = (1u << nb) - 1u;
+    const float m = min_s[q], ts = tau_s[q];
+    OutT* row = out + (size_t)q * P;
+    for (uint32_t c = lane; c < (uint32_t)P; c += SG, idx += nb)
+        store(row + c, sycl::fma((float)field(idw, idx, sh, mask, last), ts, m));
+}
+
+template <int MB, typename XT, typename YT> class Qvb8GemvKernel;
+template <typename XT> class Qvb8EscapesKernel;
+template <typename OutT> class Qvb8DecodeKernel;
+class Qvb8PutEscapesKernel;
+class Qvb8RowsKernel;
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Host side
+ * ------------------------------------------------------------------------------------------------------- */
+static sycl::queue& queue_of(const torch::Tensor& t) {
+    return c10::xpu::getCurrentXPUStream(t.get_device()).queue();
+}
+
+/* A kernel is not waited for on torch's in-order queue: whatever reads its output is queued behind it, and a
+ * buffer the caller frees goes back to torch's pool, whose next user is queued behind it too. */
+static inline void done(sycl::queue& q, sycl::event ev) { if (!q.is_in_order()) ev.wait(); }
+
+struct Pack {
+    const uint32_t* idw; uint32_t last; const float* min_s; const uint8_t* nbits; const uint32_t* bit_off;
+    const float* tau_s; int P, Q;
+};
+
+static Pack pack_of(const torch::Tensor& ids, const torch::Tensor& min_s, const torch::Tensor& nbits,
+                    const torch::Tensor& bit_off, int64_t P, const torch::Tensor& tau_s) {
+    TORCH_CHECK(ids.device().is_xpu() && min_s.device().is_xpu(), "qvb8_sycl: the pack must be on an XPU device");
+    TORCH_CHECK(ids.scalar_type() == torch::kUInt8 && nbits.scalar_type() == torch::kUInt8 &&
+                bit_off.scalar_type() == torch::kLong && min_s.scalar_type() == torch::kFloat &&
+                tau_s.scalar_type() == torch::kFloat, "qvb8_sycl: ids/nbits uint8, bit_off int64, min_s/tau_s fp32");
+    TORCH_CHECK(ids.is_contiguous() && min_s.is_contiguous() && nbits.is_contiguous() && bit_off.is_contiguous() &&
+                tau_s.is_contiguous(), "qvb8_sycl: pack tensors must be contiguous");
+    const uint8_t* p = ids.data_ptr<uint8_t>();
+    TORCH_CHECK(((uintptr_t)p & 3u) == 0, "qvb8_sycl: ids buffer must be 4-byte aligned");
+    TORCH_CHECK(ids.numel() >= 8 && ids.numel() < ((int64_t)1 << 34), "qvb8_sycl: ids buffer size");
+    TORCH_CHECK(nbits.numel() == min_s.numel() && bit_off.numel() == min_s.numel() && tau_s.numel() == min_s.numel(),
+                "qvb8_sycl: min_s / tau_s / nbits / bit_off must have one entry per row");
+    TORCH_CHECK(nbits.device() == ids.device() && bit_off.device() == ids.device() && tau_s.device() == ids.device() &&
+                min_s.device() == ids.device(), "qvb8_sycl: the pack tensors must be on one device");
+    Pack k;
+    k.idw = (const uint32_t*)p;
+    k.last = (uint32_t)(ids.numel() / 4 - 1);      /* whole words only: the 8 pad bytes cover every field */
+    k.min_s = min_s.data_ptr<float>(); k.nbits = nbits.data_ptr<uint8_t>();
+    k.bit_off = (const uint32_t*)bit_off.data_ptr<int64_t>(); k.tau_s = tau_s.data_ptr<float>();
+    k.P = (int)P; k.Q = (int)min_s.numel();
+    return k;
+}
+
+template <int MB, typename XT, typename YT>
+static void launch_gemv(sycl::queue& q, const Pack& k, const XT* x, YT* y) {
+    const uint32_t* idw = k.idw; const uint32_t last = k.last; const float* min_s = k.min_s;
+    const uint8_t* nbits = k.nbits; const uint32_t* bit_off = k.bit_off; const float* tau_s = k.tau_s;
+    const int P = k.P, Q = k.Q;
+    size_t groups = ((size_t)Q + ROWS_PER_GROUP - 1) / ROWS_PER_GROUP, local = ROWS_PER_GROUP * SG;
+    done(q, q.submit([&](sycl::handler& h) {
+        h.parallel_for<Qvb8GemvKernel<MB, XT, YT>>(
+            sycl::nd_range<1>(sycl::range<1>(groups * local), sycl::range<1>(local)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                gemv_kernel<MB, XT, YT>(it, x, idw, last, min_s, nbits, bit_off, tau_s, y, P, Q);
+            });
+    }));
+}
+
+/* (M, Q) in passes of at most GEMV_MULTI_MAX rows (a row's result does not depend on which rows share its pass).
+ * Without escapes the passes write X's own dtype (no cast after); with escapes fp32, then the escape correction. */
+template <typename XT, typename YT>
+static void gemv_passes(sycl::queue& q, const XT* x, YT* y, const Pack& k, int M) {
+    int passes = (M + GEMV_MULTI_MAX - 1) / GEMV_MULTI_MAX;
+    for (int i = 0, r0 = 0; i < passes; ++i) {
+        int n = M / passes + (i < M % passes ? 1 : 0);
+        const XT* xp = x + (size_t)r0 * k.P; YT* yp = y + (size_t)r0 * k.Q;
+        switch (n) {
+            case 1: launch_gemv<1, XT, YT>(q, k, xp, yp); break;
+            case 2: launch_gemv<2, XT, YT>(q, k, xp, yp); break;
+            case 3: launch_gemv<3, XT, YT>(q, k, xp, yp); break;
+            case 4: launch_gemv<4, XT, YT>(q, k, xp, yp); break;
+            case 5: launch_gemv<5, XT, YT>(q, k, xp, yp); break;
+            case 6: launch_gemv<6, XT, YT>(q, k, xp, yp); break;
+            case 7: launch_gemv<7, XT, YT>(q, k, xp, yp); break;
+            default: launch_gemv<8, XT, YT>(q, k, xp, yp); break;
+        }
+        r0 += n;
+    }
+}
+
+template <typename XT>
+static torch::Tensor gemv_rows(const torch::Tensor& X, const XT* x, const Pack& k, int M,
+                               const torch::Tensor& esc_idx, const torch::Tensor& esc_vals) {
+    auto& q = queue_of(X);
+    const int64_t n_esc = esc_idx.numel();
+    if (n_esc == 0) {                              /* every element is written, in X's dtype */
+        auto Y = torch::empty({M, k.Q}, X.options());
+        gemv_passes<XT, XT>(q, x, (XT*)Y.data_ptr(), k, M);
+        return Y;
+    }
+    auto Y = torch::empty({M, k.Q}, torch::dtype(torch::kFloat).device(X.device()));
+    float* y = Y.data_ptr<float>();
+    gemv_passes<XT, float>(q, x, y, k, M);
+    TORCH_CHECK(esc_idx.scalar_type() == torch::kLong && esc_vals.scalar_type() == torch::kFloat,
+                "qvb8_sycl: esc_idx int64, esc_vals fp32");
+    const int64_t* ei = esc_idx.data_ptr<int64_t>(); const float* ev = esc_vals.data_ptr<float>();
+    const uint32_t* idw = k.idw; const uint32_t last = k.last; const float* min_s = k.min_s;
+    const uint8_t* nbits = k.nbits; const uint32_t* bit_off = k.bit_off; const float* tau_s = k.tau_s;
+    const int P = k.P, Q = k.Q;
+    done(q, q.submit([&](sycl::handler& h) {
+        h.parallel_for<Qvb8EscapesKernel<XT>>(sycl::range<1>((size_t)n_esc), [=](sycl::id<1> i) {
+            escapes_kernel<XT>((int64_t)i[0], x, idw, last, min_s, nbits, bit_off, tau_s, ei, ev, y, P, Q, M, n_esc);
+        });
+    }));
+    return Y;
+}
+
+template <typename OutT>
+static void launch_decode(const torch::Tensor& ref, const Pack& k, OutT* out) {
+    auto& q = queue_of(ref);
+    const uint32_t* idw = k.idw; const uint32_t last = k.last; const float* min_s = k.min_s;
+    const uint8_t* nbits = k.nbits; const uint32_t* bit_off = k.bit_off; const float* tau_s = k.tau_s;
+    const int P = k.P, Q = k.Q;
+    size_t groups = ((size_t)Q + ROWS_PER_GROUP - 1) / ROWS_PER_GROUP, local = ROWS_PER_GROUP * SG;
+    done(q, q.submit([&](sycl::handler& h) {
+        h.parallel_for<Qvb8DecodeKernel<OutT>>(
+            sycl::nd_range<1>(sycl::range<1>(groups * local), sycl::range<1>(local)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                decode_kernel<OutT>(it, idw, last, min_s, nbits, bit_off, tau_s, out, P, Q);
+            });
+    }));
+}
+
+/* Dense (Q, P) fp16: the certified restore. Escapes are written exactly (fp32 on the wire, narrowed once). */
+torch::Tensor qvb8_decode(torch::Tensor ids, torch::Tensor min_s, torch::Tensor row_nbits, torch::Tensor row_bit_off,
+                          int64_t P, torch::Tensor tau_s, torch::Tensor esc_idx, torch::Tensor esc_vals) {
+    Pack k = pack_of(ids, min_s, row_nbits, row_bit_off, P, tau_s);
+    auto out = torch::empty({k.Q, k.P}, torch::dtype(torch::kHalf).device(ids.device()));
+    launch_decode<half>(ids, k, (half*)out.data_ptr<at::Half>());
+    if (esc_idx.numel() > 0) out.view({-1}).index_copy_(0, esc_idx, esc_vals.to(torch::kHalf));
+    return out;
+}
+
+/* Dense (Q, P) bf16: the band value rounded ONCE to bf16 (not via fp16), for models whose precision is bf16. */
+torch::Tensor qvb8_decode_bf16(torch::Tensor ids, torch::Tensor min_s, torch::Tensor row_nbits,
+                               torch::Tensor row_bit_off, int64_t P, torch::Tensor tau_s,
+                               torch::Tensor esc_idx, torch::Tensor esc_vals) {
+    Pack k = pack_of(ids, min_s, row_nbits, row_bit_off, P, tau_s);
+    auto out = torch::empty({k.Q, k.P}, torch::dtype(torch::kBFloat16).device(ids.device()));
+    launch_decode<bf16>(ids, k, (bf16*)out.data_ptr<at::BFloat16>());
+    if (esc_idx.numel() > 0) out.view({-1}).index_copy_(0, esc_idx, esc_vals.to(torch::kBFloat16));
+    return out;
+}
+
+/* (M, Q) fp32 for many rows: the weight in blocks of output rows, decode -> matmul -> next block. X is saturated
+ * to the fp16 range as the CUDA path's sat_half does. */
+static torch::Tensor gemm_blocks(const torch::Tensor& X, const Pack& k, int M, const torch::Tensor& esc_idx,
+                                 const torch::Tensor& esc_vals, int64_t chunk_elems) {
+    auto& q = queue_of(X);
+    auto Xf = X.to(torch::kFloat).clamp(-65504.0, 65504.0);
+    auto Y = torch::empty({M, k.Q}, torch::dtype(torch::kFloat).device(X.device()));
+    const int64_t rows = std::min<int64_t>(k.Q, std::max<int64_t>(1, chunk_elems / k.P));
+    auto W = torch::empty({rows, (int64_t)k.P}, torch::dtype(torch::kHalf).device(X.device()));
+    half* w = (half*)W.data_ptr<at::Half>();
+    const int64_t n_esc = esc_idx.numel();
+    if (n_esc > 0)
+        TORCH_CHECK(esc_idx.scalar_type() == torch::kLong && esc_vals.scalar_type() == torch::kFloat,
+                    "qvb8_sycl: esc_idx int64, esc_vals fp32");
+    for (int64_t q0 = 0; q0 < k.Q; q0 += rows) {
+        const int64_t n = std::min<int64_t>(rows, k.Q - q0);
+        Pack part = k;                              /* the same id stream, the per-row tables from row q0 */
+        part.min_s += q0; part.nbits += q0; part.bit_off += 2 * q0; part.tau_s += q0; part.Q = (int)n;
+        launch_decode<half>(X, part, w);
+        if (n_esc > 0) {                            /* this block's escapes, written on the device (no host read) */
+            const int64_t* ei = esc_idx.data_ptr<int64_t>(); const float* ev = esc_vals.data_ptr<float>();
+            const int64_t first = q0 * k.P, count = n * k.P;
+            done(q, q.submit([&](sycl::handler& h) {
+                h.parallel_for<Qvb8PutEscapesKernel>(sycl::range<1>((size_t)n_esc), [=](sycl::id<1> i) {
+                    const int64_t at = ei[i[0]] - first;
+                    if (at >= 0 && at < count) w[at] = static_cast<half>(ev[i[0]]);
+                });
+            }));
+        }
+        Y.slice(1, q0, q0 + n).copy_(torch::matmul(Xf, W.slice(0, 0, n).to(torch::kFloat).t()));
+    }
+    return Y;
+}
+
+/* (n, P) fp32 of the given rows: min + id * tau, two roundings as the torch embedding path does (no fma). */
+torch::Tensor qvb8_decode_rows(torch::Tensor rows, torch::Tensor ids, torch::Tensor min_s, torch::Tensor row_nbits,
+                               torch::Tensor row_bit_off, int64_t P, torch::Tensor tau_s) {
+    Pack k = pack_of(ids, min_s, row_nbits, row_bit_off, P, tau_s);
+    TORCH_CHECK(rows.device() == ids.device() && rows.scalar_type() == torch::kLong && rows.dim() == 1 &&
+                rows.is_contiguous(), "qvb8_sycl: rows must be a contiguous 1-D int64 tensor on the pack's device");
+    const int64_t n = rows.numel();
+    auto out = torch::empty({n, P}, torch::dtype(torch::kFloat).device(ids.device()));
+    if (n == 0) return out;
+    auto& q = queue_of(ids);
+    const int64_t* rp = rows.data_ptr<int64_t>(); float* o = out.data_ptr<float>();
+    const uint32_t* idw = k.idw; const uint32_t last = k.last; const float* min_p = k.min_s;
+    const uint8_t* nbits = k.nbits; const uint32_t* bit_off = k.bit_off; const float* tau_p = k.tau_s;
+    const int64_t Q = k.Q;
+    done(q, q.submit([&](sycl::handler& h) {
+        h.parallel_for<Qvb8RowsKernel>(sycl::range<2>((size_t)n, (size_t)P), [=](sycl::id<2> i) {
+            const int64_t r = sycl::clamp(rp[i[0]], (int64_t)0, Q - 1);      /* never read outside the pack */
+            const uint32_t nb = nbits[r];
+            const uint64_t b = row_bit(bit_off, (int)r) + (uint64_t)i[1] * nb;
+            const float t = (float)field(idw, (uint32_t)(b >> 5), (uint32_t)b & 31u, (1u << nb) - 1u, last);
+            volatile float prod = t * tau_p[r];                              /* rounded product: no contraction */
+            o[i[0] * (size_t)P + i[1]] = prod + min_p[r];
+        });
+    }));
+    return out;
+}
+
+torch::Tensor qvb8_forward(torch::Tensor X, torch::Tensor ids, torch::Tensor min_s, torch::Tensor row_nbits,
+                           torch::Tensor row_bit_off, int64_t P, torch::Tensor tau_s, torch::Tensor esc_idx,
+                           torch::Tensor esc_vals, int64_t chunk_elems) {
+    TORCH_CHECK(X.device().is_xpu(), "qvb8_sycl: X must be on an XPU device");
+    if (X.dim() == 1) X = X.unsqueeze(0);
+    TORCH_CHECK(X.dim() == 2 && X.size(1) == P, "qvb8_sycl: X must be (M, P)");
+    const auto xt = X.scalar_type();
+    if (xt != torch::kHalf && xt != torch::kBFloat16 && xt != torch::kFloat) X = X.to(torch::kFloat);
+    X = X.contiguous();
+    const int M = (int)X.size(0);
+    Pack k = pack_of(ids, min_s, row_nbits, row_bit_off, P, tau_s);
+    TORCH_CHECK(X.device() == ids.device(), "qvb8_sycl: X and the pack must be on the same XPU device");
+    TORCH_CHECK(esc_idx.numel() == esc_vals.numel() && (esc_idx.numel() == 0 ||
+                (esc_idx.device() == ids.device() && esc_vals.device() == ids.device())),
+                "qvb8_sycl: escapes must match in length and sit on the pack's device");
+
+    if (M > GEMV_MAX_ROWS) return gemm_blocks(X, k, M, esc_idx, esc_vals, chunk_elems);
+    switch (X.scalar_type()) {
+        case torch::kFloat:    return gemv_rows<float>(X, X.data_ptr<float>(), k, M, esc_idx, esc_vals);
+        case torch::kBFloat16: return gemv_rows<bf16>(X, (const bf16*)X.data_ptr<at::BFloat16>(), k, M, esc_idx, esc_vals);
+        default:               return gemv_rows<half>(X, (const half*)X.data_ptr<at::Half>(), k, M, esc_idx, esc_vals);
+    }
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("forward", &qvb8_forward, "QVB8 forward on XPU (any M): X's dtype from the GEMV without escapes, else fp32", pybind11::arg("X"),
+          pybind11::arg("ids"), pybind11::arg("min_s"), pybind11::arg("row_nbits"), pybind11::arg("row_bit_off"),
+          pybind11::arg("P"), pybind11::arg("tau_s"), pybind11::arg("esc_idx"), pybind11::arg("esc_vals"),
+          pybind11::arg("chunk_elems") = (int64_t)GEMM_CHUNK_ELEMS);
+    m.def("decode_rows", &qvb8_decode_rows, "QVB8 given rows, fp32 (embedding lookup)");
+    m.def("decode", &qvb8_decode, "QVB8 full dense decode (fp16), verification only");
+    m.def("decode_bf16", &qvb8_decode_bf16, "QVB8 full dense decode straight to bf16, verification only");
+    m.attr("GEMV_MULTI_MAX") = GEMV_MULTI_MAX;
+    m.attr("GEMV_MAX_ROWS") = GEMV_MAX_ROWS;
+}

@@ -32,7 +32,7 @@ class NoPEDFlashDrafter(DFlashDrafter):
         # The global (NoPE) draft layer was trained on 16Ki-token rows (reference runtime refuses a smaller
         # draft window); without a cap the base class keeps the whole context for it.
         if self._ctx_cap is None:
-            self._ctx_cap = int(os.environ.get("RIPPLE_DRAFT_CTX", "16384"))
+            self._ctx_cap = 16384
 
     @torch.no_grad()
     def _attend(self, q, k, v, mask, layer_idx):
@@ -113,62 +113,6 @@ class NoPEDFlashDrafter(DFlashDrafter):
                 x = L["mlp_conv"].finish(x[None], dyn)[0]
             h = res + x
         return _rms(h, self.norm, self.eps)[1:]                  # (bs-1, H)
-
-
-    # -- tree-verification feasibility probe (QV_TREE_SIM=<path.jsonl>; off by default, no effect on output) -----
-    # Each greedy step also builds ALTERNATIVE chains: at each of the first TREE_SIM_J positions, the selector's
-    # 2nd-best candidate is forced and the walk continues greedily (cheap: candidates and their codebook rows
-    # are already gathered; no extra draft-model pass). Main chain, alternatives and selector confidences are
-    # appended to the jsonl file; scratchpad tree_eval.py scores them against the final greedy output.
-    TREE_SIM_J = int(os.environ.get("QV_TREE_SIM_J", "6"))
-
-    @torch.no_grad()
-    def propose(self, last_token, k, temperature=0.0, top_k=0, top_p=1.0):
-        sim = os.environ.get("QV_TREE_SIM")
-        if not sim or temperature > 0 or self.version != 2 or k <= 0:
-            return super().propose(last_token, k, temperature, top_k, top_p)
-        start = self.pos - 1
-        if self._ctx_end != start:
-            return [], None
-        hid = self._block_hidden(last_token, start)
-        logits = self.lm_head(hid.to(self._target_dtype))
-        unary, cand = torch.topk(logits.float(), self.top_k, dim=-1, sorted=False)
-        hp = _lin(hid, self.sel_proj).float()
-        cc = cand.cpu()
-        succ = self.sel_succ[cc].to(self.device, non_blocking=True).float()
-        psub = self.sel_pred[cc].to(self.device, non_blocking=True)
-        prow0 = self.sel_pred[last_token].to(self.device, non_blocking=True)
-
-        def walk(j0, prow, forced=None):
-            """Greedy walk from position j0; at j0 take the `forced`-th best (0 = best)."""
-            path, conf = [], []
-            for j in range(j0, hid.shape[0]):
-                scores = unary[j] + succ[j] @ (prow.float() * hp[j])
-                if j == j0 and forced:
-                    top = torch.topk(scores, forced + 1).indices
-                    idx = top[forced]
-                else:
-                    idx = scores.argmax()
-                pr = torch.softmax(scores, -1)
-                conf.append(pr[idx])
-                prow = psub[j, idx]
-                path.append(cand[j, idx])
-            return path, conf, prow
-
-        main, mconf, _ = walk(0, prow0)
-        alts = []
-        prow = prow0
-        for j in range(min(self.TREE_SIM_J, hid.shape[0])):
-            alt, aconf, _ = walk(j, prow, forced=1)
-            alts.append({"j": j, "tok": torch.stack(main[:j] + alt).tolist() if j else torch.stack(alt).tolist()})
-            prow = psub[j, (cand[j] == main[j]).nonzero()[0, 0]]
-        self.blocks += 1
-        toks = torch.stack(main).tolist()
-        rec = {"d": id(self), "start": start, "last": int(last_token), "main": toks,
-               "conf": torch.stack(mconf).float().tolist(), "alts": alts, "k": k}
-        with open(sim, "a") as f:
-            f.write(json.dumps(rec) + "\n")
-        return toks[:min(k, len(toks))], None
 
 
 

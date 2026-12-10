@@ -89,13 +89,15 @@ def build(name: str, target, opts, extra: dict | None = None):
         if hasattr(p, "build_with_ngram"):
             return p.build_with_ngram(target, opts)
         from qv_band.decode.dflash_draft import NGramWithDFlashDrafter     # generic: n-gram first, then the drafter
-        from qv_band.decode.ngram_draft import NGramDrafter
+        from qv_band.decode.ngram_draft import make_ngram_drafter
         inner = p.build(target, opts)
         if not callable(getattr(inner, "fork", None)):
             raise DrafterBuildError(f"{name}: the {base} drafter has no fork(), which the n-gram combination needs "
                                     f"(one copy per request); use --drafter {base}")
-        d = NGramWithDFlashDrafter(NGramDrafter(max_ctx=opts.max_ctx), inner)
-        print(f"{name}: n-gram window {opts.max_ctx} + {base} tail", flush=True)
+        mm = getattr(opts, "min_match", None)
+        d = NGramWithDFlashDrafter(make_ngram_drafter(opts.max_ctx, mm), inner)
+        print(f"{name}: n-gram window {opts.max_ctx}" + (f", min-match {mm}" if mm else "")
+              + f" + {base} tail", flush=True)
         return d
     except DrafterBuildError:
         raise

@@ -99,9 +99,9 @@ def _dequant_kernel(q_ptr, s_ptr, f_ptr, o_ptr, e, N, K, SN, SK,
 
 
 import os
-_BN = int(os.environ.get("QV_V100_BN", "32"))
-_BKM = int(os.environ.get("QV_V100_BK", "128"))
-_NW = int(os.environ.get("QV_V100_NW", "4"))
+_BN = 32
+_BKM = 128
+_NW = 4
 
 
 def _bk(w) -> int:

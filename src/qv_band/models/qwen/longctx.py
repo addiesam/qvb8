@@ -7,13 +7,20 @@ from qv_band.run.tp_longctx import FamilyAdapter
 
 
 class Qwen35Adapter(FamilyAdapter):
-    """Qwen3.5 / 3.6 / 3.8 hybrid: Gated DeltaNet + gated full attention (M-RoPE, text positions)."""
+    """Qwen3.5 / 3.8 hybrid: Gated DeltaNet + gated full attention (M-RoPE, text positions)."""
 
     def __init__(self, model, device):
         super().__init__(model)
         from transformers.models.qwen3_5 import modeling_qwen3_5 as M
         self.M, self.dev = M, device
         self._layers = list(model.model.layers)
+
+
+    def norm_classes(self):
+        return (self.M.Qwen3_5RMSNorm,), (self.M.Qwen3_5RMSNormGated,)
+
+    def mlp_classes(self):
+        return (self.M.Qwen3_5MLP,)
 
     def layers(self):
         return self._layers

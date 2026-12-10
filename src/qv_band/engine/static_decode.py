@@ -107,46 +107,61 @@ class StaticKV:
 class StaticQKV:
     """qvb8 K / V of one GROWING cache layer for S slots, CUDA-graph safe -- THE KV store of every static decoder
     (Inkling static slots, Qwen TP single / batch / speculative decoders).
-    Closed blocks of `block` tokens: 8-bit ids [S, H, cap, D] + per (block, channel) min / step [S, cap/block, H, D]
-    (the layout of backends/cuda/cuda_attn's WMMA kernel: one block's params of all heads together);
-    the open block: dense tail [S, H, block + extra, D] (extra = room for a speculative step's tokens before commit).
-    A tail of >= block tokens is sealed (its first block encoded) inside the same graph (fixed shapes, chosen per slot
-    by torch.where): push() for one token per step, write() + set_len() for T tokens of which only some are kept.
-    Keys j < lc = nc*block are read from the ids (min + id * step), the rest from the tail; engine/qvb8_attn reads this
-    layout directly (no dense copy)."""
+    Closed blocks of `block` tokens, per (block, head) ONE width b = the smallest in floor..16 bits for which every
+    element decodes within tau (kv/codec.py: certified, never more than needed): its ids are one LSB-first stream on
+    b pages of block * D / 8 bytes in a page pool (kv/pages.py) shared by K and V; page table kpg / vpg
+    [S, nb, H, 16] int32, bits kbw / vbw [S, nb, H] uint8, per (block, channel) min / step [S, nb, H, D] fp32.
+    The open block: dense tail [S, H, block + extra, D] (extra = room for a speculative step's tokens before commit).
+    A tail of >= block tokens is sealed (its first block encoded, pages popped with one atomic) inside the same graph
+    (fixed shapes, chosen per slot by torch.where): push() for one token per step, write() + set_len() for T tokens of
+    which only some are kept. Keys j < lc = nc*block are read from the pages (min + id * step), the rest from the tail;
+    engine/qvb8_attn reads this layout directly (no dense copy).
+    Card memory: the pool is sized for QV_KV_POOL_BITS mean bits (default 8: never more than the old 8-bit store);
+    --kv-host puts the pool (and min / step) in pinned host RAM. kv/pages.check_room() before each graph step."""
 
     def __init__(self, slots: int, heads: int, cap: int, dim: int, dtype, device, block: int = 256, extra: int = 0):
+        from qv_band.kv.pages import PagePool, pool_bits
         cap = (int(cap) + block - 1) // block * block
         nb = cap // block
         self.block, self.cap, self.extra = int(block), cap, int(extra)
         host = os.environ.get("QV_KV_HOST") == "1" and torch.device(device).type == "cuda"
-        if host:
-            # --kv-host: the closed blocks' ids (the only part that grows with the context) rest in pinned host RAM and
-            # are read / sealed over PCIe by the same kernels (common/host_alias.py); min / step and the tail stay on the card
-            from qv_band.common.host_alias import host_tensor
-            self.kid = host_tensor((slots, heads, cap, dim), torch.uint8, device)
-            self.vid = host_tensor((slots, heads, cap, dim), torch.uint8, device)
-        else:
-            self.kid = torch.zeros(slots, heads, cap, dim, dtype=torch.uint8, device=device)
-            self.vid = torch.zeros_like(self.kid)
+        self.pool = PagePool(*self._pages(slots, heads, cap, block), block * dim // 8, device, host=host,
+                             reserve=2 * slots * heads * 16)
         if host:                                       # (min / step: 16 bytes a token and head, the next biggest part)
+            from qv_band.common.host_alias import host_tensor
             self.kmin = host_tensor((slots, nb, heads, dim), torch.float32, device)
             self.kstep, self.vmin, self.vstep = (host_tensor((slots, nb, heads, dim), torch.float32, device) for _ in range(3))
         else:
             self.kmin = torch.zeros(slots, nb, heads, dim, dtype=torch.float32, device=device)
             self.kstep, self.vmin, self.vstep = (torch.zeros_like(self.kmin) for _ in range(3))
-        self.kbw = torch.full((slots, nb, heads), 8, dtype=torch.uint8, device=device)   # bits of each closed block (6 or 8)
-        self.vbw = torch.full_like(self.kbw, 8)
-        self.tau = float(os.environ.get("QV_KV_TAU", "0.1"))               # certified |error| of a closed element (--kv-tau-threshold)
-        self.floor = int(os.environ.get("QV_BAND_KV_BITS", "6"))           # narrowest width allowed (kv/codec.py)
-        self.wide = torch.zeros(1, dtype=torch.long, device=device)        # blocks no width certified (bound step / 2 > tau)
+        self.kpg = torch.full((slots, nb, heads, 16), -1, dtype=torch.int32, device=device)
+        self.vpg = torch.full_like(self.kpg, -1)
+        self.kbw = torch.zeros((slots, nb, heads), dtype=torch.uint8, device=device)   # bits of each closed block
+        self.vbw = torch.zeros_like(self.kbw)
+        self.tau = float(os.environ.get("QV_KV_TAU", "0.2"))               # certified |error| of a closed element (--kv-tau-threshold)
+        self.floor = __import__("qv_band.kv.pages", fromlist=["floor_bits"]).floor_bits()           # narrowest width allowed (kv/codec.py)
         self.kt = torch.zeros(slots, heads, block + self.extra, dim, dtype=dtype, device=device)
         self.vt = torch.zeros_like(self.kt)
         self.nc = torch.zeros(slots, dtype=torch.long, device=device)      # closed blocks
         self.nt = torch.zeros(slots, dtype=torch.long, device=device)      # tokens in the tail
+        self._ar = torch.arange(block + self.extra, device=device)          # tail positions (no arange per step)
         self.window = False
+        from qv_band.kv.pages import scratch
+        scratch(device, slots * heads * block * dim)                       # the seal's ids scratch, before any capture
         self._k = kernels("qvb8 KV cache", ["kv.qvb8_kernel_for", "kv.seal", "kv.qvb8_attention"], dtype)
         self.ext = self._k.qvb8_kernel_for(self.kt.device, dim, self.block, self.kt.dtype)
+
+    @staticmethod
+    def _pages(slots, heads, cap, block):
+        from qv_band.kv.pages import pool_bits
+        import math
+        return (math.ceil(2 * slots * heads * (cap // block) * pool_bits()),)
+
+    @property
+    def kid(self):                                                          # (the pool: K and V share it)
+        return self.pool.pool
+
+    vid = kid
 
     @property
     def n(self):
@@ -156,13 +171,33 @@ class StaticQKV:
     def lc(self):
         return self.nc * self.block                                         # keys held as ids
 
+    def _free_from(self, slot, b0: int) -> None:
+        """Pages of the slot's blocks >= b0 back to the pool (eager)."""
+        sl = slice(None) if slot is None else slot
+        for pg, bw in ((self.kpg, self.kbw), (self.vpg, self.vbw)):
+            self.pool.release(pg[sl, b0:])
+            pg[sl, b0:] = -1
+            bw[sl, b0:] = 0
+
     def clear(self, slot: int) -> None:
+        self._free_from(slot, 0)
         self.nc[slot] = 0
         self.nt[slot] = 0
 
     def reset(self) -> None:
+        self._free_from(None, 0)
         self.nc.zero_()
         self.nt.zero_()
+
+    def pages_used(self) -> int:
+        return int((self.kbw.to(torch.int64).sum() + self.vbw.to(torch.int64).sum()).item())
+
+    def bits_note(self) -> str:
+        """Mean bits of the closed blocks and the card bytes they take, for the prefill / plan lines."""
+        n = int(((self.kbw > 0).sum() + (self.vbw > 0).sum()).item())
+        if not n:
+            return ""
+        return f"{self.pages_used() / n:.2f} mean bits"
 
     # -- eager (prompt) side ---------------------------------------------------------------------------------------
     def _put(self, slot: int, k, v, b0: int) -> None:
@@ -171,24 +206,16 @@ class StaticQKV:
         nc = L // B
         if (b0 + nc) * B > self.cap or L - nc * B > self.kt.shape[2]:
             raise ValueError(f"{b0 * B + L} tokens do not fit {self.cap}")
+        self._free_from(slot, b0)
         if nc:
-            from qv_band.kv.codec import encode_blocks, pack_block_ids
+            from qv_band.kv.pages import pack_to_pages
             D = k.shape[-1]
-            for x, ids, mn, st, bw in ((k, self.kid, self.kmin, self.kstep, self.kbw), (v, self.vid, self.vmin, self.vstep, self.vbw)):
-                bits, lo, sp, qi, wide = encode_blocks(x[:, :nc * B].reshape(x.shape[0], nc, B, D), self.tau, self.floor, self.kt.dtype)
-                packed = pack_block_ids(qi, bits)                              # [H, nc, B * D]
-                flat = ids[slot].view(x.shape[0], -1)
-                for j, bj in enumerate(bits.max(0).values.tolist() if False else [None] * nc):
-                    pass
-                used = (bits.to(torch.int64) * (B * D // 8)).tolist()          # [H][nc] bytes of a block that count
-                for h in range(x.shape[0]):
-                    for j in range(nc):
-                        o = (b0 + j) * B * D
-                        flat[h, o:o + used[h][j]].copy_(packed[h, j, :used[h][j]])
-                mn[slot, b0:b0 + nc].copy_(lo.transpose(0, 1))
-                st[slot, b0:b0 + nc].copy_(sp.transpose(0, 1))
-                bw[slot, b0:b0 + nc].copy_(bits.transpose(0, 1))
-                self.wide += wide
+            for x, pg, mn, st, bw in ((k, self.kpg, self.kmin, self.kstep, self.kbw), (v, self.vpg, self.vmin, self.vstep, self.vbw)):
+                p, b, lo, sp = pack_to_pages(self.pool, x[:, :nc * B].reshape(x.shape[0], nc, B, D), self.tau, self.floor, self.kt.dtype)
+                pg[slot, b0:b0 + nc].copy_(p)
+                bw[slot, b0:b0 + nc].copy_(b)
+                mn[slot, b0:b0 + nc].copy_(lo)
+                st[slot, b0:b0 + nc].copy_(sp)
         r = L - nc * B
         if r:
             self.kt[slot, :, :r].copy_(k[:, nc * B:])
@@ -219,43 +246,72 @@ class StaticQKV:
             k, v = self.dense(slot)
             self.kt[slot, :, :n % B].copy_(k[:, nb * B:n])
             self.vt[slot, :, :n % B].copy_(v[:, nb * B:n])
-        elif nb == int(self.nc[slot]):
-            pass                                                            # the cut is inside the tail
+        if nb < int(self.nc[slot]):
+            self._free_from(slot, nb)
         self.nc[slot], self.nt[slot] = nb, n % B
 
-    def drop_front(self, nblk: int):
-        """Every slot: the oldest nblk closed blocks out (returned dense [S, H, nblk*block, D]), the rest shifted down."""
-        B, S = self.block, self.kid.shape[0]
-        out = []
-        from qv_band.kv.codec import decode_blocks
-        for ids, mn, st, bw, t in ((self.kid, self.kmin, self.kstep, self.kbw, self.kt), (self.vid, self.vmin, self.vstep, self.vbw, self.vt)):
-            H, D = ids.shape[1], ids.shape[3]
-            sl = ids[:, :, :nblk * B].reshape(S, H, nblk, B * D)
-            out.append(torch.stack([decode_blocks(sl[i], bw[i, :nblk].transpose(0, 1), mn[i, :nblk].transpose(0, 1),
-                                                  st[i, :nblk].transpose(0, 1), B, D, t.dtype) for i in range(S)]))
-            ids[:, :, :self.cap - nblk * B].copy_(ids[:, :, nblk * B:].clone())
-            mn[:, :mn.shape[1] - nblk].copy_(mn[:, nblk:].clone())
-            st[:, :st.shape[1] - nblk].copy_(st[:, nblk:].clone())
-            bw[:, :bw.shape[1] - nblk].copy_(bw[:, nblk:].clone())
+    def export_closed(self, slot: int, b0: int = 0, b1: int | None = None) -> list:
+        """[K, V] wire dicts (kv/pages.py) of the slot's closed blocks b0..b1: prefix store, TP / DP / machine transfer."""
+        from qv_band.kv.pages import export_blocks
+        b1 = int(self.nc[slot]) if b1 is None else b1
+        return [export_blocks(self.pool, pg[slot, b0:b1], bw[slot, b0:b1], mn[slot, b0:b1], st[slot, b0:b1])
+                for pg, bw, mn, st in ((self.kpg, self.kbw, self.kmin, self.kstep), (self.vpg, self.vbw, self.vmin, self.vstep))]
+
+    def import_closed(self, slot: int, wires: list, b0: int = 0) -> None:
+        """[K, V] wire dicts -> the slot's closed blocks from b0 on (the bytes as they are: no second rounding); the
+        tail is left empty (the caller puts the rest with append)."""
+        from qv_band.kv.pages import import_blocks
+        self._free_from(slot, b0)
+        nb = 0
+        for w, pg, bw, mn, st in zip(wires, (self.kpg, self.vpg), (self.kbw, self.vbw), (self.kmin, self.vmin), (self.kstep, self.vstep)):
+            p, b, lo, sp = import_blocks(self.pool, w)
+            nb = b.shape[0]
+            pg[slot, b0:b0 + nb].copy_(p)
+            bw[slot, b0:b0 + nb].copy_(b)
+            mn[slot, b0:b0 + nb].copy_(lo)
+            st[slot, b0:b0 + nb].copy_(sp)
+        self.nc[slot], self.nt[slot] = b0 + nb, 0
+
+    def _read(self, which: int, sl, b0, b1, dtype):
+        from qv_band.kv.pages import read_blocks
+        pg, bw, mn, st = ((self.kpg, self.kbw, self.kmin, self.kstep), (self.vpg, self.vbw, self.vmin, self.vstep))[which]
+        return read_blocks(self.pool, pg[sl, b0:b1], bw[sl, b0:b1], mn[sl, b0:b1], st[sl, b0:b1], self.block, dtype)
+
+    def drop_front(self, nblk: int) -> list:
+        """Slot 0 (the TP decoders' one sequence): the oldest nblk closed blocks out as [K, V] wire dicts (the bytes as
+        they are: never decoded and rounded again), the rest shifted down (only the page table, min / step and bits
+        move; the pages of the dropped blocks go back to the pool)."""
+        wires = self.export_closed(0, 0, nblk)
+        for pg, mn, st, bw in ((self.kpg, self.kmin, self.kstep, self.kbw), (self.vpg, self.vmin, self.vstep, self.vbw)):
+            self.pool.release(pg[:, :nblk])
+            for a in (pg, mn, st, bw):
+                a[:, :a.shape[1] - nblk].copy_(a[:, nblk:].clone())
+            pg[:, pg.shape[1] - nblk:] = -1
+            bw[:, bw.shape[1] - nblk:] = 0
         self.nc.sub_(nblk).clamp_(min=0)
-        return out
+        return wires
 
     # -- graph side ---------------------------------------------------------------------------------------------------
     def _seal(self, seal) -> None:
         """Where seal [S]: encode the tail's first block into block nc, shift the tail down by a block, nc += 1.
         One gated launch per K / V (a slot that does not seal costs a flag read)."""
-        S, H, Bt, D = self.kt.shape
         B = self.block
-        bi = self.nc.clamp(max=self.cap // B - 1)
-        sl = seal.to(torch.int32)
-        with qdev.device_ctx(self.kt.device):
-            w6 = 1 if self.floor <= 6 else 0
-            for t, ids, mn, st, bw in ((self.kt, self.kid, self.kmin, self.kstep, self.kbw),
-                                       (self.vt, self.vid, self.vmin, self.vstep, self.vbw)):
-                self._k.seal[(S, H)](t, ids, mn, st, bw, sl, bi, self.wide, self.tau, w6, H, Bt, self.cap, mn.shape[1],
-                                     D=D, B=B, DB=32, num_warps=4)
+        self._seal_ids(seal.to(torch.int32), self.nc.clamp(max=self.cap // B - 1))
         self.nc.copy_(torch.where(seal, self.nc + 1, self.nc))
         self.nt.copy_(torch.where(seal, self.nt - B, self.nt))
+
+    def _seal_ids(self, sl, bi) -> None:
+        """The two gated seal launches (K, V): slots with sl [S] int32 encode tail block 0 into block bi [S]."""
+        from qv_band.kv.pages import scratch
+        S, H, Bt, D = self.kt.shape
+        B = self.block
+        scr = scratch(self.kt.device, S * H * B * D)
+        with qdev.device_ctx(self.kt.device):
+            for t, pg, mn, st, bw in ((self.kt, self.kpg, self.kmin, self.kstep, self.kbw),
+                                      (self.vt, self.vpg, self.vmin, self.vstep, self.vbw)):
+                self._k.seal[(S, H)](t, self.pool.pool, self.pool.free, self.pool.top, pg, mn, st, bw, sl, bi,
+                                     self.pool.short, scr, self.tau, self.floor, H, Bt, mn.shape[1], self.pool.PB,
+                                     D=D, B=B, DB=32, CH=1024, num_warps=4)
 
     def push(self, k_new, v_new, active) -> None:
         """One key / value per slot (k_new [S, H, 1, D]) where active."""
@@ -267,19 +323,35 @@ class StaticQKV:
         self.nt.copy_(torch.where(active, self.nt + 1, self.nt))
         self._seal(active & (self.nt >= self.block) & (self.nc < self.cap // self.block))
 
-    def write(self, k, v, n0) -> None:
-        """k / v [S, H, T, D] at key positions n0[S] .. n0+T-1 (n0 >= lc; not counted until set_len)."""
-        S, H, T, D = k.shape
-        off = (n0 - self.lc).clamp(min=0)
-        idx = (off.view(S, 1, 1, 1) + torch.arange(T, device=k.device).view(1, 1, T, 1)) \
-            .clamp(max=self.kt.shape[2] - 1).expand(S, H, T, D)
+    # A decoder's attention layers hold the same positions (same nc / nt in every layer), so it plans a step's tail
+    # write and length update ONCE on one layer's cache and hands the plan to every layer (fewer launches a step).
+    def plan_write(self, n0, T: int):
+        """The tail index of key positions n0[S] .. n0+T-1 (n0 >= lc), for write()."""
+        S, H, Bt, D = self.kt.shape
+        off = (n0 - self.nc * self.block).clamp(min=0)
+        return (off.view(S, 1, 1, 1) + self._ar[:T].view(1, 1, T, 1)).clamp(max=Bt - 1).expand(S, H, T, D)
+
+    def write(self, k, v, n0=None, idx=None) -> None:
+        """k / v [S, H, T, D] at key positions n0[S] .. n0+T-1 (or at plan_write's idx; not counted until set_len)."""
+        if idx is None:
+            idx = self.plan_write(n0, k.shape[2])
         self.kt.scatter_(2, idx, k.to(self.kt.dtype))
         self.vt.scatter_(2, idx, v.to(self.vt.dtype))
 
-    def set_len(self, n) -> None:
-        """n [S] = keys kept per slot after a step (written by write()); seals at most one block (T <= extra + 1)."""
-        self.nt.copy_((n - self.lc).clamp(min=0, max=self.kt.shape[2]))
-        self._seal((self.nt >= self.block) & (self.nc < self.cap // self.block))
+    def plan_len(self, n):
+        """For set_len(n): (seal flag int32, block to seal, nc after, nt after) -- at most one block sealed."""
+        B = self.block
+        nt = (n - self.nc * B).clamp(min=0, max=self.kt.shape[2])
+        seal = (nt >= B) & (self.nc < self.cap // B)
+        sl = seal.to(torch.int32)
+        return sl, self.nc.clamp(max=self.cap // B - 1), self.nc + sl, nt - sl * B
+
+    def set_len(self, n=None, plan=None) -> None:
+        """n [S] = keys kept per slot after a step (written by write()), or plan_len(n) of a layer with the same counts."""
+        sl, bi, nc, nt = self.plan_len(n) if plan is None else plan
+        self._seal_ids(sl, bi)
+        self.nc.copy_(nc)
+        self.nt.copy_(nt)
 
     def write_rows(self, k, v, slot, j) -> None:
         """Ragged rows (a speculative verify): key / value row r (k [R, H, D]) at key position n[slot[r]] + j[r]
@@ -298,27 +370,24 @@ class StaticQKV:
 
     def dense(self, slot: int):
         """[H, n, D] of one slot (prompt reuse, spills, tests): the ids decoded + the tail."""
-        nc, nt, B = int(self.nc[slot]), int(self.nt[slot]), self.block
-        out = []
-        from qv_band.kv.codec import decode_blocks
-        for ids, mn, st, bw, t in ((self.kid, self.kmin, self.kstep, self.kbw, self.kt), (self.vid, self.vmin, self.vstep, self.vbw, self.vt)):
-            H, D = ids.shape[1], ids.shape[3]                               # explicit: nc may be 0
-            x = decode_blocks(ids[slot].view(H, -1)[:, :nc * B * D].reshape(H, nc, B * D), bw[slot, :nc].transpose(0, 1),
-                              mn[slot, :nc].transpose(0, 1), st[slot, :nc].transpose(0, 1), B, D, t.dtype)
-            out.append(torch.cat([x, t[slot, :, :nt]], 1))
-        return out
+        nc, nt = int(self.nc[slot]), int(self.nt[slot])
+        return [torch.cat([self._read(j, slot, 0, nc, t.dtype), t[slot, :, :nt]], 1) for j, t in enumerate((self.kt, self.vt))]
 
     def nbytes(self) -> int:
-        return sum(x.numel() * x.element_size() for x in (self.kid, self.vid, self.kmin, self.kstep, self.vmin,
-                                                           self.vstep, self.kt, self.vt, self.kbw, self.vbw))
+        return self.pool.nbytes() + sum(x.numel() * x.element_size() for x in (
+            self.kmin, self.kstep, self.vmin, self.vstep, self.kt, self.vt, self.kbw, self.vbw, self.kpg, self.vpg))
 
     @staticmethod
     def bytes_for(slots, heads, cap, dim, dtype, block: int = 256, extra: int = 0) -> int:
-        """What StaticQKV(slots, heads, cap, dim, dtype, block=block, extra=extra) allocates."""
+        """What StaticQKV(slots, heads, cap, dim, dtype, block=block, extra=extra) allocates on the card."""
         cap = (int(cap) + block - 1) // block * block
+        nb = cap // block
         es = torch.empty(0, dtype=dtype).element_size()
-        host = os.environ.get("QV_KV_HOST") == "1"                          # --kv-host: ids, min and step are in host RAM
-        return slots * heads * dim * (0 if host else 2 * cap + 4 * 4 * (cap // block)) + 2 * slots * heads * (cap // block) + slots * heads * dim * 2 * (block + extra) * es + 16 * slots
+        host = os.environ.get("QV_KV_HOST") == "1"                          # --kv-host: pool, min and step are in host RAM
+        pages = StaticQKV._pages(slots, heads, cap, block)[0] + 2 * slots * heads * 16
+        card_pool = 0 if host else pages * (block * dim // 8) + 0
+        return (card_pool + pages * 4 + (0 if host else slots * nb * heads * dim * 4 * 4)
+                + 2 * slots * nb * heads * (1 + 64) + slots * heads * dim * 2 * (block + extra) * es + 16 * slots)
 
 
 def conv_push(state, x, active) -> None:
@@ -387,7 +456,7 @@ class StaticStepper:
         self.planner = SpecPlanner()                       # their measured costs + the draft plan
         # a target whose step cannot be captured (e.g. experts fetched from host RAM on demand) says static_graphable =
         # False: its static step then runs eagerly (still the fixed slot buffers)
-        self.use_graph = os.environ.get("QV_STATIC_GRAPH", "1") == "1" and bool(getattr(target, "static_graphable", True))
+        self.use_graph = bool(getattr(target, "static_graphable", True))
         self.dev = self.t.st_tok.device
 
     def warm(self) -> None:
@@ -472,6 +541,8 @@ class StaticStepper:
         next)}: greedy, or speculative sampling per slot. One proposal graph per number of slots (a step with a sampled
         slot proposes eagerly: its drafts are drawn); the verify runs RAGGED rows (each slot's last token + its drafts,
         back to back: no row for an idle slot), one graph per row count; one commit graph."""
+        from qv_band.kv.pages import check_room
+        check_room(self.dev)                     # qvb8 KV pages for this step's seals (OOM of the step, else)
         if not self.planner.vcost:
             self._spec_measure(min(rows))
         order, drafts, dists = self._spec_plan(rows)
@@ -578,11 +649,18 @@ class StaticStepper:
     def _spec_commit(self, keep):
         t = self.t
         t.st_acc.copy_(torch.tensor(keep))
+        sl = [s for s, k in enumerate(keep) if k > 0]
+        if sl and getattr(t, "static_commit_slots", None) is not None:    # only the slots that keep tokens (one graph
+            A = len(sl)                                                   # per count; every TP rank has the same keep)
+            t.st_cslot[:A].copy_(torch.tensor(sl))
+            return self._run(self.cg, ("slots", A), lambda: t.static_commit_slots(A))
         self._run(self.cg, 0, t.static_commit)
 
     @torch.no_grad()
     def step(self, toks: dict) -> dict:
         """{slot: input token} -> {slot: logits [vocab] fp32} (views into the target's output buffer)."""
+        from qv_band.kv.pages import check_room
+        check_room(self.dev)                     # qvb8 KV pages for this step's seals (OOM of the step, else)
         t = self.t
         act = torch.zeros(self.slots, dtype=torch.bool)
         tok = torch.zeros(self.slots, dtype=torch.long)
@@ -629,6 +707,8 @@ def size_stepper(target, prefill_tokens: int):
         st.warm()
         free = free_bytes(target)
         if free >= 1.25 * peak:
+            from qv_band.kv.block_qkv import BlockQKV
+            BlockQKV.take_note()                         # the warm-up's seals are not a request's KV widths
             print(f"[static] {st.slots} slots x {st.max_len} tokens, graphs captured; a {prefill_tokens}-token prefill "
                   f"peaks at {peak / 2**30:.2f} GiB, {free / 2**30:.2f} GiB free", flush=True)
             return st
@@ -665,11 +745,10 @@ def measure_prefill_peak(target, tokens: int) -> int:
 
 
 def get_stepper(target, reserve: int | None = None, slots: int | None = None, max_len: int | None = None):
-    """The target's ONE stepper (created on first use; None when the target has no static decode or QV_STATIC_DECODE=0).
+    """The target's ONE stepper (created on first use; None when the target has no static decode).
     Shared by the batch engine and the one-request paths (image chats): slots are taken from the same pool."""
     st = getattr(target, "_qv_static_stepper", None)
-    if st is None and os.environ.get("QV_STATIC_DECODE", "1") != "0" and \
-            (hasattr(target, "static_init") or hasattr(target, "static_stepper")):
+    if st is None and (hasattr(target, "static_init") or hasattr(target, "static_stepper")):
         st = (target.static_stepper(reserve, slots, max_len) if hasattr(target, "static_stepper")
               else StaticStepper(target, slots, max_len, reserve=reserve))
         target._qv_static_stepper = st

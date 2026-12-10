@@ -1,8 +1,7 @@
 """Continuous batching for any model that implements BatchTarget (engine/adapter.py), with prompt-prefix reuse.
 
 A model adapter whose model is not an HF module stack (Inkling: its own forward) returns a BatchTarget from
-ModelAdapter.build_target(); llm_server's BatchScheduler then drives THIS engine instead of
-spec_decode.ContinuousBatchEngine. The engine-facing surface is the same one BatchScheduler already uses:
+ModelAdapter.build_target(); llm_server's BatchScheduler then drives THIS engine. The engine-facing surface is the same one BatchScheduler already uses:
 
     add_request(ids, max_new=, temperature=, top_k=, top_p=, req_id=, on_token=)
     step()            one forward over every live request: prompt chunks and one-token decodes in the same batch;
@@ -50,7 +49,7 @@ def _kv_note() -> str:
 
 class _Slot:
     def __init__(self, req_id, ids, max_new, temperature, top_k, top_p, on_token, state, reused):
-        from qv_band.decode.spec_decode import Stats
+        from qv_band.engine.stats import Stats
         self.req_id, self.max_new = req_id, int(max_new)
         self.temperature, self.top_k, self.top_p = float(temperature or 0.0), int(top_k or 0), float(top_p or 1.0)
         self.on_token, self.state = on_token, state
@@ -107,10 +106,9 @@ class TargetBatchEngine:
         devs = getattr(target, "devices", None)          # TPTarget: card 0 holds the logits
         self._device = devs[0] if devs else (getattr(getattr(target, "m", None), "device", None) or "cuda")
         # static decode (engine/static_decode): decoding requests in fixed slots, one CUDA graph per step.
-        # A target opts in with static_init/static_load/static_step; QV_STATIC_DECODE=0 turns it off.
+        # A target opts in with static_init/static_load/static_step.
         self.static = None
         self._static_ok = ((hasattr(target, "static_init") or hasattr(target, "static_stepper"))
-                           and os.environ.get("QV_STATIC_DECODE", "1") != "0"
                            and self._obs_factory is None)       # an observer: eager (the slot graphs capture nothing)
         old = getattr(target, "_qv_static_stepper", None)
         if self._static_ok and old is not None:          # rebuilt after a failed step: the same slots and graphs, all

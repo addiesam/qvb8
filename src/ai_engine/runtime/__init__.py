@@ -10,11 +10,8 @@ nothing in it knows what a weight format is, or that a server exists.
     sampling.py    Qwen think/no-think presets
     seed.py        set_seed -- reproducibility for anything sampled
 
-image, lip-sync, TTS, ASR and LLM all resolve a device through
-device.resolve_device, so one device string means one thing everywhere.
-The same goes for seeding: a TTS wav and an LLM completion are both
-sampled generations, so both seed through runtime.seed.set_seed rather
-than each re-implementing which RNGs to touch.
+Every model resolves a device through device.resolve_device, so one device string means one
+thing everywhere, and seeds through runtime.seed.set_seed.
 """
 from ai_engine.runtime.seed import set_seed                    # noqa: F401
 from ai_engine.runtime.memlimit import (          # noqa: F401

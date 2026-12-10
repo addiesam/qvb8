@@ -1,10 +1,9 @@
-"""THE layer placement of every model (LLM decoder layers, DiT / text-encoder blocks, ...): which contiguous layers go
+"""THE layer placement of every model (its decoder layers): which contiguous layers go
 on which card, and which stream. Model independent: it sees per-layer bytes and per-card capacities, nothing else.
 
   plan_layers(sizes, caps) -> (counts per card, first streamed layer)
     everything fits the cards together: a contiguous split balanced by capacity (capacity_split), nothing streams;
-    else the cards are filled front to back (stream_caps) and the rest streams.
-Callers: run/placement.py (LLM pipeline over cards), ai_engine pipelines/common/block_pipeline.py (block stacks)."""
+    else the cards are filled front to back (stream_caps) and the rest streams."""
 from __future__ import annotations
 
 

@@ -51,10 +51,9 @@ def build(pack: str, tp: TPGroup, device: str, dtype=torch.float16, verbose=True
     tcfg = getattr(cfg, "text_config", cfg)
     tcfg._attn_implementation = "sdpa"
     tcfg.torch_dtype = dtype
-    from qv_band.kv import fused_attn
     from qv_band.layers.bind import kernels
     with qdev.device_ctx(device):
-        fused_attn.load_kernels([device])
+        qdev.HW.load_kernels([device])
         kernels("hybrid layers", ["hybrid.gdn_prefill"], dtype).gdn_prefill(tcfg, dtype)
     if verbose and tp.rank == 0 and qdev.KIND == "cuda":
         from qv_band.layers.bind import kernels
@@ -88,8 +87,8 @@ def build(pack: str, tp: TPGroup, device: str, dtype=torch.float16, verbose=True
     emb_path = None
     for key, ent in man.items():
         name = plan.module_name(key)
-        if name is None or (plan.moe and ".mlp." in name) or not _stage_keep(name, stage, NL, stage_embed) or _skipped(name, skip):
-            continue                                  # MoE blocks: plan.build_moe below
+        if name is None or not _stage_keep(name, stage, NL, stage_embed) or _skipped(name, skip):
+            continue
         mod_name = name[:-len(".weight")]
         path = os.path.join(pack, ent["pack"])
         if mod_name.endswith("embed_tokens"):
@@ -120,12 +119,10 @@ def build(pack: str, tp: TPGroup, device: str, dtype=torch.float16, verbose=True
         others["embedding"] = os.path.getsize(emb_path)
     def _keep(li):                                    # this rank's MoE layers: its stage, without the skipped ones
         return (stage is None or stage[0] <= li < stage[1]) and not (skip is not None and skip[0] <= li < skip[1])
-    if plan.moe:
-        others["experts"] = plan.moe_bytes(pack, man, tcfg, weights, keep=_keep)
     check_shares(os.path.basename(os.path.normpath(pack)), {name: (path, kind, shares[name][4]) for name, path, kind, _ in jobs},
                  dtype, device, tp, others=others)
     warm([device])
-    # QVB8R is cut in place from the stream; every share is loaded on QV_LOAD_WORKERS threads, set in order
+    # QVB8R is cut in place from the stream; every share is loaded on the loader threads, set in order
     mods = load_parallel(lambda j: _linear_share(j[1], j[2], j[3], tp, device), jobs)
     for (mod_name, _, _, _), m in zip(jobs, mods):
         dev_bytes += sum(b.numel() * b.element_size() for b in m.buffers() if b is not None)
@@ -134,8 +131,6 @@ def build(pack: str, tp: TPGroup, device: str, dtype=torch.float16, verbose=True
     if verbose:
         print(f"[tp{tp.rank}] {n} linears, {dev_bytes / 1e9:.2f} GB on card, {time.time() - t0:.0f}s "
               f"({workers()} loader threads)", flush=True)
-    if plan.moe:
-        plan.build_moe(model, pack, man, tcfg, device, weights, verbose, keep=_keep)
 
     with safe_open(os.path.join(pack, "model.safetensors"), "pt") as f:
         for key in f.keys():

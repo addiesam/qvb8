@@ -138,6 +138,36 @@ class SparseIndexer:
     def select(self, st: IndexState, q, pos):
         """q [T, Hi, Di] (normed + rotated) at positions pos [T] (long, ascending, contiguous) after extend() ->
         token indices [T, span] (long, -1 = none), or None when every query keeps every block (plain causal)."""
+        c = self._choose(st, q, pos)
+        if c is None:
+            return None
+        sel, ok, nb_q = c
+        r = self.ratio
+        tok = (sel.unsqueeze(-1) * r + torch.arange(r, device=q.device)).view(sel.shape[0], -1)
+        tok = torch.where(ok.repeat_interleave(r, 1), tok, -1)
+        tail = nb_q[:, None] * r + torch.arange(r - 1, device=q.device)[None]   # unfinished block: < r tokens
+        tail = torch.where(tail <= pos[:, None], tail, -1)
+        out = torch.full((q.shape[0], self.span), -1, dtype=torch.long, device=q.device)
+        out[:, : tok.shape[1]] = tok
+        out[:, tok.shape[1]: tok.shape[1] + r - 1] = tail
+        return out
+
+    def select_bits(self, st: IndexState, q, pos):
+        """The same choice as select(), as a bitmap (backends/cuda/sel_ids_attn): -> (bits uint8 [T, W]: bit b % 8 of
+        byte b // 8 = block b chosen, nb_q [T] complete blocks each query sees), or None (plain causal)."""
+        c = self._choose(st, q, pos)
+        if c is None:
+            return None
+        sel, ok, nb_q = c
+        T = sel.shape[0]
+        W = (int(nb_q.max()) + 7) // 8 + 1
+        bits = torch.zeros(T, W, dtype=torch.int16, device=q.device)
+        val = torch.where(ok, torch.ones_like(sel) << (sel % 8), torch.zeros_like(sel)).to(torch.int16)
+        bits.scatter_add_(1, sel // 8, val)                                # distinct blocks: add == OR
+        return bits.to(torch.uint8), nb_q
+
+    def _choose(self, st: IndexState, q, pos):
+        """-> (chosen blocks [T, k] long, ok [T, k] bool, nb_q [T]) or None (every query keeps every block)."""
         r, top = self.ratio, self.top
         nb_q = (pos + 1) // r                                             # complete blocks each query sees
         nb_max = int(nb_q[-1])
@@ -157,15 +187,7 @@ class SparseIndexer:
             sl = sc.topk(k, dim=-1).indices                               # [t, k]; -inf picks only where nb_q < k
             sels.append(sl)
             oks.append(torch.gather(sc, 1, sl) > float("-inf"))
-        sel, ok = torch.cat(sels), torch.cat(oks)
-        tok = (sel.unsqueeze(-1) * r + torch.arange(r, device=q.device)).view(sel.shape[0], -1)
-        tok = torch.where(ok.repeat_interleave(r, 1), tok, -1)
-        tail = nb_q[:, None] * r + torch.arange(r - 1, device=q.device)[None]   # unfinished block: < r tokens
-        tail = torch.where(tail <= pos[:, None], tail, -1)
-        out = torch.full((q.shape[0], self.span), -1, dtype=torch.long, device=q.device)
-        out[:, : tok.shape[1]] = tok
-        out[:, tok.shape[1]: tok.shape[1] + r - 1] = tail
-        return out
+        return torch.cat(sels), torch.cat(oks), nb_q
 
 
 def gathered_attention(q, k, v, idx, scale, chunk=64):
@@ -224,25 +246,12 @@ def masked_attention(q, k, v, idx, scale, tile=1024, mask_bytes=256 << 20):
 
 
 def causal_attention(q, k, v, scale):
-    """q [T, H, D] (the LAST T positions of k / v [Hk, L, D]) -> [T, H, D]: plain causal attention."""
-    T, H, D = q.shape
-    L = k.shape[1]
-    try:
-        from flash_attn import flash_attn_func
-        if q.is_cuda and q.dtype in (torch.float16, torch.bfloat16) and qdev.HW.flash_attention:   # sm80+; else SDPA below
-            o = flash_attn_func(q.unsqueeze(0), k.transpose(0, 1).unsqueeze(0), v.transpose(0, 1).unsqueeze(0),
-                                softmax_scale=scale, causal=True)          # bottom-right aligned causal mask
-            return o[0]
-    except ImportError:
-        pass
-    if q.is_cuda and q.dtype == torch.float16 and not qdev.HW.flash_attention:      # V100: its own tensor-core kernel
-        from qv_band import attention as _own
-        kern = _own.own_kernels().get(D)
-        if kern is not None and L >= _own.MIN_KEYS:
-            o = kern(q.transpose(0, 1).unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), scale, True)
-            return o[0].transpose(0, 1)
-    g = H // k.shape[0]
-    kk, vv = k.repeat_interleave(g, 0), v.repeat_interleave(g, 0)
-    mask = torch.ones(T, L, dtype=torch.bool, device=q.device).tril(L - T)
-    o = F.scaled_dot_product_attention(q.transpose(0, 1), kk, vv, attn_mask=mask, scale=scale)
-    return o.transpose(0, 1)
+    """q [T, H, D] (the LAST T positions of k / v [Hk, L, D]) -> [T, H, D]: plain causal attention on the card's own
+    kernel (attn.causal_stripe: flash attention, or the WMMA stripe kernel on the V100; never a [T, L] matrix)."""
+    from qv_band.layers.bind import kernels
+    T, L = q.shape[0], k.shape[1]
+    k, v = (x if x.stride(-1) == 1 else x.contiguous() for x in (k, v))
+    pos = torch.arange(L - T, L, device=q.device)
+    return kernels("causal attention", ["attn.causal_stripe"], q.dtype).causal_stripe(
+        q, k.transpose(0, 1), v.transpose(0, 1), pos, scale)
+

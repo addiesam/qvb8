@@ -301,10 +301,6 @@ class Router:
             except Exception:                       # noqa: BLE001 - it keeps its last state; the poll marks it down
                 pass
         cands = [r for r in cands if r.up] or cands
-        # expected COMPLETION, not just the wait: the wait + how long a job takes on THAT backend (its last finished job).
-        # By wait alone two idle backends tie and the first won every time -- on a V100 pair that was the throttled card
-        # (684 s per Sonic clip there vs 132 s on the other). A backend with no finished job yet counts as the fastest
-        # known, so it is tried; a slow one gets work only when it would still finish first.
         known = [t for t in (self.job_seconds(r) for r in cands) if t]
         floor = min(known) if known else 0.0
         return min(cands, key=lambda r: (self.job_wait(r) + (self.job_seconds(r) or floor), self.job_seconds(r) > 0,

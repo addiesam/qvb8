@@ -33,11 +33,11 @@ Contents: [1. Architecture](#1-architecture) · [2. Key capabilities, in detail]
  +-------------------------------------------------------------+
  |  model adapter -> target (a model's own forward)            |
  |    weights : QVB8 / QVB8R packs, read as packed ids         |
- |    KV cache: banded (certified) cache, fused attention      |
+ |    KV cache: paged certified ids (6..16 bits), read in place |
  |    state   : recurrent (Gated-DeltaNet) state, certified    |
  +-------------------------------------------------------------+
           |
-   VRAM  <-->  host RAM (pinned, /dev/shm)  <-->  another machine (DRAM PC, KV host, stage worker)
+   VRAM  <-->  host RAM (pinned, /dev/shm)  <-->  another machine (DRAM PC, stage worker)
 ```
 
 | Layer | What it does | Code |
@@ -51,7 +51,8 @@ Contents: [1. Architecture](#1-architecture) · [2. Key capabilities, in detail]
 | Speculative layer | decides how many drafts to verify each step | `engine/spec.py` |
 | Static decode | one token of every live request as one CUDA-graph replay | `engine/static_decode.py` |
 | Server | OpenAI API, admission control (`--max-live`, `--max-queue`: full queue gives 429, long wait gives 503) | `ai_engine/servers/llm_server.py` (HTTP), `llm_model.py` (load, prompts), `llm_runtime.py` (batching) |
-| Router | one endpoint over LLM servers and job servers | `ai_engine/servers/router.py` |
+| Own decoder (TP) | the Qwen3.5 / 3.8 family on 1..N cards, one process per card: CUDA-graph steps, paged qvb8 KV, prefill on the ids | `run/tp_graph.py` (one request), `tp_batch.py` / `tp_batch_spec.py` (several), `engine/tp_service.py` |
+| Router | one endpoint over LLM servers | `ai_engine/servers/router.py` |
 
 ---
 
@@ -138,29 +139,31 @@ The code is not tied to a GPU generation: kernels exist for sm_70 (V100: registe
 What moves between machines is **data defined by numbers** (integer ids plus per-channel min and step), not by a kernel, so a prefix computed on a GB10 restores on a V100 with the same answer (section 3.10).
 Cards of different sizes work in one pipeline: layers are placed by weight size and each card's free memory (`layer_plan.py`). Tested on a DGX Spark (GB10) and V100 cards only.
 
-### 2.5 Full-pipeline compression
+### 2.5 Every part of the model compressed
 
-One packer and one loader (`run/weight_load.py`) serve every component: LLM, DiT (transformer), text encoder, VAE, UNet, audio, LoRA, DFlash drafter, embedding and reranker.
-A weight goes whole onto a card, as a tensor-parallel share, into host RAM, or stays in its file; how it is loaded does not change. This is why a whole pipeline (script, image, video, voice) fits on one small machine.
+One packer and one loader (`run/weight_load.py`) serve every part: the decoder layers, MoE experts, the n-gram table, the vision tower and the DFlash drafter. A weight goes whole onto a card, as a tensor-parallel share, into host RAM, or stays in its file; how it is loaded does not change.
 
 ### 2.6 A KV cache that is certified, small, on-the-fly and shareable
 
 ```
- new tokens --> [ residual buffer: last 256 tokens, dense ] --(full)--> band in bulk --> packed ids
-                                                                                         |
- attention: q . k_t = sum_c (q_c * step_c) * id[t,c]  +  q . min        <-- reads the ids directly
+ new tokens --> [ dense tail: < 256 tokens ] --(a block is full)--> seal: per (block, head) the fewest bits b in 6..16
+                                                                     with |value - (min + id * step)| <= tau for EVERY value
+                                                                          |
+                                                                          v
+                                    page pool on the card: 64-byte pages, a b-bit block takes b/8 of an 8-bit one
+                                                                          |
+ attention (decode and prefill) reads the ids in place:  k = min + id * step, inside the kernel; no dense copy
 ```
 
-- **Certified:** keys and values are coded per channel as `min[c] + id * step[c]`; the same bound as the weights. The recurrent linear-attention state (Gated-DeltaNet) is certified the same way. No token is dropped by eviction.
-- **Small:** about 26.5 KB per token on Qwen3.8-27B at KV tau 0.2, against 64 KB in 16-bit (150k tokens: 4.1 GB instead of 9.8 GB, +0.006% perplexity).
-- **On the fly:** the newest tokens sit dense in a small residual buffer (`--kv-residual`, 256) and are banded in bulk once it is full. Attention (`kv/fused_attn.py`) reads the packed ids directly: the dequantisation is folded into the query side, so there is no dense copy and no bf16 shadow buffer.
-- **Shareable:** the saved state is plain numbers, so it can sit in host RAM, on a DRAM PC, or move to another machine (sections 3.7, 3.9 and 3.10).
+- **Certified for every value:** each 256-token block and head is sealed at the fewest bits (6 to 16) that keep every key and value within `--kv-tau-threshold` (0.2). No value escapes; the recurrent Gated-DeltaNet state is certified the same way. No token is dropped by eviction.
+- **Small on the card:** closed blocks sit in a page pool at their exact width, with a table of where each block starts and how many bits it has. Qwen4-35B-A3B averages 6.15 bits per value (38% of bf16). When the pool is full, the oldest blocks move to host RAM; a request is never refused. Shapes are fixed, so the decode stays one CUDA-graph replay (`kv/codec.py`, `kv/pages.py`, `engine/static_decode.py`).
+- **Prefill on the ids:** a prompt chunk attends one 8k-key stripe at a time: the stripe is decoded once from the ids, the kernel skips tiles no query needs and carries the softmax state from stripe to stripe (Triton on Ampere and newer, WMMA on the V100: `backends/cuda/sel_ids_attn.py`). The extra memory is about 20 MiB per card at any context length.
+- **Shareable:** the sealed pages (ids, min, step, bits) are the only format, laid out per global head. A prefix moves between one card and a TP group and between machines without being encoded again (sections 3.4, 3.9, 3.10). The format version is in the transfer signature, so prefixes of another version are refused, never misread.
 
 ### 2.7 Built for production workflows
 
 An agent (Cline, OpenCode) sends the whole history again every round. The engine stores the state at the end of every prompt and at its last whole-block boundary (LRU, byte budget); a later prompt that extends a stored one token for token prefills only the new text, and an identical resend samples from stored logits with no forward.
-Older history moves to host RAM (`--kv-window`) or to another machine, so a long session keeps going. Admission control keeps a small card from being overloaded (`MAX_LIVE=1` on a 16 GB card).
-For media, a router with job servers puts script, image, video and voice stages behind one URL (image, video and audio models are not released yet).
+Older history moves to host RAM (`--kv-window`), so a long session keeps going. Admission control keeps a small card from being overloaded (`MAX_LIVE=1` on a 16 GB card).
 
 ---
 
@@ -175,7 +178,7 @@ Modes combine. Each is an independent choice of **where the weights live**, **ho
 ```
 
 One process, one card, the whole pack in VRAM. Set: the launcher with no parallel flag.
-`scripts/qwen_server.sh start`  /  16 GB card, 27B: the 13.6 GB QVB8R pack plus DRAM offload (3.7).
+`scripts/qwen_server.sh start`  /  16 GB card, 27B: the 13.6 GB QVB8R pack with `SMALL_CARD=1` (3.7).
 **Best for** a model that fits. **Limit:** one request in the live batch on a 16 GB card.
 
 ### 3.2 PP: pipeline parallel (layers split over cards, one process)
@@ -190,9 +193,9 @@ Each card holds a **contiguous range** of decoder layers; a layer's inputs are m
 **The last card is the main card.** Without a split given, the split balances weight bytes (the main card counts its non-layer weights too): same pack and same cards give the same split, printed at load.
 
 Set: `--pipeline cuda:0,cuda:1` (cards in layer order) or `--pipeline auto` (every visible card); by hand `--pipeline-split s1,...` (first layer of cards 2..N); `--pipeline-reserve-mb` (default 2048) keeps memory free for activations and KV.
-Example: `scripts/qwen_server.sh start --pipeline auto`.
+Example: `scripts/qwen4_server.sh start --pipeline auto`. PP is for Qwen4-35B-A3B, Inkling-2-Mini and Ripple-65B-Preview; the Qwen3.5 / 3.8 family splits over cards by TP (3.4).
 
-**What it buys:** memory (a pack larger than one card loads). **What it does not buy:** speed for one message, because a token passes the layers in order. Measured on 2 x V100 (Qwen3.8-27B, about 110 tokens): single 16 s, PP 13 s.
+**What it buys:** memory (a pack larger than one card loads). **What it does not buy:** speed for one message, because a token passes the layers in order. Measured with v1.5 on 2 x V100 (Qwen3.8-27B, about 110 tokens): single 16 s, PP 13 s.
 
 ### 3.3 DP: data parallel (a replica per card, one router)
 
@@ -239,13 +242,13 @@ Two implementations (a model adapter opts in):
 | Speculative decoding | card 0 drafts, all cards verify | rank 0 drafts, followers only verify |
 
 Pre-cut shares: `QV_TP_SHARD_WRITE=DIR` saves every share a process cuts, `QV_TP_SHARD_DIR=DIR` reads them back (a share whose source file changed stops the load with the reason).
-A TP prefix restores only into the **same split** (`{"tp": [card 0, card 1, ...]}`).
+A prefix of Qwen4-35B-A3B or Inkling-2-Mini is saved per global head, so it restores into any card count. The Qwen3.5 / 3.8 family keeps each rank's share in the machine's pool and restores into the same split.
 
-**What it buys:** one message gets faster. Measured on 2 x V100, no P2P, Qwen3.8-27B (~110 tokens): single 16 s, PP 13 s, **TP 7 s**. Card-to-card copies go through host memory on that board, so TP did not beat one card for a model that fits one card (Z-Image).
-**Qwen-family TP server** (`ai_engine.cli.serve llm --tp`, launcher `scripts/qwen_tp_server.sh`): one process per card under `torchrun` (NCCL). Rank 0 runs HTTP and the queue and broadcasts each request to every card; decode runs as CUDA graphs with DFlash and exact verification. Two serving shapes, set at start: the default is the single-message speed path (one conversation, DFlash drafter, requests wait in arrival order); `--batch B` (launcher: `USERS=B`) decodes up to **B conversations together**, each in its own slot with its own context of `--max-len` (a drafter is ignored unless `QV_BATCH_DRAFT=1`, because 4 users with a drafter measured 16.7 tok/s in total against 34 for the plain batch). Each request's temperature, top_k and top_p apply in both (temperature 0: greedy); with a drafter, sampled requests use speculative sampling, and the sampled decision is made on card 0 and broadcast to the other cards. Measured on 2 x V100, Qwen3.8-27B: one request 11.5 tok/s, four at once 38.6 tok/s in total (3.4x); the single-user DFlash path runs 27.5 to 35 tok/s. To the router it is one replica (`GET /v1/pool/state`). A model adapter can also opt in to TP without this server (Inkling-2-Mini: `QV_TP_DEVICES=cuda:0,cuda:1 scripts/inkling_server.sh start`).
+**What it buys:** one message gets faster. Measured with v1.5 on 2 x V100, no P2P, Qwen3.8-27B (~110 tokens): single 16 s, **TP 7 s**. Card-to-card copies go through host memory on that board, so TP does not always beat one card for a model that fits one card.
+**Qwen-family TP** (`ai_engine.cli.serve llm --tp`, launcher `scripts/qwen_server.sh` with `CARDS=N`): one process per card under `torchrun` (NCCL); `CARDS=1` is the same decoder on one card. Rank 0 runs HTTP and the queue and broadcasts each request to every card; decode runs as CUDA graphs with the drafter and exact verification. `--max-live 1` (default) is one conversation with the drafter; `--max-live N` decodes N conversations together. Each request's temperature, top_k and top_p apply; with a drafter, sampled requests use speculative sampling decided on card 0. To the router it is one replica (`GET /v1/pool/state`). Inkling-2-Mini and Qwen4-35B-A3B also run TP in one process (`QV_TP_DEVICES=cuda:0,cuda:1`) or one process per card.
 
 ```bash
-MODEL=./models/Qwen3.8-27B_qvb8_1e-3_fp16 DRAFT=./models/Qwen3.8-27B-DFlash2_qvb8_2e-3_fp16 scripts/qwen_tp_server.sh start
+MODEL=./models/Qwen3.8-27B_qvb8_1e-3_fp16 DRAFT=./models/Qwen3.8-27B-DFlash2_qvb8_2e-3_fp16 CARDS=2 scripts/qwen_server.sh start
 ```
 
 ### 3.5 TP + DP (groups of TP cards behind a router)
@@ -270,12 +273,13 @@ Transport (`stage_link.py`): one persistent TCP connection per neighbour; messag
 
 Set:
 ```bash
-# on the other machine: runs layers 0 to 12
-python -m ai_engine.cli.stage_worker $MODEL --stage-port 8081 --stage-layers 0:12
+# on the other machine: runs layers 0 to 12 (Qwen4-35B-A3B)
+python -m ai_engine.cli.serve llm-stage $MODEL --stage-port 8081 --stage-layers 0:12 --dtype bf16 --kv-cache qvb8
 # on this machine: the rest
-scripts/qwen_server.sh start --pipeline host:8081,local --pipeline-split 12
+MODEL=$MODEL scripts/qwen4_server.sh start --pipeline host:8081,local --pipeline-split 12
 ```
-Set the same `QV_POOL_TOKEN` on both (without it the worker port is open to its network). The worker loads only its layers (`QV_LAYERS_HERE=a:b,only`); the other weights are never read. Tested: two V100 cards and a GB10 over Wi-Fi.
+The Qwen3.5 / 3.8 family uses `--pp` instead: one pipeline stage per machine and TP inside each (layers per stage: `QV_TP_PP_LAYERS=20,44`).
+Set the same `QV_POOL_TOKEN` on both (without it the worker port is open to its network). The worker loads only its layers (`QV_LAYERS_HERE=a:b,only`); the other weights are never read. Run as a simulation (two processes on one card), not yet on two real machines.
 
 ### 3.7 DRAM: older KV, saved prefixes and the vision tower in host RAM
 
@@ -284,10 +288,9 @@ Set the same `QV_POOL_TOKEN` on both (without it the worker port is open to its 
    RAM :  [ older KV blocks ][ saved prefixes ][ vision tower ]      pinned host memory
 ```
 
-Set: `--kv-window N|auto`, `--kv-cold-block T`, `--kv-gpu-reserve-mb M`, `--prefix-store host`, `--vision-tower host`.
-`--kv-window N` keeps the newest N tokens per layer in VRAM; `auto` keeps everything in VRAM while there is room and, once free VRAM would drop below the reserve, freezes the window and moves only the oldest blocks. Older blocks are read back in cold blocks (`--kv-cold-block`) and merged by log-sum-exp.
-Example (27B on one 16 GB card, 15k-token prompt, measured on a V100): `--prefill-chunk 512 --kv-window 4096 --kv-cold-block 8192 --prefix-store host --vision-tower host`: 4.9 tok/s decode, 14.8 GB of 16 used.
-A 94k-token prompt pins about 9.5 GB of host RAM.
+Set (own decoder, the Qwen family): `--kv-window N` keeps the newest N KV positions per layer on the card and the older ones in this machine's host RAM; `SMALL_CARD=1` in `scripts/qwen_server.sh` also sets expandable memory segments, 64 MB weight chunks in prefill and a short drafter feature window, for a model that fills the card to the edge. `--vision-tower cpu` keeps the picture tower on the host.
+Set (Qwen4-35B-A3B, Inkling-2-Mini): `--kv-host` (the KV blocks, the CUDA-graph KV and the indexer keys rest in pinned host RAM, read in place over PCIe), `--expert-host IDS`, `--prefix-store host`.
+Measured on one V100 16 GB, Qwen3.8-27B qvb8r 2e-3 + DFlash2, `SMALL_CARD=1`: a 108k-token prompt in 302 s, then 18–19 tok/s on code and 14 on prose.
 
 ### 3.8 DRAM + disk: where the weights come from (weight tiers)
 
@@ -300,21 +303,18 @@ A 94k-token prompt pins about 9.5 GB of host RAM.
    share:    shared = ONE host copy in /dev/shm for every server of the machine; own = one copy per server
 ```
 
-Set: `QV_PLACE="transformer=dram:shared,text_encoder=cache:shared,vae=vram"` (per sub-model; `*` = the rest), or the launcher's `QV_STREAM_FROM` and `QV_STREAM_HOST_GB`. Nothing here writes to a disk. A second server attaches to the owner's `/dev/shm` buffers instead of reading the file.
+Set: `QV_PLACE="*=dram:shared"` (per sub-model; `*` = the rest), or the launcher's `QV_STREAM_FROM` and `QV_STREAM_HOST_GB`. Nothing here writes to a disk. A second server attaches to the owner's `/dev/shm` buffers instead of reading the file.
 For an **LLM expert model** that does not fit: `QV_EXPERTS=host` keeps the experts in host RAM with `QV_EXPERT_CACHE_GB` of them on the card.
 
-**Block streaming** (`swap/block_stream.py`) is for image and video transformers: a window of `ahead + 1` blocks is on the card, the next blocks are copied over a second stream while the current one computes, and the result is bit-identical to a resident run. It hides the copy because every weight is used for thousands of tokens per pass; it is **not** for an LLM decoding one to eight tokens per pass (that is bound by exactly this copy).
-
-### 3.9 DRAM PC as a pool, and a KV host
+### 3.9 DRAM PC as a prefix pool
 
 ```
-   GPU machine A ----+                      +--  prefix store (plain Python, no GPU):
-   GPU machine B ----+---- LAN ---->  DRAM PC     mirrors every saved prefix, blake2b-checked
-   GPU machine C ----+                      +--  KV host: holds OLD KV blocks and computes attention over them
+   GPU machine A ----+
+   GPU machine B ----+---- LAN ---->  DRAM PC: prefix store (plain Python, no GPU), mirrors every saved prefix, blake2b-checked
+   GPU machine C ----+
 ```
 
-- **Prefix store** (`ai_engine/servers/prefix_store.py`, standard library only): `python prefix_store.py --mirror http://host-b:8080 --budget-gb 6 --port 8082`. It polls each source and copies every prefix it does not hold; the router lists it with `--store pc=http://...` as a donor. Servers use `--prefix-backup http://pc:8082`, so their own pool can stay small.
-- **KV host** (`ai_engine/servers/kv_host.py`): `python kv_host.py --port 8083 --budget-gb 8`. A server whose memory is full sets `--kv-remote http://pc:8083`; it ships each layer's oldest KV blocks there and, per layer and step, sends only the **queries**; the host returns `(o, lse)` over the blocks it holds and the main machine merges by log-sum-exp. Old KV is read at every step, so shipping it back each step would cost more than the attention.
+- **Prefix store** (`ai_engine/servers/prefix_store.py`, standard library only): `python prefix_store.py --mirror http://host-b:8080 --budget-gb 6 --port 8082`. It polls each source and copies every prefix it does not hold; the router lists it with `--store pc=http://...` as a donor. Servers use `--prefix-store shared --prefix-backup http://pc:8082`, so their own pool can stay small.
 - **Shared pool on one machine** (`--prefix-store shared`): a POSIX shared-memory arena in `/dev/shm` (RAM, never disk), registered with CUDA in each process. A prefix is stored once; readers get views and hold a lease until their request leaves.
 
 ### 3.10 Many machines, different cards (replicas + shared state)
@@ -336,11 +336,6 @@ python -m ai_engine.servers.router --port 8000 \
 Set the same `QV_POOL_TOKEN` on every server, the router and the store: export, piece, release and pull need it; without it they are open to the LAN.
 Measured (Qwen3.8-27B, a 15,316-token prompt, GB10 to V100, Wi-Fi test link): V100 cold 40.2 s; after pulling the GB10's 12,288-token prefix, 10.3 s with an identical answer. Tested on these two GPU types only.
 
-### 3.11 Job servers (image, video, audio) behind the router
-
-The same router fronts job servers. A job route goes to the backend with the smallest wait, `(queued + running jobs) x last job duration`; the job id is remembered, so `GET /v1/jobs/<id>`, cancel and result files reach the backend that holds the job. Multi-stage pipelines (script, image, video, voice) are several servers behind one URL.
-Image, video and audio model packs are not released yet.
-
 ---
 
 ## 4. Choosing a mode
@@ -348,17 +343,17 @@ Image, video and audio model packs are not released yet.
 | Goal | Mode | Set with | Measured / status |
 |---|---|---|---|
 | Model fits one card | single | launcher | |
-| Model too big for one card | PP | `--pipeline auto` | tested, 2 x V100 and GB10 + V100 |
-| Faster single message | TP | `scripts/qwen_tp_server.sh`, or `QV_TP_DEVICES` (Inkling) | 27B on 2 x V100: 7 s vs 16 s; `scripts/qwen_tp_server.sh` |
+| Model too big for one card | PP (Qwen4, Inkling, Ripple) or TP (Qwen family) | `--pipeline auto` / `CARDS=2` | tested, 2 x V100 |
+| Faster single message | TP | `CARDS=2 scripts/qwen_server.sh`, or `QV_TP_DEVICES` (Inkling, Qwen4) | 27B on 2 x V100: 7 s vs 16 s (v1.5) |
 | More users at once | DP | one server per card + router | tested |
 | Fast messages and many users | TP + DP | TP servers behind a router | not yet run on 4 cards |
-| Long context on a small card | DRAM | `--kv-window`, `--prefix-store host` | tested, V100 16 GB |
-| Model bigger than VRAM | DRAM + disk | `QV_PLACE`, `QV_EXPERTS=host` | tested for DiT and MoE |
-| Many machines, one model | PP over machines | `stage_worker` + `--pipeline host:port,local` | tested, 2 x V100 + GB10 over Wi-Fi |
+| Long context on a small card | DRAM | `SMALL_CARD=1` / `--kv-window`; Qwen4: `--kv-host` | tested, V100 16 GB |
+| Model bigger than VRAM | DRAM + disk | `QV_EXPERTS=host`, `--expert-host`, `NGRAM_DEVICE=disk` | tested for MoE |
+| Many machines, one model | PP over machines | `llm-stage` + `--pipeline host:port,local`; Qwen family `--pp` | simulated (two processes on one card) |
 | Many machines, many users | DP over machines | router across machines | tested, GB10 + V100 |
-| Share saved state | DRAM PC / KV host | `prefix_store.py`, `kv_host.py` | tested |
+| Share saved state | DRAM PC | `prefix_store.py`, `--prefix-backup` | tested |
 
-Measured on two V100 16 GB (no P2P), one request each: Qwen3.8-27B, about 110 tokens: single 16 s, PP 13 s, TP 7 s, DP 14-45 s. A model that cannot fit is **refused at start** with the numbers (for example Qwen3.6-35B-A3B: needs 29.7 GiB, the cards have 2 x 13), instead of failing later.
+A model that cannot fit is **refused at start** with the numbers, instead of failing later.
 
 ---
 
@@ -375,7 +370,7 @@ Measured on two V100 16 GB (no P2P), one request each: Qwen3.8-27B, about 110 to
 - **Compute dtype (`--dtype bf16|fp16`):** a GPU without bf16 (V100) emulates it slowly: run fp16. On A100, H100, RTX 30/40/50 and DGX Spark both work; test which is faster.
   The packs are certified for both, so every restored weight is within τ in either. fp16 tops out at 65504, so an activation can overflow in fp16 where bf16 would not.
 - **`escape_tables.json`** (needed for fp16): each pack folder carries it next to `manifest.json`. An fp16 run without it stops at start-up; a bf16 run does not need it.
-- **flash-attn** is needed only by Ripple (its sliding-window layers). Other models run with `ATTN=sdpa`.
+- **flash-attn** is optional: on Ampere and newer the causal prefill attention uses it when installed, otherwise PyTorch SDPA.
 
 ### Install
 
@@ -384,17 +379,23 @@ git clone https://github.com/addiesam/qvb8.git && cd qvb8
 ./install.sh        # creates .venv, installs PyTorch for your driver and the other packages, checks the GPU
 ```
 
-Flash-attn for Ripple, built against your PyTorch: `pip install flash-attn==2.8.3.post1 --no-build-isolation`. With PyTorch 2.14 the sdist's `setup.py`
+Flash-attn (optional), built against your PyTorch: `pip install flash-attn==2.8.3.post1 --no-build-isolation`. With PyTorch 2.14 the sdist's `setup.py`
 passes `-std=c++17`; replace it with `-std=c++20` before building. `FLASH_ATTN_CUDA_ARCHS` (for example `80` or `120`) limits the build to one GPU generation.
 
 ### Run a server
 
 Each model family has a launcher; its header lists every setting. The default port is 8080 (`PORT=...`).
 
-Qwen3.8-27B:
+Qwen3.5 / Qwen3.8 / Looped-Qwen3.8 (one card; `CARDS=2` for two):
 
 ```bash
-MODEL=./models/Qwen3.8-27B_qvb8r_2e-3_fp16 DRAFT=./models/Qwen3.8-27B-DFlash2_qvb8r_5e-3_fp16 DRAFT_K=7 scripts/qwen_server.sh start
+MODEL=./models/Qwen3.8-27B_qvb8r_2e-3_fp16 DRAFT=./models/Qwen3.8-27B-DFlash2_qvb8r_5e-3_fp16 scripts/qwen_server.sh start
+```
+
+Qwen4-35B-A3B (its MTP drafter is in the pack):
+
+```bash
+MODEL=./models/Qwen4-35B-A3B_qvb8_1e-3_n-gram_5e-3 scripts/qwen4_server.sh start
 ```
 
 Ripple-65B-Preview:
@@ -403,13 +404,7 @@ Ripple-65B-Preview:
 MODEL=./models/Ripple-65B-Preview-QVB8-1e-3 DRAFT=./models/Ripple-65B-Preview-DFlash2-QVB8-5e-3 scripts/ripple_server.sh start
 ```
 
-SenseNova-Loop-9B:
-
-```bash
-MODEL=./models/SenseNova-Loop-9B_qvb8_5e-4 DRAFT=./models/SenseNova-Loop-9B-DFlash2_qvb8_5e-4 scripts/sensenova_server.sh start
-```
-
-Inkling-2-Mini:
+Inkling-2-Mini (its DSpark drafter is in the pack):
 
 ```bash
 MODEL=./models/Inkling-2-Mini_qvb8_1e-3 scripts/inkling_server.sh start
@@ -427,10 +422,9 @@ The server speaks the OpenAI chat API: streaming, tool calls (JSON), the reasoni
 
 #### Several cards and machines
 
-- **One machine, several cards:** `--pipeline auto` (every visible card) or `--pipeline cuda:0,cuda:1` (in layer order; the last is the main card). Layers are placed by weight size
-  and free memory, and the split is printed at load; `--pipeline-split` sets it by hand.
-- **Several machines:** on the other box `python -m ai_engine.cli.stage_worker $MODEL --stage-port 8081 --stage-layers 0:12`, here
-  `--pipeline host:8081,local --pipeline-split 12`. Set the same `QV_POOL_TOKEN` in both processes, otherwise the worker port is open to its network.
+- **One machine, several cards:** Qwen family `CARDS=N scripts/qwen_server.sh start` (TP); Qwen4, Inkling, Ripple `--pipeline auto` (every visible card) or `--pipeline cuda:0,cuda:1` (in layer order; the last is the main card), or TP with `QV_TP_DEVICES`.
+- **Several machines:** Qwen4: on the other box `python -m ai_engine.cli.serve llm-stage $MODEL --stage-port 8081 --stage-layers 0:12 ...`, here
+  `--pipeline host:8081,local --pipeline-split 12`; the Qwen family: `--pp`. Set the same `QV_POOL_TOKEN` in both processes, otherwise the worker port is open to its network.
 - **One URL over replicas:** `python -m ai_engine.servers.router --port 8000 --backend a=http://hostA:8080 --backend b=http://hostB:8080`.
 
 ### Supported options
@@ -438,9 +432,10 @@ The server speaks the OpenAI chat API: streaming, tool calls (JSON), the reasoni
 GPU only; defaults are in the launcher.
 
 - `--kv-cache qvb8` (certified compressed KV) or `bf16`; `--prefill-linear qvb8`.
-- `--drafter dflash` (DFlash, DFlash2, DSpine, LiLiCorr: the kind is read from the drafter's config), `deeponet` (a DeepONet drafter folder; a family folder serves several targets), `dspark`, `n-gram`, `n-gram_with_dflash`, `n-gram_with_deeponet`, or `--draft 0` for none. Without `--draft`, a block drafter drafts its whole block (DFlash: block size − 1, DeepONet: K); other drafters 8.
+- `--drafter dflash` (DFlash, DFlash2, DSpine: the kind is read from the drafter's config), `deeponet` (a DeepONet drafter folder; a family folder serves several targets), `mtp` (Qwen4's own), `dspark` (Inkling's own), `n-gram` and `n-gram_with_<drafter>` (Qwen4, Inkling, Ripple), or `--draft 0` for none. A model refuses a drafter it cannot use, at start, with the list. Without `--draft`, a block drafter drafts its whole block (DFlash: block size − 1, DeepONet: K); other drafters 8.
 - `--pipeline`, `--pipeline-split`, `--pipeline-reserve-mb` (default 2048 kept free per card).
-- `--kv-window N|auto`, `--kv-host`, `--kv-cold-block T`, `--kv-gpu-reserve-mb M`: older KV in system RAM.
+- `--kv-tau-threshold` (0.2): the certified KV bound. `--kv-window N`, `--kv-host`, `--expert-host IDS`, `--static-ctx N`: KV and experts in system RAM.
+- `--tp` (with `torchrun`), `--max-live N`, `--tp-weights`, `--pp`: the own decoder on several cards.
 - `--prefill-chunk N`: a smaller chunk makes a repeated prompt or the next chat turn cheaper; a larger one prefills a new long document faster.
 - `--prefix-store gpu|host|shared`, `--prefix-shared-name`, `--prefix-shared-gb`: where saved prefixes live; `shared` is one `/dev/shm` pool for every server of the machine.
 - `--max-live`, `--max-live-tokens`, `--max-queue`, `--queue-wait`: admission control (0 = no limit). A full queue answers 429, a wait past the limit 503, both with `Retry-After`.
@@ -451,13 +446,13 @@ A prompt prefilled on one machine is restored on another machine with a differen
 
 The saved KV is certified data: integer ids plus a per-channel (min, step), value = min + id × step, with a proven error bound τ. It is defined by the numbers, not by a GPU or a kernel, so any machine can restore it.
 
-- **Small and exact:** about 28 KB per token for Qwen3.8-27B, with the same error bound on whatever hardware restores it.
+- **Small and exact:** the sealed pages as they are (6.15 bits per value on Qwen4-35B-A3B), with the same error bound on whatever hardware restores it, and for any card count.
 - **Copied, not recomputed:** the receiver publishes a prefix only after every piece arrived and its blake2b hash matched.
-- **Safe by signature:** both sides must report the same transfer signature (pack and τ, KV τ, KV residual, checkpoint grid, dtype, drafter) before a byte moves.
+- **Safe by signature:** both sides must report the same transfer signature (pack and τ, KV τ and format version, checkpoint grid, dtype, drafter) before a byte moves.
 - **Cost-aware router:** a prefix is pulled only when copying is faster than recomputing, from the measured link speed.
-- **The store needs no GPU:** a 16 GB PC running plain Python holds the copies (`--prefix-backup`, `--kv-remote`).
+- **The store needs no GPU:** a 16 GB PC running plain Python holds the copies (`--prefix-backup`).
 
-Tested on two GPU types only (DGX Spark and V100). If you try yours, please report how it went in the GitHub issues.
+Tested on two GPU types only (DGX Spark and V100). In v1.6.0: a 5382-token Qwen4 prefix from a DGX Spark was restored on a 2-card V100 TP server with nothing prefilled, and a 4503-token prefix went the other way. If you try yours, please report how it went in the GitHub issues.
 
 **Measured (release v1.2.0, 2026-11-15):** Qwen3.8-27B (qvb8r, τ 2e-3, fp16), one prompt of 15,316 tokens, greedy, one run each; a GB10, one V100, a PC store and the router.
 A functional check, not a benchmark; the network was a Wi-Fi test link.
@@ -472,30 +467,21 @@ A functional check, not a benchmark; the network was a Wi-Fi test link.
 
 ### Speed
 
-#### DGX Spark GB10 (measured 2026-11-16)
+#### v1.6.0 (measured 2026-12, greedy, thinking off, one request; code / prose / math prompts)
 
-Release code and launcher as shipped, `ATTN=sdpa`, KV cache qvb8, speculative decoding, greedy, thinking off, 400 generated tokens, streaming; the second of two runs. One idle machine.
+| Machine | Model + drafter | Decode | Prefill |
+|---|---|---|---|
+| DGX Spark | Qwen4-35B-A3B qvb8 1e-3 + its MTP (`NGRAM_DEVICE=cuda`) | 47–49 / 34–39 / 47–55 tok/s | 128k-token prompt 1441 tok/s |
+| DGX Spark | Qwen3.8-27B qvb8 2e-3 + DFlash2 | 32 / 11 / 22 tok/s | 38k-token prompt in 45 s |
+| DGX Spark | Qwen3.8-27B qvb8 5e-4 + DFlash2 | 29.8 / 10.6 / 23.8 tok/s | 38k-token prompt in 45.5 s |
+| DGX Spark | Looped-Qwen3.8-27B + DFlash2 | 19.6 / 7.8 / 18.0 tok/s | 38k-token prompt in 66 s |
+| DGX Spark | Ripple-65B-Preview qvb8 1e-3 + DFlash2 | 15.7 / 4.5 / 13.0 tok/s | 32k-token prompt in 61 s |
+| DGX Spark | Inkling-2-Mini qvb8 1e-3 + its DSpark | 32 tok/s (code) | |
+| V100, one card | Qwen3.5-9B + DFlash | 65 / 31 / 59 tok/s | 32k-token prompt in 17.8 s |
+| V100, one card | Qwen3.8-27B qvb8r 2e-3 + DFlash2, `SMALL_CARD=1` | 18–19 (code) / 14 (prose) tok/s | 108k-token prompt in 302 s |
+| 2 x V100, TP | Qwen4-35B-A3B moe2e-3 + its MTP | 18–22 tok/s | 21.7k-token prompt 255 tok/s |
 
-| Pair (target + drafter) | Decode, code | Decode, prose | Two requests at once (total) | Prefill (57k-token prompt) |
-|---|---|---|---|---|
-| Qwen3.8-27B qvb8 1e-3 + DFlash2 qvb8r 5e-3 (K=7), `--prefill-chunk 12288` | 18.7 tok/s | 14.4 tok/s | 23.9 tok/s | about 980 tok/s (58 s) |
-| Qwen3.6-35B-A3B qvb8 5e-4 + DFlash2 qvb8 1e-3 (K=7) | 53.6 tok/s | 37.2 tok/s | 50.2 tok/s | about 1,920 tok/s (30 s) |
-| Qwen3.8-27B qvb8r 2e-3 + DFlash2 qvb8r 5e-3 (K=7), the 16 GB-card pack | 15.5 tok/s | 12.0 tok/s | 18.9 tok/s | about 760 tok/s (75 s) |
-| Qwen3.5-9B qvb8 1e-3 + DFlash qvb8 1e-3 (K=15) | 62.7 tok/s | 45.1 tok/s | 68.8 tok/s | about 2,700 tok/s (21 s) |
-
-Chunk 12288 was fastest for the 27B on the GB10 (4096: about 880 tok/s, 24576: about 855 tok/s). The qvb8 pack is faster than qvb8r; qvb8r is smaller, which is what lets the 27B fit one 16 GB card.
-Code decodes faster than prose because the drafter guesses code better. Speculative decoding is verified by the full model; in our tests greedy output matched plain decoding, and where two tokens are an exact near-tie the choice can differ.
-
-#### V100 16 GB (measured 2026-11-16, idle machine)
-
-Qwen3.8-27B qvb8r 2e-3 + DFlash2 qvb8r 5e-3 (K=7), `ATTN=sdpa`, one live request (`MAX_LIVE=1`), prefill with a 15,263-token prompt.
-
-| V100 setup | Decode, code | Decode, prose | Prefill (15k-token prompt) | GPU memory |
-|---|---|---|---|---|
-| One card, DRAM offload (`--prefill-chunk 512 --kv-window 4096 --kv-cold-block 8192 --prefix-store host --vision-tower host`) | 4.9 tok/s | 3.1 tok/s | about 135 tok/s (113 s) | 14.8 GB of 16 |
-| Two cards, `--pipeline auto --prefill-chunk 2048` | 7.9 tok/s | 5.8 tok/s | about 310 tok/s (49 s) | split over both cards |
-
-One card needs the DRAM offload and completed the 15k-token prompt in this test. The V100 has no `causal_conv1d` kernel and no flash-attn, so it uses plain PyTorch paths: the slow, small-memory case, not the speed case.
+Code decodes faster than prose because the drafter guesses code better. Speculative decoding is verified by the full model; in our tests greedy output matched plain decoding, and where two tokens are an exact near-tie the choice can differ. One run each on idle machines: a check, not a benchmark.
 
 ---
 

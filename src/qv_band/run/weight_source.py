@@ -1,9 +1,9 @@
 """Where each sub-model's weights come from, chosen when the engine starts -- ONE setting for every model, one card or
 several DP servers sharing a machine.
 
-QV_PLACE="transformer=dram:shared,text_encoder=cache:shared,vae=vram"     (launchers: --place ...)
+QV_PLACE="*=dram:shared"     (launchers: --place ...)
 
-  sub-model   the pack sub-folder (transformer, text_encoder, vae, ...; "*" = every sub-model not named)
+  sub-model   the pack sub-folder ("*" = every sub-model not named)
   tier        vram   on the card as far as it fits (only what cannot fit streams)
               dram   streamed blocks stay pinned in host RAM (budget QV_STREAM_HOST_GB; default: all of them)
               cache  streamed from the files, which stay in the page cache (RAM the kernel reclaims; read-only)

@@ -1,5 +1,5 @@
-"""Tensor-parallel plan of the Qwen3.5 hybrid family (Gated DeltaNet + gated attention; dense and MoE). SenseNova uses
-it too. Moved unchanged from run/tp_qwen35.py:
+"""Tensor-parallel plan of the Qwen3.5 hybrid family (Gated DeltaNet + gated attention, dense).
+Moved unchanged from run/tp_qwen35.py:
   column  attention q (q|gate interleaved per head), k, v; DeltaNet in_proj_qkv / z / b / a; MLP gate, up; lm_head (gathered)
   row     attention o_proj, DeltaNet out_proj, MLP down: one all-reduce each
   sliced  DeltaNet conv1d channels, A_log, dt_bias.   replicated: norms, embedding
@@ -18,27 +18,17 @@ PFX = "model.language_model."
 
 
 def load_config(pack: str):
-    """The pack's transformers config. A sensenova_loop pack (remote-code model_type) is a Qwen3.5 hybrid with a loop: its
-    text_config IS a Qwen3.5 text config, so it loads as one; the raw dict is kept in cfg._raw (loop_settings, mhc)."""
-    import json
+    """The pack's transformers config."""
     from transformers import AutoConfig
-    raw = json.load(open(os.path.join(pack, "config.json")))
-    if raw.get("model_type") == "sensenova_loop":
-        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
-        keep = ("text_config", "vision_config", "image_token_id", "video_token_id", "vision_start_token_id",
-                "vision_end_token_id", "tie_word_embeddings")
-        cfg = Qwen3_5Config(**{k: v for k, v in raw.items() if k in keep})
-        cfg._raw = raw
-        return cfg
     return AutoConfig.from_pretrained(pack, local_files_only=True)
 
 
 def family(cfg):
-    """(modeling module, CausalLM class) for a Qwen3.5-family config: dense or MoE (same hybrid layer stack)."""
+    """(modeling module, CausalLM class) for a Qwen3.5-family config (dense; the family's MoE is
+    replaced by Qwen4-35B-A3B: models/qwen4)."""
     t = getattr(cfg, "text_config", cfg)
     if "moe" in (getattr(t, "model_type", "") or "") or getattr(t, "num_experts", 0):
-        from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as M
-        return M, M.Qwen3_5MoeForCausalLM
+        raise ValueError("Qwen3.5-family MoE packs are not supported: use Qwen4-35B-A3B")
     from transformers.models.qwen3_5 import modeling_qwen3_5 as M
     return M, M.Qwen3_5ForCausalLM
 
@@ -75,12 +65,8 @@ class QwenPlan(TPPlan):
         self.gdn_heads = (v0, v1)
         self.gdn_out = (v0 * dv, v1 * dv)
         self.key_dim, self.value_dim = (a1 - a0) * dk, (v1 - v0) * dv
-        self.moe = int(getattr(cfg, "num_experts", 0) or 0)     # MoE: experts by whole expert (tp_moe.py)
-        if not self.moe:
-            m = split_weighted(cfg.intermediate_size, weights, r, unit=128)
-            self.mlp_rows, self.mlp_down = [m], m
-        else:
-            self.mlp_rows = self.mlp_down = None
+        m = split_weighted(cfg.intermediate_size, weights, r, unit=128)
+        self.mlp_rows, self.mlp_down = [m], m
         self.vocab = [split_ceil(cfg.vocab_size, w, r)]   # gathered: any world size
 
     def linear(self, name: str):
@@ -120,7 +106,8 @@ class QwenPlan(TPPlan):
     def prepare_runtime(device):
         from qv_band.layers.bind import kernels
         with qdev.device_ctx(device):          # the choice (package or torch) does not depend on the dtype
-            kernels("hybrid layers", ["hybrid.conv1d"], torch.float32).conv1d()
+            kernels("hybrid layers", ["hybrid.conv1d"], torch.float32).conv1d(
+                None, ("transformers.models.qwen3_5.modeling_qwen3_5",))     # this family's model file
 
     @staticmethod
     def skeleton(cfg, tcfg, dtype):
@@ -138,19 +125,10 @@ class QwenPlan(TPPlan):
                 g.key_dim, g.value_dim = self.key_dim, self.value_dim
                 g.conv_dim = 2 * self.key_dim + self.value_dim
 
-    def moe_bytes(self, pack, manifest, cfg, weights, keep=None):
-        from qv_band.run.tp_moe import moe_bytes
-        return moe_bytes(pack, manifest, cfg, self.tp, weights, prefix=PFX, keep=keep)
-
-    def build_moe(self, model, pack, manifest, cfg, device, weights, verbose, keep=None):
-        from qv_band.run.tp_moe import build_moe_blocks
-        build_moe_blocks(model, pack, manifest, cfg, self.tp, device, weights, prefix=PFX, verbose=verbose, keep=keep)
-
     def rebuild_buffers(self, model, cfg, device):
         with torch.device(device):
             model.model.rotary_emb = type(model.model.rotary_emb)(cfg)
 
     def describe(self):
-        mlp = (f"{self.moe} experts (whole experts per card)" if self.moe
-               else f"MLP {self.mlp_down[1] - self.mlp_down[0]}")
+        mlp = f"MLP {self.mlp_down[1] - self.mlp_down[0]}"
         return f"{self.nkv} KV heads, {self.nk} DeltaNet key heads, {mlp}"

@@ -26,7 +26,7 @@ from qv_band.core import Kernel, KernelKey, KernelTable, OpSpec, PlanError, Weig
 
 # Largest row count sent to ext.mma_multi. Clamped to the kernel's own limit (48 = 6 token groups of 8): a larger
 # value would make the launcher's TORCH_CHECK fail at run time.
-MMA_MAX = max(8, min(48, int(os.environ.get("QV_MMA_MAX_M", "48"))))
+MMA_MAX = max(8, min(48, 48))
 RB = os.environ.get("QVB8_RB", "0") == "1"      # register-blocked GEMV before sm_80 (opt-in)
 ROWS = 256                                      # every choice is the same from here on: the last kernel has no limit
 DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}
@@ -66,8 +66,8 @@ def general(mod, x, out_dtype):
 
 
 def decode_fp16(mod, x, out_dtype):
-    """fp16 x (Sonic's UNet): the certified fp16 weight and one fp16 GEMM with the bias inside it, like a dense fp16
-    nn.Linear. The general kernel's fp32 result, bias pass and cast cost ~40% of a Sonic UNet step."""
+    """fp16 x (a conv model): the certified fp16 weight and one fp16 GEMM with the bias inside it, like a dense fp16
+    nn.Linear. The general kernel's fp32 result, bias pass and cast cost ~40% of such a step."""
     W = ext().decode(mod.ids, mod.min_s, mod.nbits, mod.bit_off, mod.in_features, mod.tau_s,
                      mod.esc_idx, mod.esc_vals)
     return _product(x, W, None if mod.bias is None else mod.bias.to(torch.float16))
@@ -75,7 +75,7 @@ def decode_fp16(mod, x, out_dtype):
 
 def decode_bf16(mod, x, out_dtype):
     """bf16 x, a bf16-certified pack and bf16_gemm: the model's own precision end to end. The band value is rounded
-    once to bf16. (Qwen-Image-Edit: the casts around the general kernel's GEMM were ~22% of the GPU time.)"""
+    once to bf16. (an image model: the casts around the general kernel's GEMM were ~22% of the GPU time.)"""
     W = ext().decode_bf16(mod.ids, mod.min_s, mod.nbits, mod.bit_off, mod.in_features, mod.tau_s,
                           mod.esc_idx_bf16, mod.esc_vals_bf16)
     return _product(x, W, None if mod.bias is None else mod.bias.to(torch.bfloat16))

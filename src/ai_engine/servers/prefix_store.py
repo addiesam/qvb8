@@ -15,7 +15,7 @@ SERVE. It answers the same endpoints as an LLM server's pool (servers/pool_xfer.
 its own pool id and the sources' transfer signature), /v1/pool/export, /v1/pool/piece, POST /v1/pool/release. The
 router lists it with --store NAME=URL: a pull donor that never gets a request.
 
-AUTH. --token (or QV_POOL_TOKEN): sent to the sources and required from clients (X-QV-Pool-Token), the same token as
+AUTH. QV_POOL_TOKEN: sent to the sources and required from clients (X-QV-Pool-Token), the same token as
 the servers and the router. Without it the store is open to the LAN (it holds prompts' token ids).
 
 MEMORY. At most --budget-gb of blob bytes (copies in flight included), least recently used prefix evicted first (a
@@ -42,7 +42,7 @@ from urllib.parse import parse_qs, urlsplit
 
 PIECE = 8 << 20
 LEASE_S = 300.0                # after the last piece asked
-TOKEN = ""                     # --token / QV_POOL_TOKEN
+TOKEN = ""                     # QV_POOL_TOKEN
 
 
 def _hdr() -> dict:
@@ -349,13 +349,11 @@ def main(argv=None):
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--poll", type=float, default=5.0, help="seconds between looks at the sources")
     ap.add_argument("--streams", type=int, default=4, help="connections per copy")
-    ap.add_argument("--token", default=os.environ.get("QV_POOL_TOKEN", ""),
-                    help="shared pool token (X-QV-Pool-Token), the same as the servers' QV_POOL_TOKEN")
     a = ap.parse_args(argv)
     global TOKEN
-    TOKEN = a.token
+    TOKEN = os.environ.get("QV_POOL_TOKEN", "")
     if not TOKEN:
-        print("[store] WARNING: no --token: this store is open to the LAN (it holds prompts' token ids)", flush=True)
+        print("[store] WARNING: no QV_POOL_TOKEN: this store is open to the LAN (it holds prompts' token ids)", flush=True)
     store = Store(int(a.budget_gb * 2**30), a.streams)
     Handler.store = store
     for base in a.mirror:                      # one thread per source

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import os
 import threading
-import time
 
 import torch
 
@@ -34,7 +33,7 @@ def peer_ok(a, b) -> bool:
         ok = ok and torch.equal(x2.cpu(), x2.to(a).cpu())
         _PEER[k] = _PEER[(b.index, a.index)] = ok
         if not ok:
-            print(f"[tp-dit] card-to-card copies {a} <-> {b} are corrupt on this board: copies go through host memory",
+            print(f"[tp] card-to-card copies {a} <-> {b} are corrupt on this board: copies go through host memory",
                   flush=True)
     return _PEER[k]
 
@@ -61,9 +60,6 @@ class Hub:
         self.via_host = any(not peer_ok(a, b) for a in self.devs for b in self.devs)
         self.pinned = [{} for _ in self.devs]             # per card: pinned host staging buffers by (shape, dtype)
         self.n_reduce = 0
-        self.prof = os.environ.get("QV_TP_PROF") == "1"      # QV_TP_PROF=1: seconds in all-reduce (total / waiting at the barrier) per card
-        self.t_all = [0.0] * self.world
-        self.t_wait = [0.0] * self.world
 
     def reset(self) -> None:
         """After a failed call: a usable barrier, and nothing kept of what the cards handed each other."""
@@ -80,12 +76,6 @@ class Hub:
     def all_reduce(self, y: torch.Tensor, r: int) -> torch.Tensor:
         dev = y.device
         st = qdev.current_stream(dev)
-        if self.prof:
-            t0 = time.perf_counter()
-            st.synchronize()                              # the card's own work up to here is NOT the reduce: separate it
-            t1 = time.perf_counter()
-            self.t_comp = getattr(self, "t_comp", [0.0] * self.world)
-            self.t_comp[r] += t1 - t0
         if self.via_host:                                 # my partial -> pinned host memory, the others' from there
             hb = self._stage(r, y)
             hb.copy_(y, non_blocking=True)
@@ -96,11 +86,7 @@ class Hub:
             e = qdev.Event()
             e.record(st)
             self.ev[r] = e
-        if self.prof:
-            tw = time.perf_counter()
         self.bar.wait()
-        if self.prof:
-            self.t_wait[r] += time.perf_counter() - tw
         acc = None
         for j in range(self.world):                       # the same order on every card: identical sums
             t = y if j == r else self.slot[j]
@@ -115,8 +101,6 @@ class Hub:
         self.bar.wait()
         if r == 0:
             self.n_reduce += 1
-        if self.prof:
-            self.t_all[r] += time.perf_counter() - t1
         return acc.to(y.dtype)
 
     def all_gather(self, y, r):
@@ -171,13 +155,24 @@ class ThreadTP:
         return self.hub.all_gather(y, self.rank)
 
 
+
+def _tree_to(x, dev):
+    if torch.is_tensor(x):
+        return xcopy(x, dev)
+    if isinstance(x, (list, tuple)):
+        t = [_tree_to(v, dev) for v in x]
+        return type(x)(t) if not hasattr(x, "_fields") else type(x)(*t)
+    if isinstance(x, dict):
+        return {k: _tree_to(v, dev) for k, v in x.items()}
+    return x
+
+
 def run_on_cards(fns, devs, hub, args, kw, prepare=None, label=None):
     """Run fns[r](*args, **kw) on every card at once (one thread per card, card 0 on this thread) and return card 0's
     result. The arguments are moved to each other card first; prepare(r, args, kw) -> (args, kw) may change them
     further (per-card caches). Grad and inference mode follow the caller. An error on any card breaks the hub's barrier
     so the others stop too; the first error that is not that breakage is raised, after the hub is reset. label: print
     each card's error with its traceback under this name."""
-    from qv_band.run.tp_dit import _tree_to
     world = len(fns)
     outs, errs = [None] * world, [None] * world
     grad, inf = torch.is_grad_enabled(), torch.is_inference_mode_enabled()

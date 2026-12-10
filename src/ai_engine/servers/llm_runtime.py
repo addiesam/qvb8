@@ -33,19 +33,9 @@ MODEL_ID = "qv-band-local"
 # temperature, ...). STATE["bundle"] is gen_core's ModelBundle (model,
 # tok, resolved device). The loose per-field keys below are kept
 # only for /health's JSON and backward-compatible reads.
-# STATE["prefix_cache"]: single-conversation KV-cache reuse (see
-# qv_band.decode.spec_decode.PrefixCache) across consecutive requests -- an
-# OpenAI-style client resends the FULL message history every call, so a
-# request whose tokens start with exactly what the last one left the cache
-# holding skips re-prefilling that shared prefix, the same win llama.cpp's
-# server gets from its single-slot cache. Saved/read behind STATE["lock"]
-# (generation is already fully serialised there), reset on /v1/... when a
-# request's tokens diverge -- PrefixCache itself detects that and simply
-# does not reuse, so there is nothing to clear explicitly; a stale entry is
-# just replaced by the next call's returned cache.
 STATE: dict = {"model": None, "tok": None, "lock": threading.Lock(),
                "pack": None, "served": 0, "tokens": 0,
-               "params": None, "bundle": None, "prefix_cache": None,
+               "params": None, "bundle": None,
                "ctx_size": DEFAULTS.CTX_SIZE, "kv_tau": DEFAULTS.KV_TAU,
                "req_seq": 0, "req_seq_lock": threading.Lock()}
 
@@ -69,25 +59,11 @@ def _next_req_id() -> int:
 # chat turns never pays the re-allocation; QV_IDLE_TRIM_S=0 trims at once.
 IDLE_TRIM_S = float(os.environ.get("QV_IDLE_TRIM_S", "1800"))
 
-# --no-scheduler / QV_NO_SCHEDULER=1: one switch, read once at start-up, the same on every machine (the dev GPU, V100,
-# sm_80+ cards). On (default): the continuous-batching scheduler serves every request. Off: one request at a time
-# behind STATE["lock"]. load() builds the scheduler or not from this value; a request takes its path once, on
-# arrival (STATE["scheduler"] set or None) -- no step or token loop tests it.
-_SCHEDULER_OFF = os.environ.get("QV_NO_SCHEDULER", "").lower() in (
-    "1", "true", "yes", "on")
-
-
-def _set_scheduler(enabled: bool) -> None:
-    """Record the --no-scheduler decision in the module global load() reads."""
-    global _SCHEDULER_OFF
-    _SCHEDULER_OFF = not enabled
-
-
 def _ts() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-# QV_REST_TRIM=1 (default): after every request, give back what the card holds
+# After every request, give back what the card holds
 # for nothing between requests -- the allocator's cached blocks AND the CUDA
 # local-memory reservation. The second is the large one on Volta: Triton cannot
 # use tensor cores there, so fla's Gated-DeltaNet kernels and the fused qvb8
@@ -98,7 +74,6 @@ def _ts() -> str:
 # limit releases it; the next request re-grows it in a few ms. That part is
 # skipped while CUDA graphs are on (QVB8_MLP_GRAPH, see _rest_trim). Runs inside each
 # request's lock, never from a background thread.
-_REST_TRIM = os.environ.get("QV_REST_TRIM", "1") != "0"
 _CUDART = None
 
 
@@ -154,7 +129,7 @@ def _maybe_empty_cache(bundle) -> None:
         return
     import torch
     dev_mod = torch.xpu if bundle.gpu_dev == "xpu" else torch.cuda
-    if _REST_TRIM and dev_mod is torch.cuda:
+    if dev_mod is torch.cuda:
         _rest_trim()
         return
     try:
@@ -174,55 +149,11 @@ def _maybe_empty_cache(bundle) -> None:
 # ---------------------------------------------------------------------------
 # Continuous-batching scheduler
 # ---------------------------------------------------------------------------
-# WHY THIS EXISTS: llm_server.py's default path runs speculative_generate()
-# behind ONE global STATE["lock"] -- every request is fully serialised, so
-# two concurrent Cline connections queue rather than share a forward pass.
-# qv_band.decode.spec_decode.ContinuousBatchEngine is the real fix: a
-# persistent decode loop that admits a NEW request into the
-# currently-running batch at the top of every step (not "collect a batch,
-# run it to completion" -- see that class's own docstring for why the
-# earlier round-based design here still reproduced serialised-looking
-# behaviour for any two requests that were not almost exactly
-# simultaneous). The three classes below are the piece that makes llm_server.py's
-# HTTP layer actually USE it: a single background thread owns the engine
-# and calls step() in a tight loop -- checking the request queue before
-# EVERY step, not just before a round -- while each HTTP handler thread
-# pushes its own request in and blocks reading ITS OWN output queue, so a
-# slow client never blocks a fast one's tokens from arriving, and the
-# scheduler thread is the only thing that ever touches the model/cache.
-#
-# WHY IT LIVES HERE AND NOT IN qv_band.engine
-# -------------------------------------------
-# It was engine.batch_scheduler, then briefly qv_band.engine.batch_scheduler.
-# Both were wrong, for the same reason: this is not a reusable primitive,
-# it is one server's request-routing policy. There is exactly one caller
-# (load() below constructs it, generate()/stream() submit to it, main()
-# reports on it) and no second consumer will ever appear -- chat.py has no
-# HTTP layer to route, and the pipelines are single-shot scripts.
-#
-# Its only qv_band contact is one lazy import of ContinuousBatchEngine in
-# _run() below, and llm_server.py ALREADY reaches into that same module
-# directly for IncStreamer and REQ_ID. So the "keep qv_band details out
-# of the app layer" argument that justified the move cuts the other way
-# here: the app layer was never insulated from spec_decode, and splitting
-# the scheduler out only moved the STATE["scheduler"] contract across a
-# package boundary it has no reason to cross. Inlining it also means the
-# wiring in load() and the consumption in generate() can be read in one
-# file, which is where a reader actually looks.
-#
-# SCOPE (matches ContinuousBatchEngine's own documented gaps): only
-# qvb8_resident (BandedKVCache) requests use this path. int8/bf16
-# KV caches have NO per-slot state built for them -- load() must keep routing
-# those through the OLD STATE["lock"] path rather than silently degrading
-# them under this scheduler, which would either crash (batch-size
-# mismatch) or hang.
-#
-# NOT YET SUPPORTED, same as ContinuousBatchEngine: prefix-cache reuse
-# across requests (every request prefills cold), abort/disconnect
-# detection mid-generation for one slot without stopping the loop (a
-# disconnect currently just lets that slot run to max_new/EOS with nobody
-# reading its out_q -- wasted compute, not a hang, since drop happens on
-# completion regardless of whether a reader remains).
+# Every request goes through ONE background thread that owns the model's batch engine (_new_engine: the TP decoder's
+# service, or engine/target_engine for a model with its own forward) and calls step() in a loop, admitting new
+# requests before every step. Each HTTP handler pushes its request in and reads its OWN output queue, so a slow
+# client never holds back another's tokens, and only the scheduler thread touches the model and its caches.
+# It lives here, not in qv_band.engine: it is this server's request-routing policy, with one caller (load()).
 
 
 def _batch_paused():
@@ -343,7 +274,7 @@ class BatchScheduler:
         self.kv_residual = kv_residual
         # Forwarded to the engine so --prefill-chunk applies to the
         # continuous-batching path too; without this it silently ran at
-        # spec_decode's module default no matter what was asked for.
+        # engine default no matter what was asked for.
         self.prefill_chunk = prefill_chunk
         # How long to block waiting for the FIRST request when the engine
         # has no live slots at all (nothing to step()) -- irrelevant once
@@ -752,18 +683,14 @@ class BatchScheduler:
 
     def _new_engine(self):
         """The model's batch engine: a TP service brings its own (engine/tp_service), a BatchTarget (adapter with its
-        own forward) runs on engine/target_engine.TargetBatchEngine, every HF-skeleton model on ContinuousBatchEngine."""
+        own forward) runs on engine/target_engine.TargetBatchEngine. There is no other kind (the HF path is removed)."""
         if hasattr(self.model, "make_engine"):               # a TP service
             return self.model.make_engine(self.tok, self.prefill_chunk)
         if getattr(self.model, "_qv_batch_target", False):
             from qv_band.api import TargetBatchEngine
             return TargetBatchEngine(self.model, self.tok, prefill_chunk=self.prefill_chunk,
                                      drafter_factory=self.drafter_factory)     # an observer (deeponet-record), if any
-        from qv_band.api import ContinuousBatchEngine
-        return ContinuousBatchEngine(
-            self.model, self.tok, drafter_factory=self.drafter_factory,
-            k=self.k, kv_tau=self.kv_tau, int8_residual_length=self.kv_residual,
-            prefill_chunk=self.prefill_chunk)
+        raise SystemExit("this model has no own forward and is not the TP decoder: the HF path is removed")
 
     def _run(self) -> None:
         """The step loop, for as long as the server runs. An error outside a step (the engine could not be rebuilt, for
@@ -842,7 +769,6 @@ class BatchScheduler:
             self._requeue(q, why)
 
     def _run_loop(self) -> None:
-        from qv_band.api import ContinuousBatchEngine
         print("[scheduler] continuous-batching engine thread started",
               file=sys.__stdout__, flush=True)
         _enter_home(self.model)              # this thread's kernels launch on the model's card, not on cuda:0

@@ -1,5 +1,5 @@
-"""THE weight loader: one model-independent way to load every packed weight of every model (LLM, DiT, text encoder,
-VAE, audio, ...), whole or as a Tensor Parallel share, onto a card, into host RAM, or left in its file.
+"""THE weight loader: one model-independent way to load every packed weight of every model (the language model, its
+vision tower, a drafter), whole or as a Tensor Parallel share, onto a card, into host RAM, or left in its file.
 
   load_weight(src, rows=, cols=, device=, bias=)   one weight -> its module (the bare module, no parallel wrapper)
   load_parallel(fn, items)                         many weights at once: one weight per worker thread, results in order
@@ -19,7 +19,7 @@ Pre-cut TP share files (any model, any TP path -- they all cut through load_weig
   QV_TP_SHARD_DIR=DIR     a share found there is read as it is (no cut); a share file whose source file changed (size /
                           mtime) stops the load with the reason -- rewrite the shares (nothing is rebuilt silently)
 
-load_parallel(fn, items) runs the loads on QV_LOAD_WORKERS threads (default: min(8, CPUs)). File reads, the
+load_parallel(fn, items) runs the loads on min(8, CPUs) threads. File reads, the
 cut's CPU walk (GIL released) and the card copies of different linears overlap; results come back in order, so
 the model is assembled exactly as a serial load would."""
 from __future__ import annotations
@@ -155,9 +155,9 @@ def _avail_gb() -> float:
 
 
 def workers() -> int:
-    """QV_LOAD_WORKERS, default min(8, CPUs), and never more than ~2 GB of free host RAM per thread (a thread holds one
+    """min(8, CPUs), and never more than ~2 GB of free host RAM per thread (a thread holds one
     table file and its share while it works)."""
-    n = int(os.environ.get("QV_LOAD_WORKERS", str(min(8, os.cpu_count() or 1))))
+    n = min(8, os.cpu_count() or 1)
     return max(1, min(n, int(_avail_gb() // 2)))
 
 

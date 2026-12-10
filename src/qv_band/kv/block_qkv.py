@@ -1,6 +1,6 @@
 """qvb8 K / V of ONE request and layer, eager side: the layout of engine/static_decode.StaticQKV with one slot.
 
-Closed blocks of BLOCK tokens: ids bit-packed per (block, head) at 6 or 8 bits [1, H, cap, D] + per (block, channel) min / step [1, nb, H, D] (kv/codec.py encode_blocks:
+Closed blocks of BLOCK tokens: per (block, head) one certified width 6..16 bits, ids on pages of a pool (kv/pages.py) + per (block, channel) min / step [1, nb, H, D] (kv/codec.py encode_blocks:
 x = min + id * step, |error| <= step / 2); the newest tokens dense in a tail. A block is closed when the tail holds
 2 * BLOCK tokens, so the newest >= BLOCK stay dense: a rejected speculative tail is always there (truncate).
 Loading into a static slot copies the closed blocks as they are (no second rounding).
@@ -22,30 +22,32 @@ _HOST = os.environ.get("QV_KV_HOST") == "1"      # --kv-host: the closed blocks 
 
 
 class BlockQKV:
-    """--kv-host (QV_KV_HOST=1): the closed blocks (ids, min, step) stay in pinned host RAM; only the dense tail is on the
-    card. The card reads the blocks in place over PCIe (a UVA alias of the pinned memory), so a request's KV costs
+    """--kv-host (QV_KV_HOST=1): the closed blocks (pages, min, step) stay in pinned host RAM; only the dense tail is on
+    the card. The card reads the blocks in place over PCIe (a UVA alias of the pinned memory), so a request's KV costs
     no card memory however long the context."""
     BLOCK = 256
-    STATS = {6: 0, 8: 0, "wide": 0}                                   # closed (block, head) K / V pieces sealed since the last take_note()
+    STATS = {"n": 0, "bits": 0, "hist": {}}                          # closed (block, head) K / V pieces sealed since the last take_note()
 
     @staticmethod
     def take_note() -> str:
         """The prefill line's note: the widths the blocks sealed since the last call took (tau of this run: QV_KV_TAU)."""
         st = BlockQKV.STATS
-        n = st[6] + st[8]
-        note = "" if not n else (f" -- KV blocks {100 * st[6] // n}% 6-bit, {100 * st[8] // n}% 8-bit"
-                                 f"{', ' + str(st['wide']) + ' not certified' if st['wide'] else ''} (tau {os.environ.get('QV_KV_TAU', '0.1')})")
-        st[6] = st[8] = st["wide"] = 0
+        n = st["n"]
+        note = "" if not n else (f" -- KV {st['bits'] / n:.2f} mean bits ("
+                                 + ", ".join(f"{b}-bit {100 * c / n:.0f}%" for b, c in sorted(st["hist"].items()))
+                                 + f"; tau {os.environ.get('QV_KV_TAU', '0.2')}, every element certified)")
+        st["n"] = st["bits"] = 0
+        st["hist"] = {}
         return note
 
     def __init__(self, heads: int, dim: int, dtype, device):
         self.H, self.D, self.dt, self.dev = int(heads), int(dim), dtype, device
         self.host = _HOST
         self.cdev = device                                           # the closed blocks are addressed from here (host: UVA alias)
-        self.ids = self.mn = self.st = self.bw = None                # (k, v) pairs, grown by doubling; bw = bits (6 / 8) per (block, head)
-        self.tau = float(os.environ.get("QV_KV_TAU", "0.1"))         # certified |error| of a closed element (--kv-tau-threshold)
-        self.floor = int(os.environ.get("QV_BAND_KV_BITS", "6"))     # narrowest width allowed (kv/codec.py)
-        self.wide = 0                                                # blocks no width certified (bound step / 2 > tau)
+        self.pool = None                                             # kv/pages.PagePool, made at the first seal, grown by doubling
+        self.pg = self.mn = self.st = self.bw = None                 # (k, v) pairs [1, cap, H, ...]: the layout of StaticQKV with one slot
+        self.tau = float(os.environ.get("QV_KV_TAU", "0.2"))         # certified |error| of a closed element (--kv-tau-threshold)
+        self.floor = __import__("qv_band.kv.pages", fromlist=["floor_bits"]).floor_bits()     # narrowest width allowed (kv/codec.py)
         self.nc = 0                                                  # closed blocks
         self.tk = self.tv = None                                     # dense tail [H, nt, D]
         self._g = kernels("qvb8 KV gather", ["kv.qvb8_gather"], dtype).qvb8_gather
@@ -63,50 +65,53 @@ class BlockQKV:
         return self.lc + self.nt
 
     def _grow(self, nb):
-        cap = 1 << max(2, math.ceil(math.log2(nb)))
-        if self.ids is not None and self.ids[0].shape[2] >= cap * self.BLOCK:
+        cap = 1 << max(2, math.ceil(math.log2(max(1, nb))))
+        H, D = self.H, self.D
+        if self.pool is None:
+            from qv_band.kv.pages import PagePool
+            self.pool = PagePool(0, self.BLOCK * D // 8, self.cdev, host=self.host, register=False)
+        if self.pg is not None and self.pg[0].shape[1] >= cap:
             return
-        B, H, D = self.BLOCK, self.H, self.D
         if self.host:                    # pinned host RAM seen from the card (common/host_alias.py): kernels read it in place
             from qv_band.common.host_alias import host_tensor
             z = lambda *shape, dtype: host_tensor(shape, dtype, self.cdev)
         else:
             z = lambda *shape, dtype: torch.zeros(*shape, dtype=dtype, device=self.cdev)
-        new = ([z(1, H, cap * B, D, dtype=torch.uint8) for _ in range(2)],
+        new = ([torch.full((1, cap, H, 16), -1, dtype=torch.int32, device=self.cdev) for _ in range(2)],
                [z(1, cap, H, D, dtype=torch.float32) for _ in range(2)],
                [z(1, cap, H, D, dtype=torch.float32) for _ in range(2)],
-               [torch.full((1, cap, H), 8, dtype=torch.uint8, device=self.cdev) for _ in range(2)])
-        if self.ids is not None and self.nc:
-            for a, b in zip(self.ids, new[0]):                              # ids [1, H, cap*B, D]
-                b[:, :, : self.lc].copy_(a[:, :, : self.lc])
-            for o, n_ in ((self.mn, new[1]), (self.st, new[2])):            # min / step [1, nb, H, D]
+               [torch.zeros((1, cap, H), dtype=torch.uint8, device=self.cdev) for _ in range(2)])
+        if self.pg is not None and self.nc:
+            for o, n_ in zip((self.pg, self.mn, self.st, self.bw), new):
                 for a, b in zip(o, n_):
                     b[:, : self.nc].copy_(a[:, : self.nc])
-            for a, b in zip(self.bw, new[3]):
-                b[:, : self.nc].copy_(a[:, : self.nc])
-        self.ids, self.mn, self.st, self.bw = new
+        self.pg, self.mn, self.st, self.bw = new
         if self.host:
             torch._C._host_emptyCache()          # the grown-out buffers' pinned blocks go back to the OS, not into the allocator's cache
 
+    def _room(self, pages: int):
+        """At least `pages` free pages (the pool doubles)."""
+        free = self.pool.n_free()
+        if free < pages:
+            self.pool.grow(max(2 * self.pool.NP, self.pool.NP - free + pages))
+
     def _seal(self, nblk):
-        from qv_band.kv.codec import encode_blocks, pack_block_ids
+        from qv_band.kv.pages import pack_to_pages
         B, D = self.BLOCK, self.D
         self._grow(self.nc + nblk)
+        self._room(2 * nblk * self.H * 16)
         for j, t in enumerate((self.tk, self.tv)):
             x = t[:, : nblk * B].reshape(self.H, nblk, B, D)
-            bits, lo, sp, qi, wide = encode_blocks(x, self.tau, self.floor, self.dt)
-            self.wide += wide
-            BlockQKV.STATS[6] += int((bits == 6).sum()); BlockQKV.STATS[8] += int((bits == 8).sum()); BlockQKV.STATS["wide"] += wide
-            packed = pack_block_ids(qi, bits)                                # [H, nblk, B * D]
-            flat = self.ids[j][0].view(self.H, -1)
-            used = (bits.to(torch.int64) * (B * D // 8)).tolist()            # the bytes of a block's slot that count
-            for h in range(self.H):
-                for i in range(nblk):
-                    o = (self.nc + i) * B * D
-                    flat[h, o: o + used[h][i]].copy_(packed[h, i, : used[h][i]])
-            self.mn[j][0, self.nc: self.nc + nblk].copy_(lo.transpose(0, 1))
-            self.st[j][0, self.nc: self.nc + nblk].copy_(sp.transpose(0, 1))
-            self.bw[j][0, self.nc: self.nc + nblk].copy_(bits.transpose(0, 1))
+            p, b, lo, sp = pack_to_pages(self.pool, x, self.tau, self.floor, self.dt)
+            st = BlockQKV.STATS
+            st["n"] += b.numel()
+            st["bits"] += int(b.to(torch.int64).sum())
+            for w, c in zip(*torch.unique(b, return_counts=True)):
+                st["hist"][int(w)] = st["hist"].get(int(w), 0) + int(c)
+            self.pg[j][0, self.nc: self.nc + nblk].copy_(p)
+            self.bw[j][0, self.nc: self.nc + nblk].copy_(b)
+            self.mn[j][0, self.nc: self.nc + nblk].copy_(lo)
+            self.st[j][0, self.nc: self.nc + nblk].copy_(sp)
         self.tk, self.tv = self.tk[:, nblk * B:].clone(), self.tv[:, nblk * B:].clone()
         self.nc += nblk
 
@@ -126,41 +131,32 @@ class BlockQKV:
                 raise ValueError(f"qvb8 KV: cannot drop {cut} tokens, the dense tail holds {self.nt}")
             self.tk, self.tv = self.tk[:, : self.nt - cut].clone(), self.tv[:, : self.nt - cut].clone()
 
+    def _read(self, j, c0, c1):
+        from qv_band.kv.pages import read_blocks
+        return read_blocks(self.pool, self.pg[j][0, c0:c1], self.bw[j][0, c0:c1], self.mn[j][0, c0:c1],
+                           self.st[j][0, c0:c1], self.BLOCK, self.dt).to(self.dev)
+
     def dense(self):
         """[H, n, D] K and V: the closed blocks decoded + the tail."""
         if not self.nc:
             return self.tk, self.tv
-        from qv_band.kv.codec import decode_blocks
-        B, out = self.BLOCK, []
-        for j, t in enumerate((self.tk, self.tv)):
-            x = decode_blocks(self.ids[j][0].view(self.H, -1)[:, : self.nc * B * self.D].reshape(self.H, self.nc, B * self.D),
-                              self.bw[j][0, : self.nc].transpose(0, 1), self.mn[j][0, : self.nc].transpose(0, 1),
-                              self.st[j][0, : self.nc].transpose(0, 1), B, self.D, self.dt)
-            out.append(torch.cat([x, t], 1))
-        return out[0], out[1]
+        return tuple(torch.cat([self._read(j, 0, self.nc), t], 1) for j, t in enumerate((self.tk, self.tv)))
 
     def dense_range(self, a: int, b: int):
         """K, V [H, b - a, D] of the keys a <= j < b (a a multiple of BLOCK): only these blocks are decoded, so a context of
         any length is read tile by tile (a host-resident block is read in place)."""
-        from qv_band.kv.codec import decode_blocks
         B, out = self.BLOCK, []
         b = min(b, self.n)
         c0, c1 = a // B, min(self.nc, -(-b // B))
         for j, t in enumerate((self.tk, self.tv)):
             parts = []
             if c1 > c0:
-                parts.append(decode_blocks(self.ids[j][0].view(self.H, -1)[:, c0 * B * self.D: c1 * B * self.D].reshape(self.H, c1 - c0, B * self.D),
-                                           self.bw[j][0, c0:c1].transpose(0, 1), self.mn[j][0, c0:c1].transpose(0, 1),
-                                           self.st[j][0, c0:c1].transpose(0, 1), B, self.D, self.dt))
+                parts.append(self._read(j, c0, c1))
             if b > self.lc:
                 parts.append(t[:, max(a, self.lc) - self.lc: b - self.lc])
             x = parts[0] if len(parts) == 1 else torch.cat(parts, 1)
             out.append(x[:, : b - a])
         return out[0], out[1]
-
-    def _on(self, t):
-        """t on the card for one read (a host block is copied; it stays on the host)."""
-        return t if t.device == torch.device(self.dev) or not self.host else t.to(self.dev).contiguous()
 
     def gather(self, idx):
         """idx [T, P] token positions (-1 = none) -> K, V [T, P, H, D]."""
@@ -168,40 +164,67 @@ class BlockQKV:
         slot = torch.zeros(T, dtype=torch.long, device=idx.device)
         lc = torch.full((1,), self.lc, dtype=torch.long, device=idx.device)
         if not self.nc:                                                     # no closed block yet: the tail only
-            dummy_i = torch.zeros(1, self.H, 1, self.D, dtype=torch.uint8, device=self.dev)
-            dummy_f = torch.zeros(1, 1, self.H, self.D, dtype=torch.float32, device=self.dev)
-            dummy_b = torch.full((1, 1, self.H), 8, dtype=torch.uint8, device=self.dev)
-            ids, mn, st, bw = (dummy_i, dummy_i), (dummy_f, dummy_f), (dummy_f, dummy_f), (dummy_b, dummy_b)
-        else:
-            ids, mn, st, bw = self.ids, self.mn, self.st, self.bw
-        return tuple(self._g(ids[j], mn[j], st[j], bw[j], t.unsqueeze(0).contiguous(), lc, slot, idx, self.BLOCK)
-                     for j, t in enumerate((self.tk, self.tv)))
+            pool = torch.zeros(1, self.BLOCK * self.D // 8, dtype=torch.uint8, device=self.dev)
+            pg = torch.full((1, 1, self.H, 16), -1, dtype=torch.int32, device=self.dev)
+            f = torch.zeros(1, 1, self.H, self.D, dtype=torch.float32, device=self.dev)
+            bw = torch.zeros((1, 1, self.H), dtype=torch.uint8, device=self.dev)
+            return tuple(self._g(pool, pg, f, f, bw, t.unsqueeze(0).contiguous(), lc, slot, idx, self.BLOCK) for t in (self.tk, self.tv))
+        return tuple(self._g(self.pool.pool, self.pg[j], self.mn[j], self.st[j], self.bw[j], t.unsqueeze(0).contiguous(), lc, slot,
+                             idx, self.BLOCK) for j, t in enumerate((self.tk, self.tv)))
+
+    def paged_view(self):
+        """The closed blocks as the attention kernels' qkv= argument (the layout of engine/static_decode.StaticQKV with one
+        slot): read as ids inside the kernel, the tail passed beside it."""
+        import types
+        B = self.BLOCK
+        return types.SimpleNamespace(pool=self.pool, kpg=self.pg[0], vpg=self.pg[1], kmin=self.mn[0], kstep=self.st[0],
+                                     vmin=self.mn[1], vstep=self.st[1], kbw=self.bw[0], vbw=self.bw[1],
+                                     lc=torch.full((1,), self.lc, dtype=torch.long, device=self.pg[0].device), lc_host=self.lc,
+                                     cap=self.pg[0].shape[1] * B, block=B)
+
+    # -- the wire format (kv/pages.py): prefix store, loading into a static slot, transfer --------------------------------
+    def export_closed(self) -> list:
+        from qv_band.kv.pages import export_blocks
+        if not self.nc:
+            return []
+        return [export_blocks(self.pool, self.pg[j][0, : self.nc], self.bw[j][0, : self.nc], self.mn[j][0, : self.nc],
+                              self.st[j][0, : self.nc]) for j in range(2)]
+
+    def import_closed(self, wires: list) -> None:
+        """Wire dicts (export_closed of any store with this block and head dim) -> this store's closed blocks."""
+        from qv_band.kv.pages import import_blocks
+        if not wires:
+            return
+        nb = wires[0]["bits"].shape[0]
+        self._grow(max(1, nb))
+        self._room(sum(int(w["bits"].to(torch.int64).sum()) for w in wires))
+        for j, w in enumerate(wires):
+            p, b, lo, sp = import_blocks(self.pool, w)
+            self.pg[j][0, :nb].copy_(p)
+            self.bw[j][0, :nb].copy_(b)
+            self.mn[j][0, :nb].copy_(lo)
+            self.st[j][0, :nb].copy_(sp)
+        self.nc = nb
 
     def clone(self):
-        c = BlockQKV.__new__(BlockQKV)
-        c.__dict__.update(self.__dict__)
-        if self.ids is not None:
-            def cp(x):
-                if not self.host:
-                    return x.clone()
-                from qv_band.common.host_alias import host_tensor       # a clone of host memory is host memory
-                y = host_tensor(x.shape, x.dtype, self.cdev)
-                y.copy_(x)
-                return y
-            c.ids, c.mn, c.st = [cp(x) for x in self.ids], [cp(x) for x in self.mn], [cp(x) for x in self.st]
-            c.bw = [x.clone() for x in self.bw]
+        c = BlockQKV(self.H, self.D, self.dt, self.dev)
+        c.import_closed(self.export_closed())
         if self.tk is not None:
             c.tk, c.tv = self.tk.clone(), self.tv.clone()
         return c
 
+    def _closed_bytes(self) -> int:
+        if self.pg is None:
+            return 0
+        used = int(sum(b.to(torch.int64).sum() for b in self.bw)) * self.pool.PB
+        return used + sum(x.numel() * x.element_size() for g in (self.mn, self.st) for x in g)
+
     def host_nbytes(self) -> int:
         """Pinned host RAM the closed blocks take (a prefix store counts it against its budget)."""
-        if self.ids is None or not self.host:
-            return 0
-        return sum(x.numel() * x.element_size() for g in (self.ids, self.mn, self.st, self.bw) for x in g)
+        return self._closed_bytes() if self.host else 0
 
     def nbytes(self) -> int:
         n = 0 if self.tk is None else 2 * self.tk.numel() * self.tk.element_size()
-        if self.ids is not None and not self.host:                    # (host blocks cost no card memory)
-            n += sum(x.numel() * x.element_size() for g in (self.ids, self.mn, self.st, self.bw) for x in g)
+        if not self.host:                                              # (host blocks cost no card memory)
+            n += self._closed_bytes()
         return n

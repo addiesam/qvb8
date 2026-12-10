@@ -4,20 +4,21 @@ TP = True                   # runs in the TP decoders through for_tp(): whole on
 
 def build(target, opts):
     if target.use_cuda:
-        from qv_band.decode.spec_decode import build_drafter_cuda
+        from qv_band.decode.mtp_drafter import build_drafter_cuda
         return build_drafter_cuda(target.model, target.pack, target.pack, device=target.device)
-    from qv_band.decode.spec_decode import build_drafter
+    from qv_band.decode.mtp_drafter import build_drafter
     return build_drafter(target.model, target.pack, target.pack)
 
 
 def build_with_ngram(target, opts):
     """Its own combination (the n-gram drafts and the MTP head share one verify step)."""
+    mm = getattr(opts, "min_match", None)
     if target.use_cuda:
-        from qv_band.decode.spec_decode import build_n_gram_with_mtp_drafter_cuda
+        from qv_band.decode.mtp_drafter import build_n_gram_with_mtp_drafter_cuda
         return build_n_gram_with_mtp_drafter_cuda(target.model, target.pack, target.pack, max_ctx=opts.max_ctx,
-                                                  device=target.device)
-    from qv_band.decode.spec_decode import build_n_gram_with_mtp_drafter
-    return build_n_gram_with_mtp_drafter(target.model, target.pack, target.pack, max_ctx=opts.max_ctx)
+                                                  min_match=mm, device=target.device)
+    from qv_band.decode.mtp_drafter import build_n_gram_with_mtp_drafter
+    return build_n_gram_with_mtp_drafter(target.model, target.pack, target.pack, max_ctx=opts.max_ctx, min_match=mm)
 
 
 class _TPView:
@@ -32,7 +33,7 @@ class _TPView:
     whole_blocks = True               # the TP graphs verify k drafts or none
 
     def __init__(self, mtp, n_slots: int, block: int = 8):
-        from qv_band.decode.spec_decode import MTP_CTX_WINDOW
+        from qv_band.decode.mtp_drafter import MTP_CTX_WINDOW
         self.m, self.block_size = mtp, block
         self.capture_layers = [n_slots - 1]
         self.m.enable_context(MTP_CTX_WINDOW)
@@ -49,7 +50,7 @@ class _TPView:
     def observe_features(self, first_pos, feats):
         if first_pos != self._end:                      # rollback or a gap: start the head's context again
             self._reset_state()
-        from qv_band.decode.spec_decode import MTP_CTX_WINDOW
+        from qv_band.decode.mtp_drafter import MTP_CTX_WINDOW
         n = feats.shape[0]
         for i in range(max(0, n - MTP_CTX_WINDOW - 1), n):     # the head keeps MTP_CTX_WINDOW rows of context
             self._rows.append((first_pos + i, feats[i]))

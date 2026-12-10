@@ -1,44 +1,38 @@
 #!/usr/bin/env bash
-# Qwen OpenAI-compatible server (Qwen3.5 / 3.6 / 3.8, dense and MoE: 9B, 27B, 35B-A3B): qvb8 or qvb8r target pack +
-# a drafter: DFlash / DFlash2 / DSpine (a pack of it, or the original checkpoint) or the DeepONet family drafter (one
-# folder for Qwen3.5-0.8B, Qwen3.5-9B and Qwen3.8-27B).
-#   MODEL=/path/Qwen3.8-27B_qvb8r_2e-3_fp16 DRAFT=/path/Qwen3.8-27B-DFlash2_qvb8r_5e-3_fp16 DRAFT_K=7 \
+# Qwen OpenAI-compatible server (Qwen3.5-0.8B / 9B, Qwen3.8-27B, Looped-Qwen3.8-27B): qvb8 or qvb8r target pack on the
+# engine's own decoder (CUDA-graph steps, certified qvb8 KV), one card or several by tensor parallel (one process a card).
+#   MODEL=/path/Qwen3.8-27B_qvb8_1e-3 DRAFT=/path/Qwen3.8-27B-DFlash2_qvb8r_2e-3 \
 #     scripts/qwen_server.sh [start|stop|status|restart|log|startup] [extra serve flags]
-#   MODEL=/path/Qwen3.8-27B_qvb8r_2e-3_fp16 DRAFTER=deeponet DRAFT=/path/Qwen-DeepONet-Drafter-preview DRAFT_K=7 \
-#     scripts/qwen_server.sh start
-# DRAFTER = dflash (default; also DSpine), deeponet, n-gram_with_dflash or n-gram_with_deeponet (n-gram drafts first,
-#   copied spans cost nothing). A target the DeepONet folder does not serve is refused at start with the list.
+#   MODEL=/path/Qwen3.5-9B_qvb8_1e-3 DRAFTER=deeponet DRAFT=/path/Qwen-DeepONet-Drafter-preview scripts/qwen_server.sh start
 #   port 8080. Log: scripts/logs/Qwen.log, startup log: scripts/logs/Qwen.startup.log.
-#   Extra flags come last, so they win (e.g. --no-think, --dtype bf16, --vision off, --prefill-chunk 12288).
-#   More than one card: add --pipeline cuda:0,cuda:1 (the cards, in layer order; the last is the main card).
-# DRAFT_K = tokens drafted per step = the drafter's block size - 1: DFlash2 (27B, 35B-A3B) 7, DFlash (9B) 15,
-#   DSpine (27B) 15, DeepONet 7. It is not guessed from the drafter: set it.
-# ATTN = attention of the full-attention layers: flash_attention_2 (needs flash-attn; Ampere and newer) or sdpa (any
-#   card; a V100 has no flash-attn).
-# --prefill-chunk 4096: a repeated prompt or the next chat turn prefills at most 4096 tokens again (the saved state at
-#   a prompt's end sits on a chunk boundary); 12288 prefills a new long document 13-18 % faster.
-# Admission: at most MAX_LIVE requests in the live batch and MAX_LIVE_TOKENS live tokens (prompt + max output of the
-#   live requests: the bound on their KV cache), MAX_QUEUE waiting (one more: HTTP 429 + Retry-After), QUEUE_WAIT
-#   seconds of waiting (then 503). First in, first out. 0 = no limit. The defaults suit a 128 GB machine and a 27B;
-#   a 16 GB card running a 27B needs MAX_LIVE=1.
-# Env: MODEL, DRAFT, DRAFT_K (required for start), DRAFTER (dflash), ATTN, MAX_MEM (GB, default 80), MAX_LIVE (8), MAX_LIVE_TOKENS
-#      (524288), MAX_QUEUE (64), QUEUE_WAIT (600), PORT, PYTHON (default: python)
-
+#   Extra flags come last, so they win (e.g. --no-think, --vision off, --prefill-chunk 4096).
+# CARDS = processes, one a card (default 1). 2: every layer split over two cards (heads and MLP split), e.g. 2 x V100 for
+#   the 27B. TP_WEIGHTS=1,1 sets each card's share.
+# DRAFTER = dflash (default; also DSpine) or deeponet, with its folder in DRAFT. No DRAFT: no drafting.
+# MAX_LIVE = conversations decoded together (default 1; one card of 16 GB with a 27B: keep 1).
+# KV_WINDOW = KV positions per layer on the card (default 65536); older KV rests in host RAM, nothing is refused.
+# DTYPE = fp16 (default; any card) or bf16 (Ampere and newer).
+# SMALL_CARD=1: a model that fills the card to the edge (the 27B qvb8r 2e-3 on one 16 GB card): expandable memory
+#   segments (so the drafter runs without a CUDA graph), 64 MB weight chunks in prefill, the drafter reads the prompt
+#   features of the last 1024 positions (acceptance only, never the output), KV_WINDOW default 8192.
+# Env: MODEL (required), DRAFT, DRAFTER, CARDS, TP_WEIGHTS, MAX_LIVE, KV_WINDOW, SMALL_CARD, CTX, MAX_OUT, DTYPE, PORT,
+#      PYTHON (default: python)
 NAME=Qwen; DEF_PORT=8080
 launch() {
   : "${MODEL:?set MODEL to the target pack dir (qvb8 or qvb8r)}"
-  : "${DRAFT:?set DRAFT to the drafter dir (a DFlash / DFlash2 / DSpine pack or checkpoint, or the DeepONet folder)}"
-  : "${DRAFT_K:?set DRAFT_K to the tokens drafted per step (DFlash2, DeepONet: 7; DFlash 9B, DSpine: 15)}"
-  export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-  export QV_ATTN_IMPL="${ATTN:-flash_attention_2}"
-  exec "${PYTHON:-python}" -m ai_engine.cli.serve llm "$MODEL" \
-    --host 0.0.0.0 --port "$PORT" --device auto --max-memory-gb "${MAX_MEM:-80}" \
-    --kv-cache qvb8 --kv-tau-threshold 0.2 --kv-residual 256 --kv-shadow 512MB --prefix-state qvb8 \
-    --prefill-chunk 4096 --prefill-linear qvb8 \
-    --drafter "${DRAFTER:-dflash}" --draft-model "$DRAFT" --draft-pack dense --draft "$DRAFT_K" \
-    --max-live "${MAX_LIVE:-8}" --max-live-tokens "${MAX_LIVE_TOKENS:-524288}" --max-queue "${MAX_QUEUE:-64}" \
-    --queue-wait "${QUEUE_WAIT:-600}" \
-    --vision on --dtype fp16 "${EXTRA[@]}"
+  export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" QV_STATE_TAU=1e-5
+  local win=65536
+  if [ -n "${SMALL_CARD:-}" ]; then
+    export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True QV_DRAFT_GRAPH=0 QVB8R_CHUNK_MB=64 QV_DRAFT_CTX=1024; win=8192
+  else export QV_DRAFT_GRAPH=1; fi
+  local a=(--kv-window "${KV_WINDOW:-$win}" --max-live "${MAX_LIVE:-1}")
+  if [ -n "${DRAFT:-}" ]; then a+=(--drafter "${DRAFTER:-dflash}" --draft-model "$DRAFT")
+  else a+=(--draft 0); fi
+  [ "${CARDS:-1}" -gt 1 ] && a+=(--vision-tower cpu)            # the picture tower on the host: the cards are full
+  [ -z "${TP_WEIGHTS:-}" ] || a+=(--tp-weights "$TP_WEIGHTS")
+  exec "${PYTHON:-python}" -m torch.distributed.run --standalone --nproc-per-node "${CARDS:-1}" -m ai_engine.cli.serve llm "$MODEL" --tp \
+    --dtype "${DTYPE:-fp16}" --kv-cache qvb8 --kv-tau-threshold 0.2 --prefill-chunk 8192 --vision on \
+    --host 0.0.0.0 --port "$PORT" ${CTX:+--ctx-size "$CTX"} ${MAX_OUT:+--max-output-tokens "$MAX_OUT"} "${a[@]}" "${EXTRA[@]}"
 }
 . "$(dirname "${BASH_SOURCE[0]}")/lib/serve.sh"
 serve_main "$@"

@@ -35,6 +35,38 @@ def _rms_kernel(X, W, G, Y, N, eps, stride, PLUS_ONE: tl.constexpr, GATED: tl.co
     tl.store(Y + row * stride + offs, y.to(tl.float16), mask=msk)
 
 
+@triton.jit
+def _add_rms_kernel(X, R, S, Y, W, N, eps, PLUS_ONE: tl.constexpr, BLOCK: tl.constexpr):
+    # s = x + r rounded to x's dtype (what `h = h + o` stores), then the RMSNorm of s: one launch for both
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    msk = offs < N
+    s = (tl.load(X + row * N + offs, mask=msk, other=0.0).to(tl.float32)
+         + tl.load(R + row * N + offs, mask=msk, other=0.0).to(tl.float32)).to(S.dtype.element_ty)
+    tl.store(S + row * N + offs, s, mask=msk)
+    x = s.to(tl.float32)
+    xn = x * (1.0 / tl.sqrt(tl.sum(x * x, axis=0) / N + eps))
+    w = tl.load(W + offs, mask=msk, other=0.0).to(tl.float32)
+    y = xn * (1.0 + w) if PLUS_ONE else xn * w
+    tl.store(Y + row * N + offs, y.to(Y.dtype.element_ty), mask=msk)
+
+
+def add_norm(h, r, norm):
+    """(h + r, norm(h + r)) in one launch for a norm module install() swapped (its _qv_rms); any other module: the
+    add, then the module."""
+    spec = getattr(norm, "_qv_rms", None)
+    if spec is None:
+        h = h + r
+        return h, norm(h)
+    w, eps, plus_one = spec
+    N = h.shape[-1]
+    x2, r2 = h.reshape(-1, N).contiguous(), r.reshape(-1, N).contiguous()
+    s, y = torch.empty_like(x2), torch.empty_like(x2)
+    _add_rms_kernel[(x2.shape[0],)](x2, r2, s, y, w, N, float(eps), PLUS_ONE=plus_one,
+                                    BLOCK=triton.next_power_of_2(N), num_warps=4 if N <= 1024 else 8)
+    return s.view(h.shape), y.view(h.shape)
+
+
 def rms_rows(x, w, eps, plus_one=True, gate=None):
     shape = x.shape
     N = shape[-1]
@@ -46,18 +78,14 @@ def rms_rows(x, w, eps, plus_one=True, gate=None):
     return y.reshape(shape)
 
 
-def install(model) -> int:
-    from transformers.models.qwen3_5 import modeling_qwen3_5 as M
-    norm, gated = (M.Qwen3_5RMSNorm,), (M.Qwen3_5RMSNormGated,)
-    try:                                         # the MoE family (Qwen3.6-35B-A3B) has its own copies of the classes
-        from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as MM
-        norm, gated = norm + (MM.Qwen3_5MoeRMSNorm,), gated + (MM.Qwen3_5MoeRMSNormGated,)
-    except Exception:                            # noqa: BLE001
-        pass
+def install(model, norm=(), gated=()) -> int:
+    """The row-deterministic RMSNorm on every module of the classes the model's family adapter names (norm_classes)."""
+    norm, gated = tuple(norm), tuple(gated)
     n = 0
     for m in model.modules():
         if isinstance(m, norm):
             m.forward = (lambda mm: lambda x: rms_rows(x, mm.weight, mm.eps, True))(m)
+            m._qv_rms = (m.weight, m.eps, True)                  # add_norm fuses the residual add into it
             n += 1
         elif isinstance(m, gated):
             m.forward = (lambda mm: lambda x, gate: rms_rows(x, mm.weight, mm.variance_epsilon, False,

@@ -27,6 +27,7 @@ class Qwen4Target(torch.nn.Module):
     """BatchTarget over Qwen4Model. An nn.Module only so the engine's module walks see the qvb8 linears."""
 
     observer_codes = True        # captured() adds the n-gram hash ids of every row (an observer stores them as C)
+    canonical_state = True       # export_state is the same whole for any card count (parallel/shares.py)
 
     def __init__(self, pack, device="cuda", dtype=torch.bfloat16, kv_cache="bf16", tp=None):
         super().__init__()
@@ -131,13 +132,16 @@ class Qwen4Target(torch.nn.Module):
                 self.__dict__[n] = getattr(m, n)
         if m.spec_width:
             self.static_verify, self.static_commit = m.static_verify, m.static_commit
+            if m.commit_by_slots:
+                self.static_commit_slots, self.st_cslot = m.static_commit_slots, m.st_cslot
         if m.mtp is not None:
             self.static_propose, self.static_max_draft = m.static_propose, m.spec_max_draft
         self.static_capacity = m.static_capacity
 
     def static_free(self):
         self.m.static_free()
-        for n in self._ST + ("static_verify", "static_commit", "static_propose", "static_max_draft"):
+        for n in self._ST + ("static_verify", "static_commit", "static_propose", "static_max_draft",
+                             "static_commit_slots", "st_cslot"):
             self.__dict__.pop(n, None)
 
     def static_load(self, slot, state):
@@ -155,6 +159,25 @@ class Qwen4Target(torch.nn.Module):
         at most `steps` steps (n-gram_with_mtp); without: the MTP takes all max_draft steps."""
         from qv_band.models.qwen4.mtp import Qwen4MTP
         self.m.mtp = Qwen4MTP(self.m, steps=min(int(steps), int(max_draft)) if ngram else int(max_draft), ngram=ngram)
+        # QV_DRAFT_VOCAB=n (the launcher's DRAFT_VOCAB): greedy drafts are the argmax over token ids < n plus the added
+        # (special) tokens only -- a row subset of the packed lm_head, no extra memory (frequency-ranked draft vocabulary:
+        # BPE ids are ordered by merge rank). The target still verifies every token: acceptance changes, output does not.
+        nv = int(os.environ.get("QV_DRAFT_VOCAB", "0") or 0)
+        V = int(self.m.lm_head.out_features) if hasattr(self.m.lm_head, "out_features") else 0
+        if 0 < nv < V and hasattr(self.m.lm_head, "row_subset"):
+            dev = self.m.lm_head.min_s.device
+            extra = []
+            tj = os.path.join(self.m.pack, "tokenizer.json")
+            if os.path.exists(tj):                                   # the added (special) tokens: </think>, <|im_end|>, ...
+                import json
+                extra = sorted(int(t["id"]) for t in json.load(open(tj)).get("added_tokens", []) if nv <= int(t["id"]) < V)
+            ids = torch.cat([torch.arange(nv), torch.tensor(extra, dtype=torch.long)]).to(dev)
+            self.m.draft_ids = ids
+            self.m.draft_head = self.m.lm_head.row_subset(ids)
+            print(f"[draft] greedy drafts over {ids.numel()} of {V} tokens (ids < {nv} + {len(extra)} added)", flush=True)
+        elif nv:
+            print(f"[draft] QV_DRAFT_VOCAB={nv}: this lm_head ({type(self.m.lm_head).__name__}) has no row subset; "
+                  f"drafts over the whole vocabulary", flush=True)
         self.m.keep_tokens = bool(ngram)
         self.spec_max_draft = self.m.spec_max_draft = int(max_draft)
         self.m.spec_width = int(max_draft) + 1                  # verify rows per slot: the last token + the drafts
@@ -257,7 +280,7 @@ class Qwen4Adapter(ModelAdapter):
         t.stop_ids = set(eos if isinstance(eos, list) else [eos])
         t._qv_adapter = self
         t._qv_eos_ids = set(t.stop_ids)
-        t._qv_kv_desc = (("qvb8 (8-bit ids per 256-token block and channel)" if kv_cache == "qvb8" else str(dt).replace("torch.", ""))
+        t._qv_kv_desc = (("qvb8 (per 256-token block and head the certified width 6..16 bits within tau, on pages; min / step per channel)" if kv_cache == "qvb8" else str(dt).replace("torch.", ""))
                          + " on the sparse attention layers; Gated-DeltaNet states fp32")
         print(f">>> qwen4 target: {len(m0.layers)} layers, qvb8 linears + experts, {str(dt).replace('torch.', '')}, {cards}, "
               f"own forward, KV {kv_cache}, drafter {drafter}", flush=True)

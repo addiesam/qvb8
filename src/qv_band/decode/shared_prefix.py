@@ -108,6 +108,15 @@ def config_tag(*parts) -> str:
     return "qv_prefix_" + hashlib.blake2b(raw.encode(), digest_size=8).hexdigest()
 
 
+class Sealed:
+    """A tensor that never changes while this object lives (e.g. a closed KV segment held in host RAM): its first save
+    copies it into the pool, every later save of a prefix that holds the same object references that blob."""
+    __slots__ = ("t", "__weakref__")
+
+    def __init__(self, t):
+        self.t = t
+
+
 class SharedPrefixStore:
     def __init__(self, tag: str, size_bytes: int, config: str = ""):
         """tag: the pool's file name (the launcher's choice, shared by the servers it starts on this machine). config:
@@ -321,7 +330,6 @@ class SharedPrefixStore:
         Segments already in the pool (an earlier checkpoint of this prompt, or a restored prefix) are referenced, not
         copied. False when it does not fit."""
         from qv_band.kv.codec import BandedKV
-        from qv_band.decode.spec_decode import PackedState
         n = len(tokens)
         with self._locked():
             idx = self._load()
@@ -350,14 +358,19 @@ class SharedPrefixStore:
             return BandedKV(packed=tref(bk.packed, False), min_s=tref(bk.min_s, True), tau_s=tref(bk.tau_s, True),
                             bits=bk.bits, orig_shape=bk.orig_shape, orig_dtype=bk.orig_dtype, tau=bk.tau)
 
+        sealed_new = []
+
         def walk(o):
             if isinstance(o, BandedKV):
                 return bk_ref(o)
-            if isinstance(o, PackedState):
-                p = PackedState.__new__(PackedState)
-                p.__dict__.update(o.__dict__)
-                p.heads = [walk(h) for h in o.heads]
-                return p
+            if isinstance(o, Sealed):
+                own = self._own.get(o)
+                if own is not None and own[0] == pool_id and own[1] in live:
+                    reused.add(own[1])
+                    return own[2]
+                r = tref(o.t, False)
+                sealed_new.append((o, r))
+                return r
             if isinstance(o, torch.Tensor):
                 return tref(o, False)
             if isinstance(o, dict):
@@ -427,9 +440,6 @@ class SharedPrefixStore:
             if isinstance(o, BandedKV):
                 return BandedKV(packed=fix(o.packed), min_s=fix(o.min_s), tau_s=fix(o.tau_s), bits=o.bits,
                                 orig_shape=o.orig_shape, orig_dtype=o.orig_dtype, tau=o.tau)
-            if isinstance(o, PackedState):
-                o.heads = [fix(h) for h in o.heads]
-                return o
             if isinstance(o, dict):
                 return {k: fix(v) for k, v in o.items()}
             if isinstance(o, list):
@@ -441,6 +451,9 @@ class SharedPrefixStore:
         skel = fix(skel)
         # remember which live segments now have a copy in the pool: the next checkpoint of this prompt re-uses it
         self._remember(state, skel["state"], pool_id)
+        for o, r in sealed_new:
+            ref = refs_big[r[2]]
+            self._own[o] = (pool_id, ref.bid, ref)
         layout = pickle.dumps(skel, protocol=pickle.HIGHEST_PROTOCOL)
         with self._locked():
             idx = self._load()
@@ -522,7 +535,6 @@ class SharedPrefixStore:
         """-> (state, drafter, leased blob ids) with every tensor a VIEW of the pool (KV segment scales copied to `dev`),
         leased by this process until release(); None if the entry is gone."""
         from qv_band.kv.codec import BandedKV
-        from qv_band.decode.spec_decode import PackedState
         with self._locked():
             idx = self._load()
             e = idx["entries"].get(key)
@@ -567,13 +579,6 @@ class SharedPrefixStore:
                 od = cast if cast is not None and o.orig_dtype in (torch.float16, torch.bfloat16) else o.orig_dtype
                 return BandedKV(packed=walk(o.packed), min_s=walk(o.min_s), tau_s=walk(o.tau_s), bits=o.bits,
                                 orig_shape=o.orig_shape, orig_dtype=od, tau=o.tau)
-            if isinstance(o, PackedState):
-                p = PackedState.__new__(PackedState)
-                p.__dict__.update(o.__dict__)
-                p.heads = [walk(h) for h in o.heads]
-                if cast is not None and p.dtype in (torch.float16, torch.bfloat16):
-                    p.dtype = cast
-                return p
             if isinstance(o, dict):
                 return {k: walk(v) for k, v in o.items()}
             if isinstance(o, list):
@@ -704,14 +709,11 @@ def _dt_name(dt) -> str:
 
 def layout_to_json(o):
     from qv_band.kv.codec import BandedKV
-    from qv_band.decode.spec_decode import PackedState
     if isinstance(o, TensorRef):
         return {"T": [o.bid, o.off, list(o.shape), _dt_name(o.dtype), o.small]}
     if isinstance(o, BandedKV):
         return {"B": [layout_to_json(o.packed), layout_to_json(o.min_s), layout_to_json(o.tau_s), o.bits,
                       list(o.orig_shape), _dt_name(o.orig_dtype), o.tau]}
-    if isinstance(o, PackedState):
-        return {"P": [[layout_to_json(h) for h in o.heads], list(o.shape), _dt_name(o.dtype), list(o.bits), o.escaped]}
     if isinstance(o, torch.device):
         return {"D": str(o)}
     if isinstance(o, torch.dtype):
@@ -737,7 +739,6 @@ def _dtype(name: str):
 def layout_from_json(o, bid_map: dict):
     """The inverse of layout_to_json, with every blob id mapped to the receiver's (bid_map: sender bid -> local bid)."""
     from qv_band.kv.codec import BandedKV
-    from qv_band.decode.spec_decode import PackedState
     if isinstance(o, list):
         return [layout_from_json(v, bid_map) for v in o]
     if not isinstance(o, dict):
@@ -755,12 +756,6 @@ def layout_from_json(o, bid_map: dict):
         return BandedKV(packed=layout_from_json(packed, bid_map), min_s=layout_from_json(mn, bid_map),
                         tau_s=layout_from_json(st, bid_map), bits=int(bits), orig_shape=tuple(int(x) for x in shape),
                         orig_dtype=_dtype(dt), tau=float(tau))
-    if k == "P":
-        heads, shape, dt, bits, escaped = v
-        p = PackedState.__new__(PackedState)
-        p.heads = [layout_from_json(h, bid_map) for h in heads]
-        p.shape, p.dtype, p.bits, p.escaped = tuple(int(x) for x in shape), _dtype(dt), [int(b) for b in bits], int(escaped)
-        return p
     if k == "D":
         return torch.device(str(v))
     if k == "y":
@@ -948,15 +943,11 @@ def _uuid(self) -> str:
 def _refs_in(o, out: list) -> list:
     """Every TensorRef inside a layout object, in walk order."""
     from qv_band.kv.codec import BandedKV
-    from qv_band.decode.spec_decode import PackedState
     if isinstance(o, TensorRef):
         out.append(o)
     elif isinstance(o, BandedKV):
         for t in (o.packed, o.min_s, o.tau_s):
             _refs_in(t, out)
-    elif isinstance(o, PackedState):
-        for h in o.heads:
-            _refs_in(h, out)
     elif isinstance(o, dict):
         for v in o.values():
             _refs_in(v, out)
@@ -1129,13 +1120,6 @@ def _layout_from_json_ranges(o, mk_ref):
         return BandedKV(packed=_layout_from_json_ranges(packed, mk_ref), min_s=_layout_from_json_ranges(mn, mk_ref),
                         tau_s=_layout_from_json_ranges(st, mk_ref), bits=int(bits),
                         orig_shape=tuple(int(x) for x in shape), orig_dtype=_dtype(dt), tau=float(tau))
-    if isinstance(o, dict) and len(o) == 1 and "P" in o:
-        from qv_band.decode.spec_decode import PackedState
-        heads, shape, dt, bits, escaped = o["P"]
-        p = PackedState.__new__(PackedState)
-        p.heads = [_layout_from_json_ranges(h, mk_ref) for h in heads]
-        p.shape, p.dtype, p.bits, p.escaped = tuple(int(x) for x in shape), _dtype(dt), [int(x) for x in bits], int(escaped)
-        return p
     if isinstance(o, dict) and len(o) == 1 and "t" in o:
         return tuple(_layout_from_json_ranges(x, mk_ref) for x in o["t"])
     if isinstance(o, dict) and len(o) == 1 and "d" in o:

@@ -1,4 +1,4 @@
-"""DFlash block-diffusion drafters for the speculative harness in spec_decode.py:
+"""DFlash block-diffusion drafters for the speculative decoders:
 DFlash 2 (Inco AI, "DFlash 2: Keep Drafting Parallel", 2026) and the original
 DFlash (Chen et al., ICML 2026).
 
@@ -31,7 +31,7 @@ Correctness is the harness's job, as with every drafter: greedy verification
 is exact-match, so output is token-identical to plain greedy decoding. At
 temperature > 0 propose() returns the selector's real proposal distribution
 (full-vocab probabilities, mass on the 16 candidates) and sets
-`returns_probs`, so spec_decode uses it as p_draft directly instead of
+`returns_probs`, so the decoder uses it as p_draft directly instead of
 re-deriving one from logits.
 
     ./inference_qvb8.sh ./models/Qwen3.8-27B_qvb8_1e-3_bf16 \\
@@ -42,7 +42,6 @@ plain decoding on the bf16 packs):
 
     target pack                 drafter                      plain   DFlash
     Qwen3.8-27B qvb8 bf16       incoai/...-DFlash2 (v2)       2.7    8.5 tok/s
-    Qwen3.6-35B-A3B qvb8 fp16   incoai/...-DFlash2 (v2)      30.4   65.8 tok/s
     Qwen3.5-9B qvb8 bf16        z-lab/Qwen3.5-9B-DFlash (v1) 21.3   36.7 tok/s
 
 A qvb8 pack of the drafter (--draft-pack) cuts its weights to ~52-62% with
@@ -116,12 +115,12 @@ class _DynConv:
 
 
 class DFlashDrafter:
-    """Drafter interface as spec_decode expects it (needs_hidden, hidden,
+    """Drafter interface as the decoders expect it (needs_hidden, hidden,
     reset, append, propose, feedback), plus the two hooks that are specific
     to a multi-layer-context drafter:
 
       capture_layers           -- target decoder layer indices whose OUTPUTS
-                                  spec_decode concatenates per position;
+                                  the decoder concatenates per position;
       observe_features(p, f)   -- f[i] is that feature for absolute position
                                   p + i. Entries at >= p are dropped first, so
                                   a new request (p == 0), a reused prefix
@@ -134,7 +133,7 @@ class DFlashDrafter:
     unset, sliding layers are causal and full layers bidirectional.
     """
 
-    needs_hidden = True          # routes spec_decode through the hooked forward
+    needs_hidden = True          # the decoder captures the target layers
     returns_probs = True         # temperature>0 propose() yields probabilities
 
     def __init__(self, draft_dir: str, embed, lm_head, *, device="cuda",
@@ -247,7 +246,7 @@ class DFlashDrafter:
         self._reset_state()
 
     def _reset_state(self) -> None:
-        self.hidden = None       # set by spec_decode (needs_hidden); unused
+        self.hidden = None       # (needs_hidden); unused
         self.pos = 0             # absolute position of the NEXT token
         # Context K/V live in preallocated per-layer buffers (1, n_kv, cap, hd),
         # RoPE applied; the valid keys are [_off, _off + _n). Appending writes in
@@ -669,7 +668,8 @@ class NGramWithDFlashDrafter:
 
     def fork(self):
         from qv_band.decode.ngram_draft import NGramDrafter
-        ng = NGramDrafter(max_ctx=self.ngram.max_ctx, min_ctx=self.ngram.min_ctx)
+        ng = NGramDrafter(max_ctx=self.ngram.max_ctx, min_ctx=self.ngram.min_ctx,
+                          fallback=self.ngram.fallback)
         return NGramWithDFlashDrafter(ng, self.dflash.fork(), self.min_ngram)
 
     def export_state(self):
@@ -822,9 +822,6 @@ def build_dflash_drafter(model, draft_dir: str, device: str = "cuda",
     if (cfg.get("dflash_config") or {}).get("selected_prefix_code_bridge"):     # DSpine drafter (code bridge)
         from qv_band.decode.dspine_draft import DSpineDrafter
         cls = DSpineDrafter
-    elif "LiLiCorrDraftModel" in (cfg.get("architectures") or []):      # LiLiCorr drafter
-        from qv_band.decode.lilicorr_draft import LiLiCorrDrafter
-        cls = LiLiCorrDrafter
     else:
         cls = DFlashDrafter
     d = cls(draft_dir, model.get_input_embeddings(), model.get_output_embeddings(),
@@ -847,7 +844,7 @@ def build_dflash_drafter(model, draft_dir: str, device: str = "cuda",
     if cfg.get("vocab_size") not in (None, model.config.vocab_size):
         raise ValueError(f"vocab mismatch: draft {cfg.get('vocab_size')} vs "
                          f"target {model.config.vocab_size}")
-    print(f"{ {3: 'LiLiCorr', 4: 'DSpine'}.get(d.version, 'DFlash%d' % d.version)} drafter: {d.param_bytes/1e9:.2f} GB on {device}, block "
+    print(f"{ {4: 'DSpine'}.get(d.version, 'DFlash%d' % d.version)} drafter: {d.param_bytes/1e9:.2f} GB on {device}, block "
           f"{d.block_size}, target layers {d.capture_layers}", flush=True)
     return d
 
@@ -858,8 +855,9 @@ build_dflash2_drafter = build_dflash_drafter
 
 
 def build_ngram_dflash_drafter(model, draft_dir: str, device: str = "cuda",
-                               pack_dir: str | None = None, max_ctx: int = 4, min_ngram: int = 1):
-    """DFlash (v1 / v2 / LiLiCorr) drafter wrapped with an n-gram lookup of `max_ctx` tokens of context."""
-    from qv_band.decode.ngram_draft import NGramDrafter
+                               pack_dir: str | None = None, max_ctx: int = 4, min_ngram: int = 1,
+                               min_match: int | None = None):
+    """DFlash (v1 / v2) drafter wrapped with an n-gram lookup of `max_ctx` tokens of context."""
+    from qv_band.decode.ngram_draft import make_ngram_drafter
     d = build_dflash_drafter(model, draft_dir, device=device, pack_dir=pack_dir)
-    return NGramWithDFlashDrafter(NGramDrafter(max_ctx=max_ctx), d, min_ngram)
+    return NGramWithDFlashDrafter(make_ngram_drafter(max_ctx, min_match), d, min_ngram)

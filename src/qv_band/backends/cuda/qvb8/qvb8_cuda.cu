@@ -516,8 +516,14 @@ static void qvb8_check_ids_aligned(const torch::Tensor& ids) {
 // (true_value - banded_value) * X[c] for each escaped element. They are
 // sparse (0 of 27.8 B weights on the real 27B at tau=1e-3), so this kernel
 // usually launches over an empty index list.
+__device__ __forceinline__ float qv_xf(half x) { return __half2float(x); }
+__device__ __forceinline__ float qv_xf(float x) { return x; }
+
+// Row blockIdx.y of X (M, P) and Y (M, ldy): one launch corrects every row (a verify's M rows were M launches). X is
+// the fp16 activation or the GEMV's fp32 copy of it (the same fp16-narrowed numbers): the same sums either way.
+template <typename XT>
 __global__ void qvb8_fix_escapes(
-    const half*    __restrict__ X,
+    const XT*      __restrict__ X,
     const uint8_t* __restrict__ ids,
     const float*   __restrict__ min_s,
     const uint8_t* __restrict__ row_nbits,
@@ -526,9 +532,11 @@ __global__ void qvb8_fix_escapes(
     const float*   __restrict__ esc_vals,   // the exact value
     float*         __restrict__ Y,
     const float*   __restrict__ tau_s,     // (Q)
-    int P, int64_t n_esc) {
+    int P, int64_t n_esc, int64_t ldy = 0) {
     // esc_idx is sorted (QVBandLinearV8): the thread at the first escape of an output q adds all of q's escapes in
     // order, then writes once -- no atomics, bit-reproducible (several escapes can share an output)
+    X += (size_t)blockIdx.y * P;
+    Y += (size_t)blockIdx.y * ldy;
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_esc) return;
     const int64_t q = esc_idx[i] / P;
@@ -539,7 +547,7 @@ __global__ void qvb8_fix_escapes(
         int nb = row_nbits[q];
         uint32_t id = load_field(ids, row_bit_off[q] + (int64_t)c * nb, nb);
         float banded = fmaf((float)id, tau_s[q], min_s[q]);
-        a += __half2float(X[c]) * (esc_vals[e] - banded);
+        a += qv_xf(X[c]) * (esc_vals[e] - banded);
     }
     Y[q] += a;
 }
@@ -564,7 +572,7 @@ __global__ void qvb8_decode_all(
 }
 
 // Fast full decode (2026-10-16). The per-element kernel above gives each thread ONE weight: a 64-bit
-// division to find its row, four byte loads for one field, and a 2-byte store, which held a Qwen-Image
+// division to find its row, four byte loads for one field, and a 2-byte store, which held a large model
 // forward's 20.4 G-weight decode to ~150 GB/s. Here a thread decodes EIGHT consecutive weights of a row:
 // eight NB-bit fields are exactly NB bytes (rows are byte-aligned when P % 8 == 0, the v3 GEMV invariant),
 // read as three aligned 32-bit words and unpacked with compile-time shifts (field_of), and the eight
@@ -638,7 +646,7 @@ __global__ void __launch_bounds__(256) qvb8_decode_all_v3(
 
 // Byte-aligned rows and 16-byte stores need P % 8 == 0 and a 4-byte-aligned ids base (as the v3 GEMV).
 // Otherwise the per-element kernel runs (the only remaining use of it). Verified bit-identical to the
-// per-element kernel on every packed linear of Qwen-Image, Z-Image, Wan2.2 T2V/S2V, Sonic and Qwen3.5-9B.
+// per-element kernel on every packed linear of the tested models.
 static bool qvb8_decode_v3_ok(const torch::Tensor& ids, int64_t P) {
     return (P % 8) == 0 && (reinterpret_cast<uintptr_t>(ids.data_ptr<uint8_t>()) & 3u) == 0;
 }
@@ -743,10 +751,10 @@ static int qvb8_gemv_max_m() {
 // fp32 -> fp16 that SATURATES instead of overflowing to inf.
 //
 // The ACTIVATION side needs the range guard the weight side gets from the
-// codec, and fp16 has no overflow margin: a Z-Image
+// codec, and fp16 has no overflow margin: a test model
 // layers.14.feed_forward.w2 input measured absmax 65920 (> fp16's 65504),
 // so a plain narrowing turned that whole token row into +inf -- 3840 of
-// 31703040 outputs non-finite, which the VAE decode turned into NaN and the
+// 31703040 outputs non-finite, which the next stage turned into NaN and the
 // final uint8 cast into an all-black 1024x1024 image.
 //
 // Saturating costs nothing: it is two ALU ops inside the cast that was
@@ -755,7 +763,7 @@ static int qvb8_gemv_max_m() {
 // produced. The alternative -- an exact power-of-two rescale with the scale
 // undone on the output -- is exact for the out-of-range values too, but
 // measurably too expensive here: a reduction plus four extra passes over
-// X/Y measured +16% wall clock on the Z-Image 1024x1024 run (5.01s vs
+// X/Y measured +16% wall clock on a 1024x1024 run (5.01s vs
 // 4.29s per step), on a pipeline that is memory-bandwidth bound.
 //
 // Written as comparisons rather than fminf/fmaxf on purpose: CUDA's
@@ -769,7 +777,7 @@ static int qvb8_gemv_max_m() {
 // activation an order of magnitude out of range would be a wrong answer
 // instead of the right one -- but it is inf under the plain cast, which
 // destroys the whole row and then the image, and nothing measured on this
-// box (diffusion or LLM) has come close to that.
+// box has come close to that.
 __device__ __forceinline__ half sat_half(float v) {
     return __float2half_rn(v > 65504.0f ? 65504.0f
                           : v < -65504.0f ? -65504.0f : v);
@@ -806,7 +814,7 @@ static torch::Tensor saturating_half(const torch::Tensor& X) {
     // change in value or range -- fp16 cannot be over/under-represented by
     // going through fp32.
     //
-    // Measured with nsys on the M>8 prefill path (Sonic's biggest linear,
+    // Measured with nsys on the M>8 prefill path (the biggest linear tested,
     // Q=1280, P=23040, M=2048), four kernels ran per forward:
     //     nvjet_..._TNNN  (the GEMM)      1.96 ms   needed
     //     qvb8_decode_all                 0.53 ms   needed
@@ -1200,7 +1208,7 @@ torch::Tensor qvb8_gemv_multi_forward(torch::Tensor X, torch::Tensor ids,
     const bool v3 = (P % 8) == 0 && (reinterpret_cast<uintptr_t>(ids.data_ptr<uint8_t>()) & 3u) == 0;
     torch::Tensor Xf32, Xh;
     if (v3) Xf32 = saturating_float(X);
-    if (!v3 || esc_idx.numel() > 0) Xh = saturating_half(X);
+    if (!v3) Xh = saturating_half(X);                   // (escapes read the fp32 copy on the v3 path)
     const int S = qvb8_split_for(Q, P);
     torch::Tensor Ypart;
     float* ydst = Y.data_ptr<float>();
@@ -1271,20 +1279,22 @@ torch::Tensor qvb8_gemv_multi_forward(torch::Tensor X, torch::Tensor ids,
     }
 
     if (esc_idx.numel() > 0) {
-        // One escape-correction pass per input row, reusing the M=1 kernel's
-        // correction so the fix lives in one place.
+        // every input row in one launch (grid y = row); the v3 path's fp32 copy holds the fp16-narrowed values
         const int T = 256;
         const int64_t n_esc = esc_idx.numel();
-        for (int64_t i = 0; i < M; ++i) {
-            auto Yi = Y.select(0, i);
-            qvb8_fix_escapes<<<(int)((n_esc + T - 1) / T), T, 0,
-                               at::cuda::getCurrentCUDAStream()>>>(
-                (const half*)Xh.select(0, i).contiguous().data_ptr<at::Half>(),
-                ids.data_ptr<uint8_t>(), min_s.data_ptr<float>(),
+        dim3 eg((unsigned)((n_esc + T - 1) / T), (unsigned)M);
+        if (v3)
+            qvb8_fix_escapes<float><<<eg, T, 0, at::cuda::getCurrentCUDAStream()>>>(
+                Xf32.data_ptr<float>(), ids.data_ptr<uint8_t>(), min_s.data_ptr<float>(),
                 row_nbits.data_ptr<uint8_t>(), row_bit_off.data_ptr<int64_t>(),
                 esc_idx.data_ptr<int64_t>(), esc_vals.data_ptr<float>(),
-                Yi.data_ptr<float>(), tau_s.data_ptr<float>(), (int)P, n_esc);
-        }
+                Y.data_ptr<float>(), tau_s.data_ptr<float>(), (int)P, n_esc, Q);
+        else
+            qvb8_fix_escapes<half><<<eg, T, 0, at::cuda::getCurrentCUDAStream()>>>(
+                (const half*)Xh.data_ptr<at::Half>(), ids.data_ptr<uint8_t>(), min_s.data_ptr<float>(),
+                row_nbits.data_ptr<uint8_t>(), row_bit_off.data_ptr<int64_t>(),
+                esc_idx.data_ptr<int64_t>(), esc_vals.data_ptr<float>(),
+                Y.data_ptr<float>(), tau_s.data_ptr<float>(), (int)P, n_esc, Q);
     }
     return Y;
 }
@@ -1671,7 +1681,7 @@ static torch::Tensor qvb8_forward_impl(torch::Tensor X, torch::Tensor ids,
     // but its OUTPUT -- and therefore its accumulator width -- is fp32.
     //
     // Why: torch::matmul on two fp16 tensors returns fp16, and an fp16
-    // result saturates at 65504. A Z-Image noise_refiner to_out projection
+    // result saturates at 65504. One output projection
     // feeds this with activations whose absmax is ~264; the products exceed
     // fp16's range and the WHOLE output row came back +inf (measured: 2 of
     // 8192 token rows, 8192 non-finite values), which then poisons the whole
@@ -1722,10 +1732,10 @@ static torch::Tensor qvb8_forward_impl(torch::Tensor X, torch::Tensor ids,
     //
     // The operands themselves are narrowed by sat_half, NOT by
     // `.to(torch::kHalf)`: fp16 has no overflow margin for the ACTIVATION
-    // either, and a Z-Image layers.14.feed_forward.w2 input measured
+    // either, and one MLP input measured
     // absmax 65920 (> fp16's 65504). The plain cast saturated that whole
     // token row to +inf -- 3840 of 31703040 outputs non-finite, which the
-    // VAE decode turned into NaN and the final uint8 cast into an all-black
+    // next stage turned into NaN and the final uint8 cast into an all-black
     // 1024x1024 image. Saturating there costs nothing (two ALU ops inside
     // the cast that was already happening) and is bit-identical for every
     // value that fits fp16.
@@ -1738,7 +1748,7 @@ static torch::Tensor qvb8_forward_impl(torch::Tensor X, torch::Tensor ids,
     // so the ONLY thing this decides is the dtype of the stored result -- and
     // fp16 tops out at 65504. A token row whose true sum crosses that came
     // back +inf and NaN-poisoned a whole image (see the M>8 comment above for
-    // the Z-Image incident: absmax ~264 on the activations feeding the
+    // the incident: absmax ~264 on the activations feeding the
     // offending projection). fp32 stores nothing, so it cannot fail that way.
     //
     // It is also not slower. fp16 was tried as the default on the theory that
@@ -1841,7 +1851,7 @@ torch::Tensor qvb8_forward_half(torch::Tensor X, torch::Tensor ids,
 }
 
 // Full dense decode straight to bf16, for callers whose MODEL precision is
-// bf16 (diffusion transformers: Qwen-Image, Z-Image). The fp32 band value
+// bf16 (large models). The fp32 band value
 // fma(id, tau, min) is rounded ONCE to bf16 (round-to-nearest-even), not via
 // fp16, so there is no double rounding.
 //

@@ -24,8 +24,7 @@ def tensor_key_to_module(key: str) -> str:
     """
     if key.endswith(".weight"):
         key = key[: -len(".weight")]
-    for pfx, repl in (("language_model.backbone.", "model."),    # Nemotron-H Omni: backbone == the text model
-                      ("model.language_model.", "model."), ("language_model.", "")):
+    for pfx, repl in (("model.language_model.", "model."), ("language_model.", "")):
         if key.startswith(pfx):
             return repl + key[len(pfx):]
     return key
