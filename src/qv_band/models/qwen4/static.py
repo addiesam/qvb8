@@ -295,8 +295,10 @@ class StaticMixin:
     """Methods of Qwen4Model for engine/static_decode.StaticStepper (the Target forwards them)."""
 
     def _one_card(self):
-        if getattr(self, "stages", None):
-            raise RuntimeError("layers on another machine: decode runs eagerly (a CUDA graph cannot span machines)")
+        if getattr(self, "stages", None) and (getattr(self, "pl", None) is not None
+                                              or any(P.table.on_host for P in self.ple.values())):
+            raise RuntimeError("layers on another machine together with a layer split or a host n-gram table here: "
+                               "decode runs eagerly")
         if getattr(self, "pl", None) is not None and any(P.table.on_host for P in self.ple.values()):
             raise RuntimeError("layer split over cards with the n-gram table off the card: not supported together")
 
@@ -359,6 +361,10 @@ class StaticMixin:
         self.st_delta = torch.zeros(slots, dtype=torch.long, device=dev)        # rotary offset after images
         self.st_logits = torch.zeros(slots, c["vocab"], dtype=torch.float32, device=dev)
         self.st_h = torch.zeros(slots, Wmax, c["hc"] * c["hidden"], dtype=dt, device=dev)   # each cell's streams
+        # the layers a drafter plug-in reads (set_capture): each cell's rows of them, on the layer's card
+        self.st_hpos = [0] * slots
+        self.st_cap = {i: torch.zeros(slots, Wmax, c["hc"] * c["hidden"], dtype=dt, device=getattr(self.L.get(i), "dev", dev))
+                       for i in getattr(self, "capture", []) if i in self.L or i == c["layers"]}
         self._plain = (torch.arange(slots, device=dev), torch.zeros(slots, dtype=torch.long, device=dev))
         if TV:
             Rm = slots * TV
@@ -397,6 +403,16 @@ class StaticMixin:
             self.ng_ids = torch.zeros(Rmax, heads, dtype=torch.long).pin_memory()
             self.h_mid = torch.zeros(Rmax, c["hc"] * c["hidden"], dtype=dt, device=dev)
             self._g, self._gpool = {}, {}
+        if getattr(self, "stages", None):                      # the first layers on other machines: each step calls
+            Rmax = max(slots, slots * TV)                       # them (outside any graph), then one graph of the
+            self._part_first = min(L.i for L in self.layers)    # local layers from their output (h_mid)
+            self.h_mid = torch.zeros(Rmax, c["hc"] * c["hidden"], dtype=dt, device=dev)
+            self._g, self._gpool = {}, {}
+            self._ssid = [None] * slots                         # each slot's request on the stages (StageRef)
+            self._spos = [0] * slots                            # its position (what the stages have read)
+            self._sver = None                                   # the last verify's slots, not yet committed
+        elif self._hostng:
+            self._part_first = self._ple_first
         if getattr(self, "pl", None) is not None:
             self._pipe_init(slots, TV)
         by = self._static_bytes_by_card(slots, max_len)
@@ -406,11 +422,19 @@ class StaticMixin:
     def static_free(self):
         for n in ("sx", "sple", "smtp", "ng_stage", "ng_pin", "ng_ids", "h_mid", "_g", "_mir", "_segs", "_hbuf", "st_tok", "st_active", "st_pos", "st_delta", "st_logits", "st_h", "st_vtok", "st_vslot",
                   "st_vj", "st_vrow", "st_vstart", "st_acc", "st_vlogits", "st_mpos", "st_mh", "st_mtok", "st_pslot",
-                  "st_panchor", "st_draft", "st_dprob", "st_ddist", "st_hist", "_plain"):
+                  "st_panchor", "st_draft", "st_dprob", "st_ddist", "st_hist", "_plain", "_ssid", "_spos", "_sver", "st_cap", "st_hpos"):
             self.__dict__.pop(n, None)
+
+    def static_release(self, slot):
+        """A finished slot: its request's state on the stages is dropped (the refs go)."""
+        if getattr(self, "_ssid", None) is not None:
+            self._ssid[slot] = None
 
     def static_load(self, slot, st):
         pos = st["pos"]
+        self.st_hpos[slot] = int(pos)                        # the slot's position on the host (static_captured)
+        if getattr(self, "_ssid", None) is not None:
+            self._ssid[slot], self._spos[slot] = list(st["_stage"]), int(pos)   # (the refs: they keep it there)
         for L in self.layers:
             if L.kind == "linear_attention":
                 self.sx[L.i].load(slot, st[L.i])
@@ -435,7 +459,7 @@ class StaticMixin:
         """part None: the whole forward. A table in host RAM runs it in two parts around the n-gram layer: "A" the
         embedding and the layers before it (h -> self.h_mid), "B" the rest (the rows fetched in self.ng_stage)."""
         pos0 = self.st_pos
-        first = self._ple_first if part is not None else 0
+        first = self._part_first if part is not None else 0
         if part == "B":
             h = self.h_mid[: rows.R]
             layers = [L for L in self.layers if L.i >= first]
@@ -451,6 +475,8 @@ class StaticMixin:
             h = GatedResidual.add(h, y, inj)
             x, inj = L.mlp_hc.mix(h)
             h = GatedResidual.add(h, L.moe(x, rows.active), inj)
+            if L.i in self.st_cap:
+                self.st_cap[L.i][:, : rows.W].copy_(rows.grid(h))
         if part == "A":
             self.h_mid[: rows.R].copy_(h)
             return
@@ -458,6 +484,8 @@ class StaticMixin:
         if self.mtp is not None:
             self.st_mtok[:, : rows.W].copy_(rows.grid(toks))
         out, _ = self.mixer.mix(h)
+        if self.cfg["layers"] in self.st_cap:                # the final norm's output (a drafter reads it)
+            self.st_cap[self.cfg["layers"]][:, : rows.W].copy_(rows.grid(out.repeat(1, self.cfg["hc"])))
         logits_out.copy_(self.lm_head(out).float())
 
     def _commit(self, keep, W, gdn=True, absorb=None):
@@ -527,7 +555,76 @@ class StaticMixin:
             self.ng_stage[:R].copy_(self.ng_pin[:R], non_blocking=True)
         self._graph((key, "B", R), part_b)
 
+    # --- the first layers on other machines (stages): their call, then the local graph
+    def _stage_undo(self):
+        """A verify that was not committed (the stepper measures verify costs): the stages drop its rows."""
+        if self._sver:
+            for sl in self._sver:
+                for c, ref in zip(self.stages, self._ssid[sl]):
+                    c.call("keep", {"sid": ref.sid, "keep": 0})
+        self._sver = None
+
+    def _stage_call(self, toks, slot_rows, record):
+        """slot_rows [(slot, row indices)] in row order: the stages' output streams of those rows -> h_mid."""
+        self._stage_undo()
+        self.h_mid.zero_()
+        live = [(sl, ix) for sl, ix in slot_rows if ix and self._ssid[sl] is not None]   # (warm-up: no request)
+        if not live:
+            return
+        idx = [i for _, ix in live for i in ix]
+        ids = toks.index_select(0, torch.tensor(idx, device=toks.device))
+        h = self.embed(ids).to(self.dt).repeat(1, self.cfg["hc"])
+        for k, c in enumerate(self.stages):
+            metas = [{"sid": self._ssid[sl][k].sid, "pos": self._spos[sl], "T": len(ix), "record": record,
+                      "delta": int(self.st_delta[sl])} for sl, ix in live]
+            h = c.forward(metas, h, ids, {}, device=self.device).to(self.dt)
+        self.h_mid.index_copy_(0, torch.tensor(idx, device=self.device), h)
+        if record:
+            self._sver = [sl for sl, _ in live]
+
+    def _stage_step(self):
+        S = self.st_tok.shape[0]
+        act = self.st_active.cpu().tolist()
+        self._stage_call(self.st_tok, [(sl, [sl] if act[sl] else []) for sl in range(S)], False)
+        for sl in range(S):
+            self._spos[sl] += int(act[sl])
+
+        def b():
+            slot, j = self._plain
+            r = Rows(slot, j, self.st_pos + j, 1, S, self.st_active)
+            r.advance = self.st_active
+            self._rows_forward(self.st_tok, r, self.st_logits, part="B")
+            self._commit(self.st_active.long(), 1, gdn=False)
+        self._graph(("step", "B", S), b)
+
+    def _stage_verify(self, R):
+        S, W = self.st_pos.shape[0], self.Wmax
+        slot, row, act = self.st_vslot[:R].cpu().tolist(), self.st_vrow[:R].cpu().tolist(), self.st_active.cpu().tolist()
+        by = {}
+        for i, (sl, ok) in enumerate(zip(slot, row)):
+            if ok and act[sl]:
+                by.setdefault(sl, []).append(i)
+        self._stage_call(self.st_vtok[:R], sorted(by.items(), key=lambda kv: kv[1][0]), True)
+
+        def b():
+            sl_, j = self.st_vslot[:R], self.st_vj[:R]
+            r = Rows(sl_, j, self.st_pos[sl_] + j, W, S, self.st_vrow[:R] & self.st_active[sl_])
+            self._rows_forward(self.st_vtok[:R], r, self.st_vlogits[:R], part="B")
+        self._graph(("verify", "B", R), b)
+        self._lastW = W
+
+    def _stage_commit(self):
+        self._graph(("commit",), self._static_commit)
+        acc = (self.st_acc * self.st_active.long()).cpu().tolist()
+        for sl in self._sver or []:
+            for c, ref in zip(self.stages, self._ssid[sl]):
+                c.call("keep", {"sid": ref.sid, "keep": int(acc[sl])})
+            self._spos[sl] += int(acc[sl])
+        self._sver = None
+
     def static_step(self):
+        if getattr(self, "stages", None):
+            return self._stage_step()
         if getattr(self, "pl", None) is not None:
             return self._pipe_run("step", self.st_tok.shape[0])
         if getattr(self, "_hostng", False):
@@ -550,6 +647,8 @@ class StaticMixin:
         return self._static_step()
 
     def static_verify(self, R):
+        if getattr(self, "stages", None):
+            return self._stage_verify(R)
         if getattr(self, "pl", None) is not None:
             return self._pipe_run("verify", R)
         if getattr(self, "_hostng", False):
@@ -564,6 +663,8 @@ class StaticMixin:
         return self._static_verify(R)
 
     def static_commit(self):
+        if getattr(self, "stages", None):
+            return self._stage_commit()
         if getattr(self, "pl", None) is not None:
             return self._pipe_commit()
         if getattr(self, "_hostng", False):
@@ -571,7 +672,8 @@ class StaticMixin:
         return self._static_commit()
 
     def static_propose(self, n, sp=None):
-        if (getattr(self, "_hostng", False) or getattr(self, "pl", None) is not None) and not (sp is not None and any(sp)):
+        if ((getattr(self, "_hostng", False) or getattr(self, "pl", None) is not None or getattr(self, "stages", None))
+                and not (sp is not None and any(sp))):
             return self._graph(("propose", n), lambda: self._static_propose(n))
         return self._static_propose(n, sp)
 
@@ -642,6 +744,8 @@ class StaticMixin:
             h = GatedResidual.add(h, y, inj)
             x, inj = L.mlp_hc.mix(h)
             h = GatedResidual.add(h, L.moe(x, rows.active), inj)
+            if L.i in self.st_cap:
+                self.st_cap[L.i][:, : rows.W].copy_(rows.grid(h))
         if kind == "step":
             keep = m["active"].long()
             for L in Ls:
@@ -656,6 +760,8 @@ class StaticMixin:
         if self.mtp is not None:
             self.st_mtok[:, : rows.W].copy_(rows.grid(toks))
         out, _ = self.mixer.mix(h)
+        if self.cfg["layers"] in self.st_cap:                # the final norm's output (a drafter reads it)
+            self.st_cap[self.cfg["layers"]][:, : rows.W].copy_(rows.grid(out.repeat(1, self.cfg["hc"])))
         (self.st_logits if kind == "step" else self.st_vlogits[:R]).copy_(self.lm_head(out).float())
         if kind == "step":
             keep = self.st_active.long()
@@ -716,7 +822,7 @@ class StaticMixin:
     @property
     def commit_by_slots(self) -> bool:
         """The stepper may commit with static_commit_slots (one graph per number of slots that keep tokens)."""
-        return getattr(self, "pl", None) is None and not getattr(self, "_hostng", False)
+        return getattr(self, "pl", None) is None and not getattr(self, "_hostng", False) and not getattr(self, "stages", None)
 
     def static_commit_slots(self, A):
         """static_commit, the MTP absorbing only the A slots in st_cslot[:A] (A * W rows instead of slots * W: the

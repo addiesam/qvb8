@@ -18,6 +18,11 @@ Performance features (all on by default, see EngineConfig):
 Checkpoints: a draft DIRECTORY (config.json + model.safetensors [+ vocab.safetensors]), a FAMILY
 directory (format deeponet-drafter/family-1: one core, one adapter + draft vocabulary per target, chosen by the target's
 hidden size, layers and vocabulary), or a legacy training checkpoint (drafter.pt, or a run dir holding one).
+
+The target: an HF module stack (embedding, lm_head, config), or any target whose adapter gives a DRAFT VIEW
+(target.draft_view(), engine/adapter.py): hidden_size, n_layers, vocab_size, device, embed(ids), head(x),
+features(raw rows) -> [T, len(capture_layers) * hidden_size], and for a "table"-keyed drafter table_dim, ctx_len, eos,
+table_rows(hist [B, ctx_len + 1]) -> [B, table_dim] (the target's frozen n-gram rows of the next input token).
 """
 from __future__ import annotations
 from qv_band.backends import device as qdev
@@ -135,19 +140,38 @@ class DeepONetEngineDrafter:
     block_size = property(lambda self: self.K + 1)         # [last_token + K drafts], as DFlash
 
     def __init__(self, path, model, device="cuda", dtype=torch.bfloat16, engine: dict | None = None):
-        from qv_band.engine.adapter import physical_layer_count, slots_of_layers
-        tc = model.config.get_text_config()
-        n_layers = physical_layer_count(model)              # the checkpoint's layers (a looped model has more slots)
-        meta, state, vocab = load_checkpoint(path, (tc.hidden_size, n_layers, tc.vocab_size))
-        validate(meta, state, tc.hidden_size, n_layers, tc.vocab_size, vocab)
-        self.path, self.meta = path, meta
+        view = model.draft_view() if callable(getattr(model, "draft_view", None)) else None
+        if view is not None:                                # a target with its own forward: its adapter's facts
+            H, n_layers, V = view.hidden_size, view.n_layers, view.vocab_size
+            device = getattr(view, "device", None) or device
+        else:
+            from qv_band.engine.adapter import physical_layer_count
+            tc = model.config.get_text_config()
+            H, n_layers, V = tc.hidden_size, physical_layer_count(model), tc.vocab_size   # (a looped model: more slots)
+        meta, state, vocab = load_checkpoint(path, (H, n_layers, V))
+        validate(meta, state, H, n_layers, V, vocab)
+        key = meta.get("key", "none")
+        self.n_table = 0
+        if key == "table":                                  # the target's frozen n-gram rows of the next input token
+            if view is None or not getattr(view, "table_dim", 0):
+                raise ValueError("this DeepONet drafter uses the target's n-gram table: the target's adapter has none")
+            if meta.get("table_dim", view.table_dim) != view.table_dim:
+                raise ValueError(f"DeepONet table width {meta.get('table_dim')} != the target's {view.table_dim}")
+            self.n_table = view.table_dim
+        elif key != "none":
+            raise ValueError(f"this DeepONet drafter uses a {key!r} key, which no target supplies")
+        self.view, self.path, self.meta = view, path, meta
         self.cfg = EngineConfig.resolve({**(meta.get("engine") or {}), **(engine or {})})
         self.returns_probs = self.cfg.sample_draft
-        self.capture_layers = slots_of_layers(model, meta["capture_layers"])     # checkpoint layer -> execution slot
+        if view is not None:
+            self.capture_layers = list(meta["capture_layers"])
+        else:
+            from qv_band.engine.adapter import slots_of_layers
+            self.capture_layers = slots_of_layers(model, meta["capture_layers"])     # checkpoint layer -> execution slot
         if self.capture_layers != list(meta["capture_layers"]):
             print(f"DeepONet drafter: layers {list(meta['capture_layers'])} are execution slots {self.capture_layers} "
                   f"of this model's loop", flush=True)
-        self.K, self.W, self.H = meta["K"], meta["W"], tc.hidden_size
+        self.K, self.W, self.H = meta["K"], meta["W"], H
         self.n_far, self.FAR = meta.get("n_far", 0), list(meta.get("far", []))
         dev = torch.device(device)
         if dev.type == "cuda" and dev.index is None:
@@ -158,9 +182,12 @@ class DeepONetEngineDrafter:
         else:
             self.net = DeepONetDrafter(len(self.capture_layers) * self.H, self.H, K=self.K, W=self.W, d=meta["d"],
                                        hid=meta["hid"], n_branch=meta["n_branch"], n_refine=meta["n_refine"],
-                                       n_far=self.n_far, row=meta.get("row"))
+                                       n_far=self.n_far, row=meta.get("row"), n_table=self.n_table)
         self.net.load_state_dict(state); self.net.to(dev, dtype).eval().requires_grad_(False)
-        self.embed, self.lm_head = model.get_input_embeddings(), model.get_output_embeddings()
+        if view is not None:
+            self.embed, self.lm_head, self.features = view.embed, view.head, view.features
+        else:
+            self.embed, self.lm_head, self.features = model.get_input_embeddings(), model.get_output_embeddings(), None
         self.keep = self.W + 16 + (max(self.FAR) if self.n_far else 0)   # fixed-size row window: O(1) memory and work
         self.vocab_ids = self.W_sub = None
         if vocab is not None:
@@ -196,10 +223,13 @@ class DeepONetEngineDrafter:
         self.pos = 0                    # absolute position of the NEXT token
         self._rows, self._end = None, 0 # feature rows (<= keep), the last one is position _end - 1
         self._last = None               # last emitted token (what the next propose() drafts after)
+        self._toks = []                 # (table key) the last committed tokens: the n-gram context
         self._ema, self._skipped = 0.5, 0
         self._pf = None                 # prefetched draft: (key, outputs, graph generation)
         self.blocks = self.prefetch_hits = self.prefetch_misses = 0
 
+    last_chances = None                 # each draft's top probability, after propose() (engine/spec.plugin_drafts plans by it)
+    caller_plans = False                # set by a caller that cuts the drafts itself by last_chances: no own back-off / cut
     whole_blocks = False                # set by a caller that verifies only whole blocks (the TP graphs): k drafts or none
 
     def fork(self):
@@ -234,7 +264,10 @@ class DeepONetEngineDrafter:
             self._rows, self._end = None, first_pos
         self._pf = None
         if n:
-            f = feats[-self.keep:].to(self.device, self.dtype)
+            f = feats[-self.keep:]
+            if self.features is not None:               # the target's raw rows -> the rows the drafter was trained on
+                f = self.features(f)
+            f = f.to(self.device, self.dtype)
             self._rows = f if self._rows is None else torch.cat([self._rows, f])[-self.keep:]
             self._end = first_pos + n
         self._prefetch()
@@ -243,10 +276,14 @@ class DeepONetEngineDrafter:
         self.pos = self._end or len(tokens)
         self._last = int(tokens[-1]) if len(tokens) else None
         self._pf = None
+        if self.n_table:
+            self._toks = [int(t) for t in list(tokens)[-self.view.ctx_len - 1:]]
 
     def append(self, tok):
         self.pos += 1
         self._last = int(tok)
+        if self.n_table:
+            self._toks = (self._toks + [int(tok)])[-self.view.ctx_len - 1:]
         self._prefetch()
 
     def feedback(self, n_accepted, n_proposed):
@@ -257,7 +294,9 @@ class DeepONetEngineDrafter:
     def propose(self, last_token, k, temperature=0.0, top_k=0, top_p=1.0):
         if k <= 0 or self._rows is None or self._end != self.pos - 1:   # features must end right before last_token
             return [], None
-        if self._ema < self.cfg.min_acc:                # drafting is a net loss right now: plain step, probe now and then
+        if self.caller_plans:
+            pass
+        elif self._ema < self.cfg.min_acc:              # drafting is a net loss right now: plain step, probe now and then
             self._skipped += 1
             if self._skipped % self.cfg.probe:
                 self._pf = None
@@ -266,14 +305,16 @@ class DeepONetEngineDrafter:
             k = min(k, 3)
         key = (self.pos, int(last_token))
         if self._pf is not None and self._pf[0] == key and self._pf[2] == self._gshared.get("gen"):
-            logits, toks, keff = self._pf[1]; self.prefetch_hits += 1
+            logits, toks, keff, conf = self._pf[1]; self.prefetch_hits += 1
         else:
-            logits, toks, keff = self._run(*self._inputs(int(last_token))); self.prefetch_misses += 1
+            logits, toks, keff, conf = self._run(*self._inputs(int(last_token))); self.prefetch_misses += 1
         self._pf = None
-        info = torch.cat([toks, keff[None]]).tolist()   # ONE device->host copy per draft
-        toks_l, k_eff = info[:-1], int(info[-1])
+        K = toks.shape[0]                               # ONE device->host copy per draft: ids, chances, k_eff
+        info = torch.cat([toks.double(), conf.double(), keff[None].double()]).tolist()
+        toks_l, k_eff = [int(x) for x in info[:K]], int(info[-1])
+        self.last_chances = info[K:2 * K]
         self.blocks += 1
-        if self.cfg.surv > 0:
+        if self.cfg.surv > 0 and not self.caller_plans:
             if k_eff == 0:
                 return [], None                         # even the first token is unlikely: plain step
             if not self.whole_blocks:
@@ -315,10 +356,17 @@ class DeepONetEngineDrafter:
             n_r = self._rows.shape[0]
             far = self._rows[[max(0, n_r - 1 - d_) for d_ in self.FAR]]
         e = self.embed(torch.tensor([last_token], device=self.device))
-        return r, e, far
+        if not self.n_table:
+            return r, e, far
+        v = self.view                                   # the n-gram context ending at last_token (EOS before the start)
+        ctx = self._toks[:-1] if self._toks and self._toks[-1] == int(last_token) else self._toks
+        ctx = ([v.eos] * v.ctx_len + ctx)[-v.ctx_len:]
+        t = v.table_rows(torch.tensor([ctx + [int(last_token)]], device=self.device)).to(self.device, self.dtype)
+        return r, e, far, t
 
-    def _forward(self, r, e, far=None):
-        h = self.net.hidden(r[None], emb=e.to(self.dtype), far=None if far is None else far[None])[0]   # (K, d)
+    def _forward(self, r, e, far=None, t=None):
+        h = self.net.hidden(r[None], emb=e.to(self.dtype), far=None if far is None else far[None],
+                            trows=t)[0]                                   # (K, d)
         if self.W_sub is not None:
             logits = h.to(self.W_sub.dtype) @ self.W_sub                  # (K, n_sub)
             toks = self.vocab_ids[logits.argmax(-1)]
@@ -327,29 +375,32 @@ class DeepONetEngineDrafter:
             toks = logits.argmax(-1)
         conf = torch.softmax(logits.float(), -1).amax(-1)
         keff = (torch.cumprod(conf, 0) >= self.cfg.surv).sum() if self.cfg.surv > 0 else torch.full((), self.K, device=logits.device)
-        return logits, toks, keff
+        return logits, toks, keff, conf
 
-    def _run(self, r, e, far=None):
+    def _run(self, r, e, far=None, t=None):
         g = self._gshared
         if not self.cfg.graph or g.get("failed") or self.device.type != "cuda":
-            return self._forward(r, e, far)
+            return self._forward(r, e, far, t)
         if "graph" not in g:
             try:
                 g["r"], g["e"], g["far"] = r.clone(), e.clone(), (None if far is None else far.clone())
+                g["t"] = None if t is None else t.clone()
                 s = qdev.Stream(); s.wait_stream(qdev.current_stream())
                 with qdev.stream(s):
                     for _ in range(3):
-                        self._forward(g["r"], g["e"], g["far"])
+                        self._forward(g["r"], g["e"], g["far"], g["t"])
                 qdev.current_stream().wait_stream(s)
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    g["out"] = self._forward(g["r"], g["e"], g["far"])
+                    g["out"] = self._forward(g["r"], g["e"], g["far"], g["t"])
                 g["graph"], g["gen"] = graph, 0
             except Exception as ex:                     # e.g. expandable_segments: stay eager
                 g.clear(); g["failed"] = True
                 print(f"[deeponet] CUDA graph capture failed ({type(ex).__name__}: {ex}); eager drafting", flush=True)
-                return self._forward(r, e, far)
+                return self._forward(r, e, far, t)
         g["r"].copy_(r); g["e"].copy_(e)
+        if t is not None:
+            g["t"].copy_(t)
         if far is not None:
             g["far"].copy_(far)
         g["graph"].replay()

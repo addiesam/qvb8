@@ -64,7 +64,19 @@ def _stage(s, role):
     return shift
 
 
+MAX_GRID_Y = 65535          # CUDA's limit of grid.y (and z): the fused kernel puts one (token, expert) pair per row
+
+
 def run_fused(experts, hidden_states, top_k_index, top_k_weights):
+    """The fused kernel; more (token, expert) pairs than one launch holds go in token chunks (a long prefill)."""
+    n = max(1, MAX_GRID_Y // max(1, top_k_index.shape[-1]))
+    if hidden_states.shape[0] <= n:
+        return _run_fused(experts, hidden_states, top_k_index, top_k_weights)
+    return torch.cat([_run_fused(experts, hidden_states[a:a + n], top_k_index[a:a + n], top_k_weights[a:a + n])
+                      for a in range(0, hidden_states.shape[0], n)])
+
+
+def _run_fused(experts, hidden_states, top_k_index, top_k_weights):
     g, d = experts._stk
     staged = (g.get("ids_host") is not None and hidden_states.shape[0] > HOST_STAGE_ROWS
               and not qdev.capturing_stream())                              # (a CUDA graph step: always read over PCIe)

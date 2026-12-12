@@ -2,6 +2,7 @@
 The guard (parallel/guard.py) is told about every collective of the whole world."""
 from __future__ import annotations
 
+import datetime
 import json
 
 import torch
@@ -189,6 +190,10 @@ class TPGroup:
 
 
 _XNODE = {}
+
+# For every group in which a rank waits for the next request: an idle server sends nothing, for any length of time
+# (torch's default ends the wait, and with it the server, after 30 minutes with gloo, 10 with NCCL).
+IDLE_TIMEOUT = datetime.timedelta(days=365)
 
 
 def init_distributed(device, timeout=None, xnode=None):

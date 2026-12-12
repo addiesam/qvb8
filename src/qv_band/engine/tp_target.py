@@ -40,7 +40,13 @@ class TPTarget(torch.nn.Module):
         if getattr(r0, "spec_propose", None) is not None:   # engine/spec.py protocol: card 0 drafts
             self.spec_propose = lambda rows: r0.spec_propose([(st[0], last, sp) for st, last, sp in rows])
             self.spec_max_draft = r0.spec_max_draft
+        if hasattr(r0, "spec_verify"):                       # every card verifies (its own drafter, or a plug-in's)
             self.spec_verify, self.spec_keep = self._spec_verify, self._spec_keep
+        if hasattr(r0, "set_capture"):                       # a drafter plug-in reads card 0's rows (whole after the
+            self.set_capture = r0.set_capture                # all-reduce), drafts there; the other cards only verify
+            self.captured = lambda st, T: r0.captured(st[0], T)
+        if callable(getattr(r0, "draft_view", None)):
+            self.draft_view = r0.draft_view
 
     def prefill_peak(self, tokens):
         """The largest bytes one prefill of `tokens` tokens takes above what each card holds now (a scratch state)."""

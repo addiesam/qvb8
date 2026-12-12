@@ -407,6 +407,8 @@ class DFlashDrafter:
     # -- context ------------------------------------------------------------
     @torch.no_grad()
     def observe_features(self, first_pos: int, feats: torch.Tensor) -> None:
+        if getattr(self, "features", None) is not None:   # a draft-view target: its raw rows -> the trained layout
+            feats = self.features(feats)
         if first_pos < self._ctx_end:          # rollback / new request
             keep = max(0, first_pos - self._ctx_start)
             if keep == 0:
@@ -808,13 +810,50 @@ def suggest_dflash_draft(draft_dir: str, roots=None) -> str | None:
     return None
 
 
+class TargetFacts:
+    """What a DFlash drafter takes from its target: an HF module stack, or any target whose adapter gives a draft view
+    (target.draft_view(): hidden_size, n_layers, vocab_size, embed, head, features; engine/adapter.py)."""
+
+    def __init__(self, model):
+        view = model.draft_view() if callable(getattr(model, "draft_view", None)) else None
+        self.view = view
+        if view is not None:
+            self.embed, self.head, self.features = view.embed, view.head, view.features
+            self.hidden, self.n_layers, self.vocab = view.hidden_size, view.n_layers, view.vocab_size
+            self.embed_scale = getattr(view, "embed_scale", None)
+            self.device = getattr(view, "device", None)
+            return
+        from qv_band.engine.adapter import physical_layer_count
+        self.model = model
+        self.embed, self.head, self.features = model.get_input_embeddings(), model.get_output_embeddings(), None
+        self.hidden, self.n_layers = model.config.hidden_size, physical_layer_count(model)   # (a looped model: more slots)
+        self.vocab, self.embed_scale = model.config.vocab_size, getattr(model.config, "embed_scale", None)
+        self.device = None
+
+    def slots(self, layers):
+        """Checkpoint layers -> the target's execution slots (a looped HF model runs some layers more than once)."""
+        if self.view is not None:
+            return list(layers)
+        from qv_band.engine.adapter import slots_of_layers
+        return slots_of_layers(self.model, layers)
+
+    def final_slot(self):
+        """The capture index of the final norm's output (one past the last slot)."""
+        if self.view is not None:
+            if not getattr(self.view, "final_rows", False):
+                raise ValueError("this drafter reads the target's final-norm rows; this target's view has none")
+            return self.view.n_layers
+        return self.model.config.num_hidden_layers
+
+
 def build_dflash_drafter(model, draft_dir: str, device: str = "cuda",
                          pack_dir: str | None = None):
     """Bind a DFlash (v1 or v2) checkpoint to a loaded target -- its embedding
     and lm_head -- after checking the checkpoint was trained for this target.
-    `pack_dir`: a qvb8 pack of `draft_dir` (pack_model.py) for the linears."""
-    from qv_band.engine.adapter import physical_layer_count, slots_of_layers
-    n_target = physical_layer_count(model)              # checkpoint layers (a looped model runs more slots)
+    `pack_dir`: a qvb8 pack of `draft_dir` (pack_model.py) for the linears. `model`: see TargetFacts."""
+    tf = TargetFacts(model)
+    device = tf.device or device
+    n_target = tf.n_layers
     cfg = json.load(open(os.path.join(draft_dir, "config.json")))
     if cfg.get("no_rope_layers"):                                     # DFlash2 with NoPE layers
         from qv_band.decode.dflash_nope_draft import build_nope_drafter
@@ -824,26 +863,26 @@ def build_dflash_drafter(model, draft_dir: str, device: str = "cuda",
         cls = DSpineDrafter
     else:
         cls = DFlashDrafter
-    d = cls(draft_dir, model.get_input_embeddings(), model.get_output_embeddings(),
-            device=device, pack_dir=pack_dir)
+    d = cls(draft_dir, tf.embed, tf.head, device=device, pack_dir=pack_dir)
+    d.features = tf.features                            # the target's raw rows -> the trained layout (a draft view)
     if cfg.get("num_target_layers", n_target) != n_target or max(d.capture_layers) >= n_target:
         raise ValueError(f"{draft_dir} was trained for a {cfg.get('num_target_layers')}-layer "
                          f"target, this model has {n_target} layers")
-    d.capture_layers[:] = slots_of_layers(model, d.capture_layers)     # checkpoint layer -> execution slot
+    d.capture_layers[:] = tf.slots(d.capture_layers)     # checkpoint layer -> execution slot
     srcs = cfg.get("target_feature_sources")          # a drafter fed by more than layer outputs lists every source
     if srcs:
         if [x for x in srcs if not isinstance(x, int)] not in ([], ["final_postnorm"]) or "final_postnorm" in srcs[:-1]:
             raise ValueError(f"{draft_dir}: target_feature_sources {srcs}: only layer indices, then 'final_postnorm' last")
-        if slots_of_layers(model, [x for x in srcs if isinstance(x, int)]) != list(d.capture_layers):
+        if tf.slots([x for x in srcs if isinstance(x, int)]) != list(d.capture_layers):
             raise ValueError(f"{draft_dir}: target_feature_sources {srcs} differ from target_layer_ids {d.capture_layers}")
         if "final_postnorm" in srcs:
-            d.capture_layers.append(model.config.num_hidden_layers)    # one past the last slot = the final norm's output
-    if d.fc_in != len(d.capture_layers) * model.config.hidden_size:
+            d.capture_layers.append(tf.final_slot())    # one past the last slot = the final norm's output
+    if d.fc_in != len(d.capture_layers) * tf.hidden:
         raise ValueError(f"{draft_dir} expects {d.fc_in // len(d.capture_layers)}-wide "
-                         f"target hidden states, this model has {model.config.hidden_size}")
-    if cfg.get("vocab_size") not in (None, model.config.vocab_size):
+                         f"target hidden states, this model has {tf.hidden}")
+    if cfg.get("vocab_size") not in (None, tf.vocab):
         raise ValueError(f"vocab mismatch: draft {cfg.get('vocab_size')} vs "
-                         f"target {model.config.vocab_size}")
+                         f"target {tf.vocab}")
     print(f"{ {4: 'DSpine'}.get(d.version, 'DFlash%d' % d.version)} drafter: {d.param_bytes/1e9:.2f} GB on {device}, block "
           f"{d.block_size}, target layers {d.capture_layers}", flush=True)
     return d

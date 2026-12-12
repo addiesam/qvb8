@@ -778,13 +778,21 @@ class Qwen4Model(StaticMixin):
         for st, T, t in zip(states, lens, ids):                            # every token's streams: the MTP's input
             st["h"], st["fed"] = h[a:a + T], t
             if self.capture:                                               # an observer's rows (set_capture)
-                st["cap"] = torch.cat([self.caps[i][a:a + T] for i in self.capture], -1)
-                st["cap_hash"] = torch.cat([P.last_hash[a:a + T] for P in self.ple.values()], -1).int()
+                st["cap"] = torch.cat([self._cap_rows(i, h, a, T).to(dev) for i in self.capture], -1)   # (layer split)
+                st["cap_hash"] = (torch.cat([P.last_hash[a:a + T] for P in self.ple.values()], -1).int()
+                                  if self.ple else None)                   # (the n-gram layer on another machine)
             a += T
         self.caps = {}
         sel = h if all_logits else h.index_select(0, ends)
         out, _ = self.mixer.mix(sel)
         return _lin(self.lm_head, out).float()
+
+    def _cap_rows(self, i, h, a, T):
+        """Captured rows a..a+T of layer i; i = n_layers: the final norm's output (what the head reads), in the
+        streams' layout."""
+        if i == self.cfg["layers"]:
+            return self.mixer.mix(h[a:a + T])[0].repeat(1, self.cfg["hc"])
+        return self.caps[i][a:a + T]
 
     # --- a stage worker's side (engine/target_stage.StageHost): this machine's layers for a main machine
     def part_forward(self, metas, h, ids, tensors):

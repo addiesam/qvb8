@@ -485,12 +485,17 @@ class StaticStepper:
         return self.free.pop(0) if self.free else None
 
     def release_all(self) -> None:
-        self.free = list(range(self.slots))
+        for sl in range(self.slots):
+            if sl not in self.free:
+                self.release(sl)
 
     def release(self, slot: int) -> None:
         if slot is not None and slot not in self.free:
             self.free.append(slot)
             self.free.sort()
+            self.planner.forget(slot)                    # the next request in this slot starts from the prior
+            if callable(getattr(self.t, "static_release", None)):
+                self.t.static_release(slot)              # what the target holds for the slot outside its buffers
 
     def load(self, slot: int, state) -> None:
         self.t.static_load(slot, state)
@@ -536,22 +541,47 @@ class StaticStepper:
     # of a Tensor Parallel group runs these two and _spec_measure in the same order: they hold the all-reduces;
     # engine/proc_tp._ProcStepper.spec sends them)
     @torch.no_grad()
-    def spec(self, rows: dict) -> dict:
+    def spec(self, rows: dict, drafters: dict | None = None) -> dict:
         """{slot: (last token, (temperature, top_k, top_p))} -> {slot: tokens emitted (the accepted drafts + the target's
         next)}: greedy, or speculative sampling per slot. One proposal graph per number of slots (a step with a sampled
         slot proposes eagerly: its drafts are drawn); the verify runs RAGGED rows (each slot's last token + its drafts,
-        back to back: no row for an idle slot), one graph per row count; one commit graph."""
+        back to back: no row for an idle slot), one graph per row count; one commit graph.
+        drafters {slot: drafter plug-in}: the plug-ins draft (not the target), and see the rows the target kept
+        (target.static_captured)."""
         from qv_band.kv.pages import check_room
         check_room(self.dev)                     # qvb8 KV pages for this step's seals (OOM of the step, else)
         if not self.planner.vcost:
             self._spec_measure(min(rows))
-        order, drafts, dists = self._spec_plan(rows)
+        order, drafts, dists = self._spec_plan(rows, drafters)
         R, inputs = self._spec_rows(order, rows, drafts)
         self._spec_load(inputs)
         self._spec_verify(R)
         out, keep = self._spec_accept(order, drafts, inputs, R, rows, dists)
         self._spec_commit(keep)
+        self._plugin_observe(order, drafts, keep, drafters)
         return out
+
+    def _plugin_plan(self, rows, drafters):
+        """The plug-ins' drafts: (slots in order, {slot: drafts}, {slot: distributions or None})."""
+        from qv_band.engine.spec import plugin_drafts
+        order = sorted(rows)
+        kmax = int(getattr(self.t, "static_max_draft", 0) or self.t.st_vtok.shape[0] // self.slots - 1)
+        dr, ds = plugin_drafts(self.planner, [(drafters[sl], rows[sl][0], rows[sl][1], sl, kmax) for sl in order])
+        return order, dict(zip(order, dr)), dict(zip(order, ds))
+
+    def _plugin_observe(self, order, drafts, keep, drafters):
+        """After the commit: each plug-in sees the rows its slot kept (first position, captured rows)."""
+        if not drafters:
+            return
+        for sl in order:
+            d = drafters[sl]
+            if drafts[sl]:
+                self.planner.feedback(sl, keep[sl] - 1, len(drafts[sl]))
+                if hasattr(d, "feedback"):
+                    d.feedback(keep[sl] - 1, len(drafts[sl]))
+            if getattr(d, "capture_layers", None):         # (a drafter that reads no layers, e.g. n-gram, needs none)
+                first, feats = self.t.static_captured(sl, keep[sl])
+                d.observe_features(first, feats)
 
     @property
     def spec_margin(self) -> int:
@@ -581,9 +611,11 @@ class StaticStepper:
         print(f"[static] speculative step: proposal {P.pcost.get(1, 0.0) * 1e3:.1f} ms, verify " +
               ", ".join(f"{R} rows {P.vcost[R] * 1e3:.1f}" for R in sorted(P.vcost)) + " ms", flush=True)
 
-    def _spec_plan(self, rows):
+    def _spec_plan(self, rows, drafters=None):
         """-> (slots in order, {slot: drafts to verify}, {slot: draft distributions or None}): the proposal (unless the
-        planner skips it) + the plan."""
+        planner skips it) + the plan. drafters: the plug-ins draft (_plugin_plan)."""
+        if drafters:
+            return self._plugin_plan(rows, drafters)
         t, P = self.t, self.planner
         order = sorted(rows)
         n = len(order)

@@ -422,7 +422,6 @@ def _batch(model, tcfg, tp, device, o: TPOptions, ctx: int, eos):
 def build(pack: str, o: TPOptions, dtype: str | None = None):
     """(TPService, tokenizer) on the rank that answers. On every other rank it works for that one until the process
     ends."""
-    import datetime
 
     from transformers import AutoTokenizer
 
@@ -450,9 +449,9 @@ def build(pack: str, o: TPOptions, dtype: str | None = None):
         kind = f"{mode.p.n} pipeline stage(s) {mode.p.stages}, {o.slots} request(s) in flight"
     else:
         from qv_band.parallel.build import build as build_model
-        from qv_band.parallel.group import init_distributed
-        # one machine or several (QV_TP_XNODE). The other ranks wait for requests in a collective: a year of timeout
-        tp = init_distributed(device, timeout=datetime.timedelta(days=365))
+        from qv_band.parallel.group import IDLE_TIMEOUT, init_distributed
+        # one machine or several (QV_TP_XNODE). The other ranks wait for requests in a collective: a long timeout
+        tp = init_distributed(device, timeout=IDLE_TIMEOUT)
         model, tcfg = build_model(pack, tp, device, weights=o.weights, verbose=tp.rank == 0)
         model._qv_pack_dir = pack                       # drafters that read the pack (the MTP head)
         if o.slots > 1:

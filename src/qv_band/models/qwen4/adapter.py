@@ -2,6 +2,8 @@
 
   forward    models/qwen4/model.py (Gated-DeltaNet + sparse attention, 4 gated-residual streams, n-gram injection)
   drafter    models/qwen4/mtp.py: the checkpoint's own MTP layer (--drafter mtp), engine/spec.py protocol
+             any other drafter is a plug-in (decode/drafters) the engine drives; this model gives it draft_view()
+             (models/qwen4/draft_view.py: its facts) and the observer hooks set_capture / captured
   weights    qvb8 linears + qvb8 expert stacks (fused MoE kernel), dense bundle for norms / routers / residual gates
   serving    engine/target_engine.TargetBatchEngine (continuous batching, prompt-prefix reuse) via build_target
   chat       the engine's Qwen-family default (<think> ... </think>, <tool_call>)
@@ -28,6 +30,7 @@ class Qwen4Target(torch.nn.Module):
 
     observer_codes = True        # captured() adds the n-gram hash ids of every row (an observer stores them as C)
     canonical_state = True       # export_state is the same whole for any card count (parallel/shares.py)
+    own_placement = True         # --pipeline (cards) and remote stages: the model places its layers (model.py)
 
     def __init__(self, pack, device="cuda", dtype=torch.bfloat16, kv_cache="bf16", tp=None):
         super().__init__()
@@ -76,19 +79,21 @@ class Qwen4Target(torch.nn.Module):
         # the n-gram table off the card / a layer split over cards: the model replays its own graphs (around the CPU
         # fetch / one per card), so the engine calls its steps directly
         self.static_graphable = ((os.environ.get("QV_NGRAM_DEVICE") or "cuda") not in ("cpu", "disk")
-                                 and self.m.pl is None)
+                                 and self.m.pl is None and not self.m.stages)    # (stages: the model's own graphs)
         self.stop_ids = set()
         self._qv_batch_target = True
 
-    # --- an observer of the committed stream (engine/target_engine: --drafter deeponet-record)
+    # --- a drafter plug-in / observer of the committed stream (engine/target_engine, engine/spec.plugin_step)
     def set_capture(self, layers):
-        """The outputs of `layers` (4 streams each, [T, n*H]) and the n-gram hash ids are kept for every forward."""
+        """The outputs of `layers` (4 streams each, [T, n*H]) and the n-gram hash ids are kept for every forward. Any
+        mode: a TP card's rows are whole (after the all-reduce), a layer split brings them to the main card; the
+        layers must run on this machine (remote stages run the first ones)."""
         m = self.m
-        if m.tp is not None or m.stages or m.pl is not None:
-            raise SystemExit("Qwen4: an observer drafter (deeponet-record) runs on one card (no TP, no layer split)")
-        bad = [i for i in layers if i not in m.L]
+        fin = m.cfg["layers"]                            # index n_layers: the final mixer's output (what the head reads)
+        bad = [i for i in layers if i not in m.L and not (i == fin and not m.only)]
         if bad:
-            raise SystemExit(f"Qwen4: capture layers {bad} do not exist (0..{len(m.layers) - 1})")
+            raise SystemExit(f"Qwen4: capture layers {bad} do not run here (layers {min(m.L)}..{max(m.L)}, "
+                             f"{fin} = the final norm's output)")
         m.capture = list(layers)
         for P in m.ple.values():
             P.keep_hash = True
@@ -96,7 +101,7 @@ class Qwen4Target(torch.nn.Module):
     def captured(self, st, T):
         """After forward: (first position, captured layer rows [T, len(layers)*n*H], pre-head hidden [T, n*H],
         n-gram hash ids [T, heads] int32) of the row's T tokens."""
-        return st["pos"] - T, st.pop("cap"), st["h"], st.pop("cap_hash")
+        return st["pos"] - T, st.pop("cap", None), st["h"], st.pop("cap_hash", None)
 
     def new_state(self):
         return self.m.new_state()
@@ -147,6 +152,9 @@ class Qwen4Target(torch.nn.Module):
     def static_load(self, slot, state):
         self.m.static_load(slot, state)
 
+    def static_release(self, slot):
+        self.m.static_release(slot)
+
     def static_bytes(self, slots, max_len):
         return self.m.static_bytes(slots, max_len)
 
@@ -185,6 +193,25 @@ class Qwen4Target(torch.nn.Module):
         self.drafter = [torch.nn.ModuleList(self.m.mtp.linears())]      # not a sub-module: its settings stay its own
         from qv_band.run.start_plan import loaded
         loaded(os.path.basename(os.path.normpath(self.m.pack)) + ", MTP", self.drafter[0])
+
+    def static_capture_ok(self):
+        """The slots keep the rows of every capture layer that runs here (static.st_cap): a plug-in drafts there."""
+        return bool(self.m.capture) and all(i in self.m.L or i == self.m.cfg["layers"] for i in self.m.capture)
+
+    def static_captured(self, slot, keep):
+        """After a slot commit: (first position, the captured rows of its `keep` kept tokens [keep, layers * n*H])."""
+        m = self.m
+        rows = torch.cat([m.st_cap[i][slot, :keep].to(m.device) for i in m.capture], -1)
+        first = m.st_hpos[slot]                          # (the host's copy: no wait for the commit on the card)
+        m.st_hpos[slot] = first + keep
+        return first, rows
+
+    def draft_view(self):
+        """This model's facts for a drafter plug-in (decode/drafters/deeponet: embed, head, features, n-gram table)."""
+        if getattr(self, "_draft_view", None) is None:
+            from qv_band.models.qwen4.draft_view import Qwen4DraftView
+            self._draft_view = Qwen4DraftView(self.m)
+        return self._draft_view
 
     def _propose(self, rows):
         return [self.m.mtp.propose(st, last, sp, self.spec_max_draft) for st, last, sp in rows]
@@ -230,11 +257,10 @@ class Qwen4Adapter(ModelAdapter):
         drafter, k = os.environ.get("QV_DRAFTER", ""), int(os.environ.get("QV_DRAFT", "8") or 0)
         from qv_band.run.placement import layers_here
         worker = bool((layers_here() or (0, None, False))[2])    # a stage worker: never drafts
-        if drafter not in ("", "mtp", "n-gram_with_mtp", "deeponet-record") and not worker:
-            raise ValueError(f"Qwen4: --drafter mtp | n-gram_with_mtp (its own MTP layer, copied drafts first; --draft 0 = "
-                             f"none) | deeponet-record (records DeepONet samples, no drafting), got {drafter!r}")
+        # its own drafter: the MTP layer (mtp, n-gram_with_mtp); any other --drafter is a plug-in the engine drives
         ngram = drafter == "n-gram_with_mtp"
         mtp = drafter in ("mtp", "n-gram_with_mtp") and k > 0 and not worker
+        plug = bool(drafter) and not mtp and k > 0 and not worker   # verify width for the plug-in's drafts
         from qv_band.engine.target_stage import stages_from_env
         if stages_from_env() and os.environ.get("QV_PREFIX_STORE") == "shared":      # a combination that cannot run
             raise ValueError("Qwen4: --prefix-store shared with layers on another machine is not supported (the stage's "
@@ -249,6 +275,8 @@ class Qwen4Adapter(ModelAdapter):
             local = Qwen4Target(model_dir, device=dev, dtype=dt, kv_cache=kv_cache, tp=tp)
             if mtp:                                          # card 0 drafts (the MTP layer whole); the others verify
                 local.enable_mtp(k, ngram) if tp.rank == 0 else local.enable_verify(k)
+            elif plug:                                       # a plug-in drafts (the engine, card 0): all cards verify
+                local.enable_verify(k)
             if tp.rank != 0:                                 # a follower card: rank 0's commands, forever
                 serve_follower(local, ctrl)
                 os._exit(0)
@@ -257,6 +285,8 @@ class Qwen4Adapter(ModelAdapter):
             t = Qwen4Target(model_dir, device=devs[0], dtype=dt, kv_cache=kv_cache)
             if mtp:
                 t.enable_mtp(k, ngram)
+            elif plug:
+                t.enable_verify(k)
             m0, cards = t.m, devs[0]
         else:                                                # Tensor Parallel: one share per card, run as one target
             from qv_band.backends import start
@@ -269,9 +299,12 @@ class Qwen4Adapter(ModelAdapter):
             if mtp:
                 for r, rt in enumerate(ranks):
                     rt.enable_mtp(k, ngram) if r == 0 else rt.enable_verify(k)
+            elif plug:
+                for rt in ranks:
+                    rt.enable_verify(k)
             t, m0, cards = TPTarget(ranks, devs, hub), ranks[0].m, f"TP over {', '.join(devs)} (threads)"
-        if not mtp and drafter != "deeponet-record":      # the recorder is an observer, built by the server
-            drafter = "none"
+        if not mtp:                                      # (a plug-in drafter: the engine's, named in its own log line)
+            drafter = f"plug-in {drafter}" if drafter and k > 0 and not worker else "none"
         eos = m0.raw.get("text_config", {}).get("eos_token_id")
         gen = os.path.join(model_dir, "generation_config.json")
         if os.path.isfile(gen):

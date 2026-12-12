@@ -69,9 +69,10 @@ def load(model_dir: str, think: bool, params: "GenParams"):
     # (build_drafter called again on demand), not the single shared
     # drafter_obj every other path reuses.
     STATE["scheduler"] = None
-    if getattr(bundle.model, "_qv_batch_target", False):
+    if getattr(bundle.model, "_qv_batch_target", False) and not getattr(bundle.model, "own_placement", False):
         # engine/target_engine runs the model whole on one card (its prefixes do use the machine pool):
-        # N-card placement and remote stages are BandedKVCache features.
+        # N-card placement and remote stages are BandedKVCache features, unless the target places its own layers
+        # (own_placement: it reads --pipeline / the stages itself).
         for _env, _flag in (("QV_PIPELINE", "--pipeline"), ("QV_STAGES", "--pipeline HOST:PORT")):
             if os.environ.get(_env, "").strip():
                 raise SystemExit(f"{_flag}: not supported for a model adapter target ({type(bundle.model).__name__})")

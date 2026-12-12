@@ -43,7 +43,7 @@ class Block(nn.Module):
 
 class DeepONetDrafter(nn.Module):
     def __init__(s, n_feat, H, embed_w=None, head_w=None, K=7, W=4, d=1024, hid=2048, n_branch=2, n_refine=2, n_far=0, row=None,
-                 n_key=0, key_buckets=1 << 18, key_dim=16):
+                 n_key=0, key_buckets=1 << 18, key_dim=16, n_table=0):
         """n_feat: width of one feature row (len(capture_layers) * H). embed_w (V,H) / head_w (H,V): frozen target tensors
         for training (kept out of the state dict); None when serving. n_far: optional far-sensor rows (zero-init input)."""
         super().__init__()
@@ -58,6 +58,10 @@ class DeepONetDrafter(nn.Module):
             s.key_emb = nn.Embedding(n_key * key_buckets, key_dim)       # position -> a learned vector per (head, bucket)
             s.key_in = nn.Linear(n_key * key_dim, d, bias=False); nn.init.zeros_(s.key_in.weight)
             nn.init.normal_(s.key_emb.weight, std=0.02)
+        s.n_table = n_table
+        if n_table:                                      # table key: the target's own frozen rows for the last token
+            s.tab_norm = RMS(n_table)                    # (a target adapter looks them up), zero-init input
+            s.tab_in = nn.Linear(n_table, d, bias=False); nn.init.zeros_(s.tab_in.weight)
         s.branch = nn.Sequential(*[Block(d, hid) for _ in range(n_branch)])
         s.trunk = nn.Sequential(nn.Embedding(K, d), RMS(d), SwiGLU(d, hid), RMS(d))
         s.mix = nn.Linear(d, d, bias=False)
@@ -74,7 +78,7 @@ class DeepONetDrafter(nn.Module):
         idx = codes.long() % s.key_buckets + torch.arange(s.n_key, device=codes.device) * s.key_buckets
         return s.key_in(s.key_emb(idx).flatten(1))
 
-    def hidden(s, feats, last_tok=None, emb=None, far=None, codes=None):
+    def hidden(s, feats, last_tok=None, emb=None, far=None, codes=None, trows=None):
         """feats (B, W, n_feat) rows ending at position i; last_tok (B,) or its embedding emb (B, H);
         far (B, n_far, n_feat) iff n_far.  ->  (B, K, H), the pre-head state for offsets 1..K."""
         B = feats.shape[0]
@@ -87,11 +91,15 @@ class DeepONetDrafter(nn.Module):
             if codes is None:
                 raise ValueError("this drafter needs the target's n-gram hash ids (codes)")
             b0 = b0 + s.key_vec(codes).to(b0.dtype)
+        if s.n_table:
+            if trows is None:
+                raise ValueError("this drafter needs the target's table rows (trows)")
+            b0 = b0 + s.tab_in(s.tab_norm(trows.to(b0.dtype)))
         b = s.branch(b0)
         t = s.trunk(torch.arange(s.K, device=feats.device))
         z = s.mix(b[:, None, :] * t[None])                       # DeepONet product: branch x trunk
         z = s.norm(s.refine(z + b[:, None, :]))
         return z if s.out is None else s.out(z)
 
-    def forward(s, feats, last_tok, far=None, codes=None):
-        return s.hidden(feats, last_tok, far=far, codes=codes) @ s._Wh.to(feats.dtype)
+    def forward(s, feats, last_tok, far=None, codes=None, trows=None):
+        return s.hidden(feats, last_tok, far=far, codes=codes, trows=trows) @ s._Wh.to(feats.dtype)

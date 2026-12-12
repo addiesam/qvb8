@@ -29,7 +29,10 @@ it what the HF engine hands a drafter: observe_features(first_pos, rows of its c
 int ids the target adds, e.g. Qwen4's n-gram hash ids), observe(first_pos, pre-head hidden) when it asks for it
 (ctx_window), reset(prompt) when the prompt is through, append(tok) for every
 emitted token. The target captures the layers (target.set_capture); decoding stays eager (the slot graphs capture
-nothing). An observer never drafts here: its propose() is not called.
+nothing).
+A plug-in that drafts (it has propose(), e.g. --drafter deeponet) on a target with spec_verify / spec_keep: the engine
+drafts with it (engine/spec.plugin_step), up to draft_k tokens a step; the target only verifies. Any model, any mode:
+the target (a TP or layer-split one too) gives the rows; the drafter never sees how the model is placed.
 """
 from __future__ import annotations
 from qv_band.backends import device as qdev
@@ -74,16 +77,25 @@ class TargetBatchEngine:
         return True
 
     def __init__(self, target, tok, *, prefill_chunk: int = 2048, prefix_budget_gb: float | None = None,
-                 block: int = 1024, drafter_factory=None, **_):
+                 block: int = 1024, drafter_factory=None, draft_k: int = 8, **_):
         self.t = target
         self._obs_factory = None
+        self._plug = False                               # the engine drafts with the plug-in (plugin_step)
+        self._obs_reads = False
+        proto, layers = None, []
         if (drafter_factory is not None and getattr(target, "spec_propose", None) is None
                 and hasattr(target, "set_capture")):     # (a target without it has no observers: as before)
             proto = drafter_factory()
             layers = list(getattr(proto, "capture_layers", ()) or ())
             target.set_capture(layers)
+            # it reads the target's rows at all (layers, n-gram codes, pre-head rows)? else nothing is fetched for it
+            self._obs_reads = bool(layers) or hasattr(proto, "observe_codes") or bool(getattr(proto, "ctx_window", 0))
             self._obs_factory = getattr(proto, "fork", None) or drafter_factory
-            print(f"[target] observer {type(proto).__name__}: layers {layers}, eager decoding", flush=True)
+            self._plug = (callable(getattr(proto, "propose", None)) and int(draft_k or 0) > 0
+                          and hasattr(target, "spec_verify") and hasattr(target, "spec_keep"))
+            self._draft_k = int(draft_k or 0)
+            print(f"[target] {'drafter' if self._plug else 'observer'} {type(proto).__name__}: layers {layers}"
+                  + (f", up to {self._draft_k} drafts a step" if self._plug else ", eager decoding"), flush=True)
         self.tok = tok
         self.prefill_chunk = int(prefill_chunk or 2048)
         self.block = int(block)                          # = servers/pool_keys.BLOCK (prefix keys are whole blocks)
@@ -108,8 +120,12 @@ class TargetBatchEngine:
         # static decode (engine/static_decode): decoding requests in fixed slots, one CUDA graph per step.
         # A target opts in with static_init/static_load/static_step.
         self.static = None
+        # an observer: eager (the slot graphs capture nothing); a drafting plug-in: in the slots when it reads only layer
+        # rows and the target shows it the rows the slots kept (static_capture_ok / static_captured), else eager
+        slot_ok = self._plug and not getattr(proto, "ctx_window", 0) and not hasattr(proto, "observe_codes") and (
+            not layers or (callable(getattr(target, "static_capture_ok", None)) and target.static_capture_ok()))
         self._static_ok = ((hasattr(target, "static_init") or hasattr(target, "static_stepper"))
-                           and self._obs_factory is None)       # an observer: eager (the slot graphs capture nothing)
+                           and (self._obs_factory is None or slot_ok))
         old = getattr(target, "_qv_static_stepper", None)
         if self._static_ok and old is not None:          # rebuilt after a failed step: the same slots and graphs, all
             self.static = old                            # of them free again (the failed requests held some)
@@ -210,14 +226,21 @@ class TargetBatchEngine:
             for s in st_owners:
                 self._emit(s, self._sample(lgs[s.static_slot], s), emitted)
         if sp_static:
-            res = self.static.spec({sl: (s.out_ids[-1], self._sp(s)) for sl, s in sp_static.items()})
+            res = self.static.spec({sl: (s.out_ids[-1], self._sp(s)) for sl, s in sp_static.items()},
+                                   **({"drafters": {sl: s.obs for sl, s in sp_static.items()}} if self._plug else {}))
             for sl, s in sp_static.items():
                 for tok in res[sl]:
                     if s.done:
                         break
                     self._emit(s, tok, emitted)
         if sp_owners:                                     # eager: draft + one verify forward for all of them
-            for s, toks in zip(sp_owners, self._spec_eager([(s.state, s.out_ids[-1], self._sp(s)) for s in sp_owners])):
+            if self._plug:                               # the plug-in drafts, the target verifies
+                from qv_band.engine.spec import plugin_step
+                res = plugin_step(self.t, self._planner, [(s.state, s.out_ids[-1], self._sp(s), s.obs, s.req_id,
+                                                           self._draft_k) for s in sp_owners], self._obs_reads)
+            else:
+                res = self._spec_eager([(s.state, s.out_ids[-1], self._sp(s)) for s in sp_owners])
+            for s, toks in zip(sp_owners, res):
                 for tok in toks:
                     if s.done:
                         break
@@ -252,11 +275,14 @@ class TargetBatchEngine:
 
     def _obs_rows(self, rows, owners):
         """The observers' view of one forward: each row's captured layers and pre-head hidden (target.captured)."""
+        if not self._obs_reads:
+            return
         for (st, ids), s in zip(rows, owners):
             if s.obs is None:
                 continue
             first, feats, hidden, codes = self.t.captured(st, len(ids))
-            s.obs.observe_features(first, feats)
+            if feats is not None:
+                s.obs.observe_features(first, feats)
             if codes is not None and hasattr(s.obs, "observe_codes"):    # e.g. Qwen4's n-gram hash ids
                 s.obs.observe_codes(first, codes)
             if getattr(s.obs, "ctx_window", 0):
@@ -282,7 +308,7 @@ class TargetBatchEngine:
     def _spec(self, s) -> bool:
         """A request on a target that drafts by itself (engine/spec.py protocol, e.g. Inkling's own drafter): greedy or
         speculative sampling."""
-        return getattr(self.t, "spec_propose", None) is not None
+        return getattr(self.t, "spec_propose", None) is not None or (self._plug and s.obs is not None)
 
     @staticmethod
     def _sp(s):
@@ -348,6 +374,7 @@ class TargetBatchEngine:
 
     def _finish(self, s):
         s.stats.steps = len(s.out_ids)
+        self._planner.forget(s.req_id)
         self.finished[s.req_id] = (s.bi, list(s.out_ids), s.stats)
         self._drop(self.slots.index(s))
 

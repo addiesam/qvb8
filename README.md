@@ -2,6 +2,8 @@
 
 **Run big models in small operating VRAM, with mathematically certified L∞ error control.**
 
+> 🔧 **v1.6.1: fixes a crash of multi-card servers after 30 minutes without a request.** [Details](#whats-new-in-v161).
+>
 > 🆕 **v1.6.0: one engine-owned decoder for every model, and a KV cache that is certified for every value and smaller on the card.** [Details](#whats-new-in-v160).
 >
 > - **Certified KV for every value:** each 256-token block and head is stored at the fewest bits (6 to 16) that keep every key and value within τ. No value escapes the bound. On Qwen4-35B-A3B the cache averages **6.15 bits** (38% of bf16), and the card holds only those bits.
@@ -98,6 +100,14 @@ The element-error figures above come from a CPU simulation on six real Qwen4 ten
 Published "NVFP4 keeps 99% of the accuracy" numbers are averages over benchmarks, usually after calibration or quantization-aware training. A certified bound is a different statement: no weight is worse than tau, whatever the input. Neither statement says the answers are identical to the original's: this model alone differs from itself by KL 0.070 between two correct bf16 runs.
 
 **Choose QVB8 when** the worst-case error matters or the model must fit a small card at 7.7 bits (the 2e-3 expert pack: 51.5 GB, two 16 GB cards). **Choose a 4-bit pack when** speed is the goal and an average-accuracy guarantee is enough. We have not measured an NVFP4 Qwen4 against the original; a comparison on the same text is open.
+
+## What's new in v1.6.1
+
+A bug-fix release. Packs, flags and saved prefixes are the same as in v1.6.0. Update if you serve a model on more than one card.
+
+- **Idle multi-card servers no longer crash.** With Qwen4-35B-A3B, Inkling-2-Mini or Ripple-65B-Preview in tensor parallel, a server that got no request for 30 minutes stopped with `Timed out waiting 1800000ms for recv operation to complete`. The cards now wait for the next request for up to a year.
+- The same timeout is fixed in pipeline mode (`--pp`).
+- A follower card restores a saved prefix on its own backend's device instead of a hardcoded `cuda` one.
 
 ## What's new in v1.6.0
 

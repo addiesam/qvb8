@@ -1,6 +1,7 @@
 """DeepONet block drafter: one forward drafts K tokens from the target's hidden states.
 
-Runtime only (model.py: the operator network, general.py: the general drafter, drafter.py: the engine drafter).
+Runtime only (model.py: the operator network, general.py: the general drafter, drafter.py: the engine drafter, for an
+HF target or any target whose adapter gives a draft view).
 Training and export are not part of the release; use a published drafter folder.
 --draft-model: a draft dir (config.json + model.safetensors [+ vocab.safetensors]), a family dir (format
 deeponet-drafter/family-1: one folder for several targets, the adapter chosen by the target's hidden size, layers and

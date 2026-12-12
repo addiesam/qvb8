@@ -61,7 +61,7 @@ import torch.distributed as dist
 
 from qv_band.common.recover import free_memory, is_oom
 from qv_band.parallel import guard
-from qv_band.parallel.group import TPGroup, split_weighted
+from qv_band.parallel.group import IDLE_TIMEOUT, TPGroup, split_weighted
 
 STOP, RUN, RESET, FAIL = 0, 1, 2, 3         # FAIL: T = the stage that failed, commit = 1 when it was out of memory
 CTRL, FWD = 0, 1
@@ -118,7 +118,7 @@ class Pipe:
     """Who is who: stages (one per machine), this rank's stage, its leader, its TP group inside the machine."""
 
     def __init__(self):
-        dist.init_process_group("gloo")
+        dist.init_process_group("gloo", timeout=IDLE_TIMEOUT)       # a stage waits here for the one before it
         self.rank, self.world = dist.get_rank(), dist.get_world_size()
         hosts = [None] * self.world
         dist.all_gather_object(hosts, (os.environ.get("GROUP_RANK") or socket.gethostname(), self.rank))
@@ -128,8 +128,9 @@ class Pipe:
         self.stages = sorted(nodes.values(), key=lambda rs: rs[0])
         self.n = len(self.stages)
         for s, rs in enumerate(self.stages):          # every rank takes part in creating every group
-            g = dist.new_group(rs, backend=caps_for(qdev.KIND).dist_backend) if len(rs) > 1 else None
-            c = dist.new_group(rs, backend="gloo") if len(rs) > 1 else None
+            g = (dist.new_group(rs, backend=caps_for(qdev.KIND).dist_backend, timeout=IDLE_TIMEOUT)     # its cards here
+                 if len(rs) > 1 else None)
+            c = dist.new_group(rs, backend="gloo", timeout=IDLE_TIMEOUT) if len(rs) > 1 else None
             if self.rank in rs:
                 self.stage, self.ranks, self.group = s, rs, g
                 self.tp = TPGroup(rs.index(self.rank), len(rs), g)
@@ -676,7 +677,7 @@ def main():
     a = ap.parse_args()
     prompts = a.prompt or ["Explain in three sentences why the sky is blue."]
     local = int(os.environ.get("LOCAL_RANK", "0"))
-    device = f"cuda:{local}"
+    device = f"{qdev.KIND}:{local}"
     qdev.set_device(device)
     p = Pipe()
     st, model, caps = build_stage(p, a.model, device, a.draft, a.max_len, a.block, a.slots)

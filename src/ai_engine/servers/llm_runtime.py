@@ -689,7 +689,8 @@ class BatchScheduler:
         if getattr(self.model, "_qv_batch_target", False):
             from qv_band.api import TargetBatchEngine
             return TargetBatchEngine(self.model, self.tok, prefill_chunk=self.prefill_chunk,
-                                     drafter_factory=self.drafter_factory)     # an observer (deeponet-record), if any
+                                     drafter_factory=self.drafter_factory,     # a drafter plug-in, if any
+                                     draft_k=self.k)
         raise SystemExit("this model has no own forward and is not the TP decoder: the HF path is removed")
 
     def _run(self) -> None:

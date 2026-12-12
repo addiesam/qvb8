@@ -38,11 +38,13 @@ from qv_band.parallel import guard
 
 def setup(device):
     """The NCCL group of the cards (TPGroup) + a gloo group for the commands; call on EVERY rank, same order."""
-    from qv_band.parallel.group import init_distributed
+    from qv_band.parallel.group import IDLE_TIMEOUT, init_distributed
     qdev.set_device(torch.device(device))
     tp = init_distributed(device)
     from qv_band.parallel.link_group import LinkGroup
-    ctrl = LinkCtrl(tp) if isinstance(tp, LinkGroup) else DistCtrl(dist.new_group(backend="gloo"), tp.rank)
+    if isinstance(tp, LinkGroup):
+        return tp, LinkCtrl(tp)
+    ctrl = DistCtrl(dist.new_group(backend="gloo", timeout=IDLE_TIMEOUT), tp.rank)      # followers wait here
     return tp, ctrl
 
 
@@ -148,6 +150,14 @@ class ProcTPTarget(torch.nn.Module):
         self.m = getattr(local, "m", None)                   # the engine reads the card from target.m.device
         self.linears = getattr(local, "linears", None)
         self._qv_batch_target = True
+        # a drafter plug-in (engine/spec.plugin_step): rank 0 reads its rows (whole after the all-reduce) and drafts
+        if hasattr(local, "set_capture"):
+            self.set_capture = local.set_capture
+            self.captured = lambda h, T: local.captured(self._states[h.id], T)
+        if callable(getattr(local, "draft_view", None)):
+            self.draft_view = local.draft_view
+        if hasattr(local, "static_capture_ok"):
+            self.static_capture_ok = local.static_capture_ok
 
     # -- commands -------------------------------------------------------------------------------------------------
     def _send(self, op, *args):
@@ -348,7 +358,7 @@ class _ProcStepper:
         with guard.region():
             return self.local.step(toks)
 
-    def spec(self, rows):
+    def spec(self, rows, drafters=None):
         """StaticStepper.spec with the other cards: they run the measure / verify / commit phases (the all-reduces)
         with rank 0's inputs; the proposal and the plan are rank 0's."""
         L, p = self.local, self.p
@@ -356,7 +366,7 @@ class _ProcStepper:
             p._send("sp_measure", min(rows))
             with guard.region():
                 L._spec_measure(min(rows))
-        order, drafts, dists = L._spec_plan(rows)            # rank 0 alone: the others wait for a command
+        order, drafts, dists = L._spec_plan(rows, drafters)  # rank 0 alone: the others wait for a command
         R, inputs = L._spec_rows(order, rows, drafts)
         p._send("sp_verify", R, inputs)
         with guard.region():
@@ -366,6 +376,7 @@ class _ProcStepper:
         p._send("sp_commit", keep)
         with guard.region():
             L._spec_commit(keep)
+        L._plugin_observe(order, drafts, keep, drafters)     # rank 0's rows (whole after the all-reduce)
         return out
 
 
@@ -437,7 +448,7 @@ class _Follower:
                 b = None
             ctrl.gather(b, None)
         elif op == "import":
-            states[args[0]] = local.import_state(_unpack(got), f"cuda:{self.dev}")
+            states[args[0]] = local.import_state(_unpack(got), f"{qdev.KIND}:{self.dev}")
         elif op == "st_init":                             # rank 0's proposal: shrink to what fits here, answer
             try:
                 self.stepper = StaticStepper(local, args[0], args[1], reserve=args[2])

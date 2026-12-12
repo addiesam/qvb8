@@ -11,6 +11,8 @@ THE PROTOCOL (a BatchTarget, engine/adapter.py, opts in by having these):
     spec_keep(rows [(state, keep)])                 keep the first `keep` tokens of each state's last verify (the rest
                                                     rolled back; the drafter follows)
     spec_max_draft                                  drafts per row at most
+  a drafter PLUG-IN instead (decode/drafters, any target without spec_propose): the engine drafts (plugin_step), the
+    target needs only spec_verify / spec_keep and the observer hooks set_capture(layers) / captured(state, T)
   static slots (StaticStepper): st_vtok / st_vslot / st_vj / st_vrow / st_vstart / st_acc / st_vlogits buffers and
     static_verify(R), static_commit(); a target with a drafter also st_pslot / st_panchor / st_draft / st_dprob /
     st_ddist and static_propose(n, sp). Tensor Parallel cards other than the first only verify (no drafter).
@@ -193,6 +195,73 @@ def eager_step(target, planner: SpecPlanner, rows: list) -> list:
         keeps.append((st, a + 1))
         r0 += R
     target.spec_keep(keeps)
+    return out
+
+
+
+def plugin_drafts(planner: SpecPlanner, rows: list):
+    """The drafts of drafter plug-ins for ONE verify: rows [(drafter, last token, sampling, key, max drafts)] ->
+    (drafts [rows][k], distributions [rows] or None). A drafter that tells each draft's chance after propose()
+    (last_chances) drafts in full and the plan cuts by those chances and the measured costs (as a target's own
+    drafter); any other is asked for as many as its measured acceptance pays (plan_k)."""
+    import time
+    told = [getattr(d, "last_chances", False) is not False for d, *_ in rows]
+    ks = planner.plan_k([(key, kmax) for (d, _, _, key, kmax), t in zip(rows, told) if not t])
+    ks = iter(ks)
+    drafts, dists, chances = [], [], []
+    t0 = time.perf_counter()
+    for (d, last, sp, key, kmax), t in zip(rows, told):
+        if t:
+            d.caller_plans = True                             # the plan below cuts: the drafter gives every draft
+        k = (kmax if planner.want_proposal(key) else 0) if t else next(ks)
+        ids, q = d.propose(last, k, sp[0], sp[1], sp[2]) if k > 0 else ([], None)
+        ids = list(ids)[:k]
+        drafts.append(ids)
+        dists.append(None if q is None else q[:k])
+        chances.append(list(d.last_chances or [])[:len(ids)] if t and ids else None)
+    if any(drafts):
+        planner.observe(planner.pcost, len(rows), time.perf_counter() - t0)
+    idx = [i for i, c in enumerate(chances) if c]
+    if idx:                                                   # cut by the drafts' chances and the measured costs
+        cut = planner.plan([chances[i] for i in idx], max(len(chances[i]) for i in idx), [rows[i][3] for i in idx])
+        for i, k in zip(idx, cut):
+            drafts[i] = drafts[i][:k]
+            dists[i] = None if dists[i] is None else dists[i][:k]
+    return drafts, dists
+
+
+def plugin_step(target, planner: SpecPlanner, rows: list, reads: bool = True) -> list:
+    """One speculative step of eager requests whose drafter is a PLUG-IN (decode/drafters, one per request) on a target
+    that does not draft by itself: rows [(state, last token, sampling, drafter, key, max drafts)] -> tokens emitted per
+    row. The target verifies (spec_verify / spec_keep) and shows the drafter the rows it kept (captured); the caller
+    appends the emitted tokens (drafter.append). reads False: the drafters read no target rows (none are fetched)."""
+    import time
+    drafts, dists = plugin_drafts(planner, [(d, last, sp, key, kmax) for _, last, sp, d, key, kmax in rows])
+    vrows = [(st, [last] + dr) for (st, last, *_), dr in zip(rows, drafts)]
+    t0 = time.perf_counter()
+    logits = target.spec_verify(vrows)
+    greedy = logits.argmax(-1).tolist()
+    planner.observe(planner.vcost, sum(len(toks) for _, toks in vrows), time.perf_counter() - t0)
+    seen = [target.captured(st, len(toks)) if reads else (0, None, None, None) for st, toks in vrows]
+    out, keeps, r0 = [], [], 0
+    for (st, toks), dr, q, (_, _, sp, d, key, _) in zip(vrows, drafts, dists, rows):
+        R = len(toks)
+        a, nxt = verify_row(dr, q, logits[r0:r0 + R], sp[0], sp[1], sp[2], True, greedy[r0:r0 + R])
+        out.append(dr[:a] + [nxt])
+        keeps.append((st, a + 1))
+        if dr:
+            planner.feedback(key, a, len(dr))
+            if hasattr(d, "feedback"):
+                d.feedback(a, len(dr))
+        r0 += R
+    target.spec_keep(keeps)
+    for (first, feats, hidden, codes), (_, keep), (*_, d, _, _) in zip(seen, keeps, rows):
+        if feats is not None and hasattr(d, "observe_features"):
+            d.observe_features(first, feats[:keep])                     # only the positions the target kept
+        if codes is not None and hasattr(d, "observe_codes"):
+            d.observe_codes(first, codes[:keep])
+        if hidden is not None and getattr(d, "ctx_window", 0):
+            d.observe(first, hidden[:keep])
     return out
 
 
