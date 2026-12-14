@@ -191,12 +191,24 @@ class TPGroup:
 
 _XNODE = {}
 
-# For every group in which a rank waits for the next request: an idle server sends nothing, for any length of time
-# (torch's default ends the wait, and with it the server, after 30 minutes with gloo, 10 with NCCL).
-IDLE_TIMEOUT = datetime.timedelta(days=365)
+# The other ranks of a TP server wait for the next request inside a collective, and torch ends a collective that waits too
+# long, which is how a hung rank is found. So an idle rank 0 sends a "nothing to do" command every BEAT_SECONDS: idle
+# time never reaches the limit, whatever its value. PEER_TIMEOUT is set on every group (never torch's own default).
+# Both are set once, at the start, by set_peer_timeout (the server's --tp-timeout).
+PEER_TIMEOUT = datetime.timedelta(minutes=10)
+BEAT_SECONDS = 60.0
 
 
-def init_distributed(device, timeout=None, xnode=None):
+def set_peer_timeout(seconds: float) -> None:
+    """The longest a rank waits for another before it takes it for hung. Every rank calls this with the same value,
+    before its groups are made."""
+    global PEER_TIMEOUT, BEAT_SECONDS
+    if not seconds > 0:
+        raise SystemExit(f"--tp-timeout {seconds}: it needs a number of seconds above 0")
+    PEER_TIMEOUT = datetime.timedelta(seconds=seconds)
+    BEAT_SECONDS = min(60.0, seconds / 4)
+
+def init_distributed(device, xnode=None):
     """Start the process group of a TP service on one or several machines; returns its TPGroup.
 
     xnode (or env QV_TP_XNODE) -- how machines talk to each other:
@@ -221,7 +233,7 @@ def init_distributed(device, timeout=None, xnode=None):
         tp = LinkGroup.from_env()
         guard.install(tp, device, ctrl="link")
         return tp
-    kw = {} if timeout is None else {"timeout": timeout}
+    kw = {"timeout": PEER_TIMEOUT}
     if xnode != "gloo":
         dist.init_process_group(native, device_id=torch.device(device), **kw)
         tp = TPGroup.from_dist()

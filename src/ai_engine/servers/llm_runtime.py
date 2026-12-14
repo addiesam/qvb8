@@ -693,6 +693,15 @@ class BatchScheduler:
                                      draft_k=self.k)
         raise SystemExit("this model has no own forward and is not the TP decoder: the HF path is removed")
 
+    def _idle_beat(self) -> None:
+        """A model over several processes (engine/proc_tp): the others wait for this thread, so tell them it is here."""
+        beat = getattr(self.model, "idle_beat", None)
+        if beat is not None and self._model_lock.acquire(blocking=False):
+            try:
+                beat()
+            finally:
+                self._model_lock.release()
+
     def _run(self) -> None:
         """The step loop, for as long as the server runs. An error outside a step (the engine could not be rebuilt, for
         example) fails the requests that are here, gives the memory back, and the loop starts again. Until it runs,
@@ -726,6 +735,7 @@ class BatchScheduler:
             wait = 1.0 if time.monotonic() - t0 > 60 else min(wait * 2, 30.0)
             print(f"[scheduler] starting again in {wait:.0f} s", file=sys.__stdout__, flush=True)
             self._stop.wait(wait)
+            self._idle_beat()                    # starts that keep failing may send nothing else for a long time
 
     def _open_engine(self):
         with self._model_lock:                   # it may run the model: never beside an image chat
@@ -790,6 +800,7 @@ class BatchScheduler:
                         self._q.not_empty.wait(0.5)
                     first = bool(self._q.queue)
                 if not first:
+                    self._idle_beat()
                     # Idle long enough: hand the allocator's cached-but-unused
                     # blocks back to the driver once (weights stay resident).
                     if (not trimmed and

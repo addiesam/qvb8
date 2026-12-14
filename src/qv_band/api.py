@@ -52,6 +52,7 @@ EXPORTS = {
     "find_adapter": "qv_band.engine.adapter:find_adapter",
     "TPOptions": "qv_band.engine.tp_service:TPOptions",
     "tp_answers": "qv_band.engine.tp_service:answers",
+    "set_peer_timeout": "qv_band.parallel.group:set_peer_timeout",
     "TargetBatchEngine": "qv_band.engine.target_engine:TargetBatchEngine",
     "tolerate_autotune_launch_oom": "qv_band.backends.cuda.autotune_oom:tolerate_autotune_launch_oom",
     "plan_layers": "qv_band.run.layer_plan:plan_layers",

@@ -25,6 +25,8 @@ from types import SimpleNamespace
 
 import torch
 
+
+from qv_band.parallel import group
 from qv_band.backends import device as qdev
 from qv_band.common.recover import free_memory
 from qv_band.parallel import guard
@@ -205,7 +207,7 @@ class TPService(torch.nn.Module):
 class OneByOne:
     """run/tp_graph.generate on every rank: each request is computed to its end before the next one starts."""
     vision = True
-    TEXT, PICTURE = 1, 2
+    BEAT, TEXT, PICTURE = 0, 1, 2
 
     def __init__(self, model, tcfg, tp, device, o: TPOptions, ctx: int, eos, turn_token=None):
         from qv_band.run import tp_graph as G
@@ -252,7 +254,13 @@ class OneByOne:
     def lead(self, jobs) -> None:
         tp = self.tp
         while True:
-            job = jobs.get()
+            try:
+                job = jobs.get(timeout=group.BEAT_SECONDS)
+            except queue.Empty:
+                if tp.world > 1:
+                    self.hdr.zero_()                          # BEAT
+                    tp.broadcast(self.hdr)
+                continue
             vis = None
             if job.cancel:                                    # the client left while it waited
                 job.end()
@@ -301,6 +309,8 @@ class OneByOne:
         while True:
             tp.broadcast(self.hdr)
             kind, n, max_new, mark = self.hdr.tolist()
+            if kind == self.BEAT:
+                continue
             ids = vis = emb = pos = None
             try:
                 with guard.region():
@@ -338,7 +348,7 @@ class Pipeline:
     def lead(self, jobs) -> None:
         def get_job(block):
             try:
-                job = jobs.get(block=block)
+                job = jobs.get(block=block, timeout=group.BEAT_SECONDS)
             except queue.Empty:
                 return None
             if job.cancel:                                    # the client left while it waited
@@ -449,9 +459,8 @@ def build(pack: str, o: TPOptions, dtype: str | None = None):
         kind = f"{mode.p.n} pipeline stage(s) {mode.p.stages}, {o.slots} request(s) in flight"
     else:
         from qv_band.parallel.build import build as build_model
-        from qv_band.parallel.group import IDLE_TIMEOUT, init_distributed
-        # one machine or several (QV_TP_XNODE). The other ranks wait for requests in a collective: a long timeout
-        tp = init_distributed(device, timeout=IDLE_TIMEOUT)
+        from qv_band.parallel.group import init_distributed
+        tp = init_distributed(device)                   # one machine or several (QV_TP_XNODE)
         model, tcfg = build_model(pack, tp, device, weights=o.weights, verbose=tp.rank == 0)
         model._qv_pack_dir = pack                       # drafters that read the pack (the MTP head)
         if o.slots > 1:

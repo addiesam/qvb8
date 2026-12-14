@@ -123,7 +123,8 @@ class Guard:
             self.store_server = LinkStoreServer() if self.rank == 0 else None
             self._agree = self._agree_store
         else:
-            self.ctrl = dist.new_group(backend="gloo") if ctrl is None else ctrl
+            from qv_band.parallel import group
+            self.ctrl = dist.new_group(backend="gloo", timeout=group.PEER_TIMEOUT) if ctrl is None else ctrl
             self.flags = self._shared_flags()
             self._agree = self._agree_gloo if self.flags is None else self._agree_shared
         self.flag = torch.zeros(1, dtype=torch.int32)

@@ -44,6 +44,7 @@ Launch on every machine (stage order = machine order of their first global rank;
 Dense Qwen3.5-family models; greedy (exact: speculative output == plain output).
 """
 from __future__ import annotations
+from qv_band.parallel import group
 from qv_band.backends import caps_for, device as qdev
 
 import argparse
@@ -61,9 +62,9 @@ import torch.distributed as dist
 
 from qv_band.common.recover import free_memory, is_oom
 from qv_band.parallel import guard
-from qv_band.parallel.group import IDLE_TIMEOUT, TPGroup, split_weighted
+from qv_band.parallel.group import TPGroup, split_weighted
 
-STOP, RUN, RESET, FAIL = 0, 1, 2, 3         # FAIL: T = the stage that failed, commit = 1 when it was out of memory
+STOP, RUN, RESET, FAIL, BEAT = 0, 1, 2, 3, 4         # FAIL: T = the stage that failed, commit = 1 when it was out of memory
 CTRL, FWD = 0, 1
 NH = 9                      # int64 header: kind, T, commit, msg (CTRL / FWD), feature layers, H, slot, wire bytes, job
 CHUNK = 64
@@ -118,7 +119,7 @@ class Pipe:
     """Who is who: stages (one per machine), this rank's stage, its leader, its TP group inside the machine."""
 
     def __init__(self):
-        dist.init_process_group("gloo", timeout=IDLE_TIMEOUT)       # a stage waits here for the one before it
+        dist.init_process_group("gloo", timeout=group.PEER_TIMEOUT)
         self.rank, self.world = dist.get_rank(), dist.get_world_size()
         hosts = [None] * self.world
         dist.all_gather_object(hosts, (os.environ.get("GROUP_RANK") or socket.gethostname(), self.rank))
@@ -128,9 +129,9 @@ class Pipe:
         self.stages = sorted(nodes.values(), key=lambda rs: rs[0])
         self.n = len(self.stages)
         for s, rs in enumerate(self.stages):          # every rank takes part in creating every group
-            g = (dist.new_group(rs, backend=caps_for(qdev.KIND).dist_backend, timeout=IDLE_TIMEOUT)     # its cards here
+            g = (dist.new_group(rs, backend=caps_for(qdev.KIND).dist_backend, timeout=group.PEER_TIMEOUT)  # its cards here
                  if len(rs) > 1 else None)
-            c = dist.new_group(rs, backend="gloo", timeout=IDLE_TIMEOUT) if len(rs) > 1 else None
+            c = dist.new_group(rs, backend="gloo", timeout=group.PEER_TIMEOUT) if len(rs) > 1 else None
             if self.rank in rs:
                 self.stage, self.ranks, self.group = s, rs, g
                 self.tp = TPGroup(rs.index(self.rank), len(rs), g)
@@ -541,8 +542,8 @@ class Driver:
     def serve(self, get_job):
         """get_job(block) -> {"ids", "max_new", "on_tokens", "done"} | None (nothing now) | "STOP" (leader only).
         Returns when the leader gets "STOP" and every slot is idle."""
-        JOB, MSG, END = 1, 2, 0
-        stopping = False
+        JOB, MSG, END, IDLE = 1, 2, 0, 3
+        stopping, sent_at = False, time.monotonic()
         while True:
             ev, job = None, None
             if self.p.is_leader:
@@ -557,9 +558,18 @@ class Driver:
                     ev = [MSG, 0, 0, 0]
                 elif stopping or not free:
                     ev = [END, 0, 0, 0]
+                elif time.monotonic() - sent_at >= group.BEAT_SECONDS:
+                    ev = [IDLE, 0, 0, 0]
                 else:
                     continue
             ev = self._bcast(ev)
+            sent_at = time.monotonic()
+            if ev[0] == IDLE:                                         # nothing is in flight: the beat comes straight back
+                if self.p.n > 1:
+                    if self.p.is_leader:
+                        self.st.link.send(self.p.next, _hdr(BEAT))
+                    self.st.link.get(self.p.prev)
+                continue
             if ev[0] == END:
                 return
             if ev[0] == JOB:
@@ -614,6 +624,10 @@ def serve(st: Stage):
     while True:
         h, pay = L.get(p.prev)
         kind, T, slot = h[0], h[1], h[6]
+        if kind == BEAT:                                              # an idle driver: round the ring, nothing to do
+            if p.is_leader:
+                L.send(p.next, h)
+            continue
         if kind == FAIL:
             bad[slot] = h
         if slot in bad and bad[slot][8] == h[8]:

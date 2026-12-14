@@ -23,10 +23,12 @@ loaded on the host), so the pool holds {"ranks": [share of rank 0, share of rank
 only its own share and every rank rebuilds the state under the same handle.
 """
 from __future__ import annotations
+from qv_band.parallel import group
 from qv_band.backends import device as qdev
 
 import io
 import os
+import time
 import weakref
 
 import torch
@@ -38,13 +40,13 @@ from qv_band.parallel import guard
 
 def setup(device):
     """The NCCL group of the cards (TPGroup) + a gloo group for the commands; call on EVERY rank, same order."""
-    from qv_band.parallel.group import IDLE_TIMEOUT, init_distributed
+    from qv_band.parallel.group import init_distributed
     qdev.set_device(torch.device(device))
     tp = init_distributed(device)
     from qv_band.parallel.link_group import LinkGroup
     if isinstance(tp, LinkGroup):
         return tp, LinkCtrl(tp)
-    ctrl = DistCtrl(dist.new_group(backend="gloo", timeout=IDLE_TIMEOUT), tp.rank)      # followers wait here
+    ctrl = DistCtrl(dist.new_group(backend="gloo", timeout=group.PEER_TIMEOUT), tp.rank)      # followers wait here
     return tp, ctrl
 
 
@@ -144,6 +146,7 @@ class ProcTPTarget(torch.nn.Module):
         self.local, self.tp, self.ctrl = local, tp, ctrl
         self.world = tp.world
         self._states, self._next, self._dead = {}, 1, []
+        self._sent_at = time.monotonic()
         for k in ("stop_ids", "dtype", "config", "_qv_chat_format", "_qv_eos_ids", "_qv_kv_desc"):
             if hasattr(local, k):
                 setattr(self, k, getattr(local, k))
@@ -163,6 +166,12 @@ class ProcTPTarget(torch.nn.Module):
     def _send(self, op, *args):
         dead, self._dead = self._dead, []          # swap FIRST: a handle freed while this message is pickled goes next time
         self.ctrl.broadcast([(op, args, dead)])
+        self._sent_at = time.monotonic()
+
+    def idle_beat(self):
+        """Called by the scheduler's thread while nothing runs (parallel/group.BEAT_SECONDS)."""
+        if time.monotonic() - self._sent_at >= group.BEAT_SECONDS:
+            self._send("beat")
 
     def _handle(self, state):
         h = _Handle()
@@ -398,6 +407,8 @@ def serve_follower(local, ctrl):
             f.states.pop(i, None)
         if op == "quit":
             return
+        if op == "beat":
+            continue
         # A failed command failed on every card (parallel/guard): rank 0's scheduler fails that request and serves on,
         # and so does this card.
         try:

@@ -12,6 +12,9 @@ def add_flags(ap) -> None:
                    "(default: the model's own limit). --max-live N: requests computed together (default 1: one at a "
                    "time, the fastest for one user, with saved prefixes and pictures). --kv-window N and --prefix-checkpoint-every N (default 8192) work "
                    "as without --tp. The other flags here are for models of the common TP loader")
+    g.add_argument("--tp-timeout", type=float, default=600.0, metavar="S", help="the longest a process waits for "
+                   "another before it is taken for hung and the server ends (default 600). Time without requests does "
+                   "not count: the first process keeps sending to the others")
     g.add_argument("--tp-weights", metavar="A,B,...", help="the share of each card, for example 0.55,0.45 (default: equal)")
     g.add_argument("--draft-split", action="store_true", help="split the drafter over the cards too (default: all of it "
                    "on every card)")
@@ -22,6 +25,8 @@ def add_flags(ap) -> None:
 
 def from_args(args, params):
     """TPOptions, or None without --tp. Settings that TP cannot follow stop the start."""
+    from qv_band.api import set_peer_timeout
+    set_peer_timeout(args.tp_timeout)          # every process, before its groups are made
     given = [f for f in ("tp_weights", "draft_split", "pp") if getattr(args, f)]
     if not args.tp:
         if given:

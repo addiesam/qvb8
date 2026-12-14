@@ -19,6 +19,7 @@ import time
 import torch
 import torch.nn.functional as F
 
+from qv_band.parallel import group
 from qv_band.engine.static_decode import StaticQKV
 from qv_band.backends import device as qdev
 from qv_band.common.recover import free_memory
@@ -170,7 +171,7 @@ class BatchService:
     other ranks (follow) run the same commands. A prefill that fails ends its own request. A step that fails ends every
     running request. After a failure, each rank starts again from the same state (forget). tp_batch_spec adds drafters."""
     vision = False
-    PREFILL, STEP = 2, 3
+    BEAT, PREFILL, STEP = 1, 2, 3
 
     def __init__(self, dec, eos, tp, device):
         self.dec, self.eos, self.tp, self.dev = dec, eos, tp, device
@@ -240,8 +241,10 @@ class BatchService:
             if self.slots[i] is not None:
                 continue
             try:
-                job = jobs.get(block=not any(self.slots))
+                job = jobs.get(block=not any(self.slots), timeout=group.BEAT_SECONDS)
             except queue.Empty:
+                if not any(self.slots):
+                    self._command(self.BEAT)
                 return
             if job.cancel:                                    # the client left while it waited
                 job.end()
@@ -293,6 +296,8 @@ class BatchService:
         while True:
             self.tp.broadcast(self.hdr)
             cmd, a, b = self.hdr.tolist()
+            if cmd == self.BEAT:
+                continue
             try:
                 with guard.region():                          # a request that fails, fails on every card
                     n = b if cmd == self.PREFILL else self.size
